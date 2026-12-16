@@ -217,21 +217,21 @@ fn main() -> glib::ExitCode {
         web::draw_without_gpu();
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{}", usage());
+        println!("{}", with_command(usage()));
         return glib::ExitCode::SUCCESS;
     }
     if args.iter().any(|a| a == "--version") {
-        println!("penguin-mail {}", env!("CARGO_PKG_VERSION"));
+        println!("{COMMAND} {}", env!("CARGO_PKG_VERSION"));
         return glib::ExitCode::SUCCESS;
     }
     if let Some(unknown) = args.iter().skip(1).find(|a| {
         a.starts_with('-') && !matches!(a.as_str(), "--background" | "--demo" | "--compose")
     }) {
         let line = fill(
-            &gettext("penguin-mail: unknown option {option}"),
+            &with_command(gettext("penguin-mail: unknown option {option}")),
             &[("option", unknown)],
         );
-        eprintln!("{line}\n\n{}", usage());
+        eprintln!("{line}\n\n{}", with_command(usage()));
         return glib::ExitCode::FAILURE;
     }
     // `Some("")` opens a blank message; `Some(address)` addresses it.
@@ -547,6 +547,20 @@ fn show_fatal(gio_app: &gio::Application, message: &str, report: bool) {
         quit.quit();
     });
     window.present();
+}
+
+/// The command a person types. The NorviTech build installs it as
+/// `mailbox` and keeps `penguin-mail` as a link to it.
+const COMMAND: &str = if cfg!(feature = "packaging-norvi") {
+    "mailbox"
+} else {
+    "penguin-mail"
+};
+
+/// A translated line that names upstream's command, naming this build's.
+/// The catalogues keep upstream's sentences, so the swap comes after them.
+fn with_command(text: String) -> String {
+    text.replace("penguin-mail", COMMAND)
 }
 
 #[cfg(test)]
