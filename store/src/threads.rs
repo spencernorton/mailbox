@@ -63,6 +63,11 @@ fn keys(conn: &Connection, account: Option<AccountId>, sql: &str, value: &str) -
     Ok(rows)
 }
 
+/// The keys of the visible folders and labels named `?1`, without case,
+/// for [`ThreadFilter::named`].
+const NAMED_KEYS: &str = "SELECT key FROM mailboxes WHERE named = 1 AND hidden = 0 \
+     AND kind IN ('folder', 'label') AND lower(name) = lower(?1)";
+
 /// The keys of the Trash and Spam of the accounts in question. Gmail
 /// shows trashed and spam mail only in those two lists, so every other
 /// list leaves it out. The keys are few and bound into each query as
@@ -82,6 +87,15 @@ struct Resolved {
     /// The Trash and Spam keys a list leaves out: all of them, less the
     /// set's own, since listing the Trash keeps trashed mail.
     hidden: Vec<i64>,
+}
+
+impl Resolved {
+    /// Whether the set names mailboxes and no account in question has one.
+    /// No row holds it, and with no index to start from a list would walk
+    /// every row by date to find none, so the lists return at once.
+    fn names_nothing(&self) -> bool {
+        matches!(&self.label, Some(Named::Mailboxes(keys)) if keys.is_empty())
+    }
 }
 
 /// How a query reaches its rows. Every walk finds the same rows; they
@@ -139,6 +153,9 @@ pub struct ThreadFilter {
     account_id: Option<AccountId>,
     /// `None` means any mail.
     set: Option<MailSet>,
+    /// Every account's visible folders and labels of this name, matched
+    /// without case, in place of `set`.
+    named: Option<String>,
     /// Only mail starred with this colour. Starred mail without a colour
     /// counts as red.
     flag: Option<FlagColor>,
@@ -483,6 +500,16 @@ impl ThreadFilter {
         }
     }
 
+    /// The mail in every account's folder or label called `name`, so one
+    /// list shows each account's own folder of that name. Tags and hidden
+    /// folders do not count.
+    pub fn named(name: &str) -> Self {
+        ThreadFilter {
+            named: Some(name.trim().to_string()),
+            ..ThreadFilter::default()
+        }
+    }
+
     /// Every stored thread outside the Trash and Spam, in every account.
     pub fn everything() -> Self {
         ThreadFilter::default()
@@ -527,11 +554,19 @@ impl ThreadFilter {
     /// The filter's mail set resolved to what it names, in its account or
     /// in all.
     fn resolve(&self, conn: &Connection) -> Result<Resolved> {
-        let label = self
-            .set
-            .as_ref()
-            .map(|s| Named::of(conn, self.account_id, s))
-            .transpose()?;
+        let label = match &self.named {
+            Some(name) => Some(Named::Mailboxes(keys(
+                conn,
+                self.account_id,
+                NAMED_KEYS,
+                name,
+            )?)),
+            None => self
+                .set
+                .as_ref()
+                .map(|s| Named::of(conn, self.account_id, s))
+                .transpose()?,
+        };
         let mut hidden = hidden_keys(conn, self.account_id)?;
         if let Some(Named::Mailboxes(own)) = &label {
             hidden.retain(|key| !own.contains(key));
@@ -602,6 +637,7 @@ impl ThreadFilter {
                     rows.order_index()
                 ));
             }
+            // shortcut: on a case-sensitive IMAP server, a thread in both "Newsletters" and "newsletters" lists twice through ThreadFilter::named while count_folder counts it once; drop the repeated rows if anyone keeps such twin folders.
             (Walk::Mailboxes(keys), Rows::Threads) => {
                 sql.push(
                     "FROM thread_mailboxes d INDEXED BY thread_mailboxes_listed CROSS JOIN threads t \
@@ -1146,6 +1182,9 @@ fn threads_walking(
     page: Page,
     walk: Walk,
 ) -> Result<Vec<ThreadSummary>> {
+    if resolved.names_nothing() {
+        return Ok(Vec::new());
+    }
     let mut sql =
         filter.query_walking(resolved, Rows::Threads, &format!("SELECT {COLUMNS}"), &walk);
     Rows::Threads.order(&mut sql, page);
@@ -1248,6 +1287,9 @@ fn messages_walking(
     page: Page,
     walk: Walk,
 ) -> Result<Vec<ThreadSummary>> {
+    if resolved.names_nothing() {
+        return Ok(Vec::new());
+    }
     let mut sql = filter.query_walking(
         resolved,
         Rows::Messages,
@@ -1937,6 +1979,64 @@ mod walk_tests {
                 .collect();
             assert!(plan.iter().any(|p| p.contains("_by_order")), "{plan:?}");
             assert!(!plan.iter().any(|p| p.contains("TEMP B-TREE")), "{plan:?}");
+        }
+    }
+
+    /// A folder name no account has lists nothing and runs no walk, while
+    /// a name one account has still lists that account's folder.
+    #[test]
+    fn a_name_no_account_has_lists_nothing_before_any_walk() {
+        let (conn, a, _) = mailbox();
+        crate::mailboxes::upsert(
+            &conn,
+            a,
+            &mailrs_domain::RemoteMailbox {
+                id: "Label_1".into(),
+                name: "Receipts".into(),
+                kind: mailrs_domain::MailboxKind::Label,
+                role: None,
+                color: None,
+                hidden: false,
+            },
+        )
+        .unwrap();
+        let nowhere = ThreadFilter::named("Nowhere");
+        assert!(nowhere.resolve(&conn).unwrap().names_nothing());
+        assert!(list_threads(&conn, &nowhere, 0, 50).unwrap().is_empty());
+        assert!(list_messages(&conn, &nowhere, 0, 50).unwrap().is_empty());
+
+        let receipts = ThreadFilter::named("receipts");
+        assert!(!receipts.resolve(&conn).unwrap().names_nothing());
+        for listed in [
+            list_threads(&conn, &receipts, 0, 50).unwrap(),
+            list_messages(&conn, &receipts, 0, 50).unwrap(),
+        ] {
+            assert!(!listed.is_empty());
+            assert!(listed.iter().all(|row| row.account_id == a), "{listed:?}");
+        }
+        assert!(
+            !ThreadFilter::everything()
+                .resolve(&conn)
+                .unwrap()
+                .names_nothing()
+        );
+
+        // No walk by date runs without the order indexes, so a list that still answers walked nothing.
+        conn.execute_batch("DROP INDEX threads_by_order; DROP INDEX messages_by_order")
+            .unwrap();
+        for nowhere in [nowhere.clone(), nowhere.in_account(a)] {
+            assert!(list_threads(&conn, &nowhere, 0, 50).unwrap().is_empty());
+            assert!(
+                list_threads_after(&conn, &nowhere, None, 50)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(list_messages(&conn, &nowhere, 0, 50).unwrap().is_empty());
+            assert!(
+                list_messages_after(&conn, &nowhere, None, 50)
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 }

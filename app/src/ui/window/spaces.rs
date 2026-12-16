@@ -103,6 +103,7 @@ impl MainWindow {
             }
         }
         self.set_calendar_only_actions_enabled(space == Space::Calendar);
+        self.rearrange_room();
         if let Some(app) = self.app.upgrade()
             && app.settings_with(|s| s.space) != space
         {
@@ -185,6 +186,8 @@ impl MainWindow {
             CalendarKey::Previous => calendar.step(-1),
             CalendarKey::Next => calendar.step(1),
             CalendarKey::Search => calendar.focus_search(),
+            CalendarKey::Edit => calendar.edit_focused(),
+            CalendarKey::Duplicate => calendar.duplicate_focused(),
             CalendarKey::Delete => calendar.delete_focused(),
             CalendarKey::NewEvent => calendar.quick_create(),
             CalendarKey::GoToDate => calendar.go_to_date(),
@@ -223,8 +226,13 @@ impl MainWindow {
             self.space_restored.set(true);
             self.show_space(remembered);
         }
+        let app = self.app.upgrade();
         let calendar_accounts = accounts
             .iter()
+            .filter(|account| {
+                !app.as_ref()
+                    .is_some_and(|app| app.microsoft_owner(account.id).is_some())
+            })
             .map(|account| {
                 (
                     account.clone(),

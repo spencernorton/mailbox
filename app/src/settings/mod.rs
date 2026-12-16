@@ -28,6 +28,10 @@ pub use signatures::SignatureMode;
 pub struct Settings {
     /// Group replies into conversations instead of listing each message.
     pub threading: bool,
+    /// Find mail by meaning as well as by its words, with the on-device
+    /// model. The Norvi build enables it by default and downloads the
+    /// model once.
+    pub semantic_search: bool,
     pub pull_to_refresh: bool,
     pub mark_read: MarkRead,
     pub follow_selection_direction: bool,
@@ -37,6 +41,10 @@ pub struct Settings {
     pub bold_unread: bool,
     pub bold_senders: bool,
     pub show_avatars: bool,
+    pub avatar_layout: AvatarLayout,
+    /// Look up logos for company sender domains (BIMI, website icons, and
+    /// public-domain fallback) when no contact photo is saved.
+    pub company_logos: bool,
     /// None keeps the default toolbar; an empty list hides all optional buttons.
     pub toolbar: Option<Vec<crate::ui::toolbar::Slot>>,
     /// Visible sidebar rows and favorites.
@@ -46,6 +54,9 @@ pub struct Settings {
     /// startup, before the web engine starts.
     pub software_rendering: bool,
     pub color_scheme: ColorScheme,
+    /// How mail that paints its own colours shows in the dark style:
+    /// adapted for it, or on white paper as its sender drew it.
+    pub mail_colors: MailColors,
     /// The locale the interface speaks, such as `pt_PT`. Empty follows the
     /// desktop. Read once at startup, since GTK reads its own locale then
     /// and never again.
@@ -104,6 +115,9 @@ pub struct Settings {
     /// What the person turned on for each skill, keyed by skill id such as
     /// `claude-code/pdf`. A skill with no entry is off.
     pub assistant_skills: BTreeMap<String, SkillSettings>,
+    /// Per-plugin enablement and declarative settings keyed by stable plugin id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugins: BTreeMap<String, PluginConfig>,
     /// Plus addresses made with Hide My Email, oldest first.
     pub hidden_addresses: Vec<mailrs_sync::hidden::HiddenAddress>,
     /// Split inboxes into Primary, Updates, Promotions, and Social, from
@@ -156,6 +170,10 @@ pub struct Settings {
     pub announced_update: Option<String>,
     /// Which space the window opened on last: mail or the calendar.
     pub space: Space,
+    /// The mailbox on screen when the window closed, encoded by
+    /// `ui::window` (such as `standard:2:inbox`), so the window opens
+    /// where it left off. Absent opens on All Inboxes.
+    pub last_mailbox: Option<String>,
     /// Preferred pane widths in pixels; absent keeps the responsive defaults.
     pub mailbox_width: Option<i32>,
     pub message_list_width: Option<i32>,
@@ -175,6 +193,15 @@ pub struct Settings {
     pub week_start: WeekStart,
     /// How calendar times are displayed; Automatic follows the system clock.
     pub calendar_clock: CalendarClock,
+    /// Whether the Day and Week calendar header labels the active time zone(s)
+    /// above the Y-axis hour gutter.
+    pub calendar_show_time_zone: bool,
+    /// Additional IANA time zone names (for example `"America/New_York"`)
+    /// shown beside the local time column on the Day and Week calendar Y-axis.
+    pub calendar_time_zones: Vec<String>,
+    /// Optional city labels keyed by the IANA names of the added columns.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub calendar_time_zone_labels: BTreeMap<String, String>,
     /// The address of the account the last new event went on. A new
     /// event goes on that account's primary calendar.
     pub last_calendar_account: Option<String>,
@@ -190,6 +217,50 @@ pub struct Settings {
     /// until the owner turns it on, because each asks Google for more
     /// access.
     pub contact_accounts: Vec<String>,
+}
+
+/// One plugin's saved switch and setting values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginConfig {
+    /// Explicit override over the plugin's default enablement (`None` uses default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// The plugin asked to reach the internet when the person turned it
+    /// on. One that asks only later counts as off until they turn it on
+    /// again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network: bool,
+    /// Declarative key/value settings saved from Preferences → Plugins.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub values: BTreeMap<String, String>,
+    /// The external plugin's folder name under the plugins folder when the
+    /// person last turned it on or changed a setting: what they agreed to
+    /// belongs to that folder. `None` for a built-in plugin, and in a file
+    /// the released build saved before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+}
+
+impl PluginConfig {
+    /// Whether this config was saved for the plugin in `folder` (`None`
+    /// built in). Another folder's config belongs to a different plugin that
+    /// had the id, so renaming a plugin's folder resets its switch and
+    /// settings.
+    // shortcut: an unstamped config, as the released build saved it, goes to whichever plugin holds the id until its next write stamps it; stamp unstamped configs once at startup if that takeover matters.
+    pub fn belongs_to(&self, folder: Option<&str>) -> bool {
+        self.folder.is_none() || self.folder.as_deref() == folder
+    }
+
+    /// This config, about to be written for the plugin in `folder`: one
+    /// that belongs to another folder starts fresh, and it is stamped.
+    pub fn for_folder(&mut self, folder: Option<String>) -> &mut Self {
+        if !self.belongs_to(folder.as_deref()) {
+            *self = Self::default();
+        }
+        self.folder = folder;
+        self
+    }
 }
 
 /// One skill's switches on the AI page. Both start off: a skill is text
@@ -510,19 +581,23 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             threading: true,
+            semantic_search: cfg!(feature = "packaging-norvi"),
             pull_to_refresh: false,
             mark_read: MarkRead::Immediately,
             follow_selection_direction: true,
-            remote_images: RemoteImages::Ask,
+            remote_images: RemoteImages::Always,
             text_size: TextSize::Normal,
             preview_lines: PreviewLines::Two,
             bold_unread: true,
             bold_senders: false,
             show_avatars: true,
+            avatar_layout: AvatarLayout::PortraitColumn,
+            company_logos: true,
             toolbar: None,
             sidebar: SidebarLayout::default(),
             software_rendering: false,
             color_scheme: ColorScheme::System,
+            mail_colors: MailColors::Adapt,
             language: String::new(),
             notifications: true,
             notification_previews: true,
@@ -549,6 +624,7 @@ impl Default for Settings {
             assistant_details_expanded: false,
             assistant_allowed_tools: Vec::new(),
             assistant_skills: BTreeMap::new(),
+            plugins: BTreeMap::new(),
             hidden_addresses: Vec::new(),
             inbox_categories: true,
             default_category: Category::All,
@@ -570,6 +646,7 @@ impl Default for Settings {
             last_update_check: None,
             announced_update: None,
             space: Space::Mail,
+            last_mailbox: None,
             mailbox_width: None,
             message_list_width: None,
             calendar_view: CalendarView::Week,
@@ -577,10 +654,35 @@ impl Default for Settings {
             working_hours: mailrs_domain::calendar::hours::WorkingHours::default(),
             week_start: WeekStart::default(),
             calendar_clock: CalendarClock::default(),
+            calendar_show_time_zone: true,
+            calendar_time_zones: Vec::new(),
+            calendar_time_zone_labels: BTreeMap::new(),
             last_calendar_account: None,
             folded_calendar_accounts: Vec::new(),
         }
     }
+}
+
+/// The most additional time zones the calendar Y-axis displays beside local time.
+pub const MAX_SECONDARY_TIME_ZONES: usize = 3;
+
+/// Keeps only valid IANA time zone names, in canonical spelling and order,
+/// deduplicated and capped at [`MAX_SECONDARY_TIME_ZONES`].
+pub fn sanitize_time_zones(zones: Vec<String>) -> Vec<String> {
+    let mut clean = Vec::with_capacity(zones.len().min(MAX_SECONDARY_TIME_ZONES));
+    for raw in zones {
+        let Ok(tz) = raw.trim().parse::<chrono_tz::Tz>() else {
+            continue;
+        };
+        let canonical = tz.name().to_string();
+        if !clean.contains(&canonical) {
+            clean.push(canonical);
+            if clean.len() >= MAX_SECONDARY_TIME_ZONES {
+                break;
+            }
+        }
+    }
+    clean
 }
 
 /// The two columns whose dividers remember the width the person chose.
@@ -744,6 +846,24 @@ impl Choice for ReadReceipts {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+pub enum AvatarLayout {
+    PortraitColumn,
+    Inline,
+}
+
+impl Choice for AvatarLayout {
+    const ALL: &'static [Self] = &[Self::PortraitColumn, Self::Inline];
+
+    fn label(self) -> String {
+        match self {
+            Self::PortraitColumn => gettext("Portrait column (34 px)"),
+            Self::Inline => gettext("Inline with sender (24 px)"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum PreviewLines {
     None,
     One,
@@ -897,6 +1017,28 @@ impl Choice for ColorScheme {
     }
 }
 
+/// How mail that paints its own colours, such as a newsletter, shows in
+/// the dark style.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MailColors {
+    /// Its colours move for the dark page ([`crate::mail_colors`]).
+    #[default]
+    Adapt,
+    /// It keeps the white paper its sender drew it on.
+    Original,
+}
+
+impl Choice for MailColors {
+    const ALL: &'static [Self] = &[MailColors::Adapt, MailColors::Original];
+    fn label(self) -> String {
+        match self {
+            MailColors::Adapt => gettext("Adapt to dark style"),
+            MailColors::Original => gettext("Keep original colors"),
+        }
+    }
+}
+
 /// What the window shows beside the sidebar: the mail or the calendar.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -941,6 +1083,8 @@ pub fn poll_choices() -> Vec<(i64, String)> {
         )
     };
     vec![
+        (5, seconds(5)),
+        (15, seconds(15)),
         (30, seconds(30)),
         (60, minutes(1)),
         (300, minutes(5)),
@@ -1664,7 +1808,8 @@ mod tests {
             TextSize::Larger
         );
         assert_eq!(MarkRead::from_index(99), MarkRead::Immediately);
-        assert_eq!(nearest(&poll_choices(), 45), 0);
+        assert_eq!(nearest(&poll_choices(), 5), 0);
+        assert_eq!(nearest(&poll_choices(), 45), 2);
         assert_eq!(nearest(&window_choices(), 100), 2);
     }
 

@@ -8,7 +8,7 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
-use super::{Event, Status, expand};
+use super::{Event, Kind, Status, expand};
 use crate::EpochMillis;
 use crate::invitation::Answer;
 
@@ -215,10 +215,18 @@ fn own_fields(
         RepeatScope::This => one(series, changed, picked, shown(series, changed, picked)),
         RepeatScope::Following | RepeatScope::All => series.clone(),
     };
+    let kind = match (&target.kind, &edited.kind) {
+        (Kind::Event | Kind::OutOfOffice(_), Kind::Event | Kind::OutOfOffice(_)) => {
+            edited.kind.clone()
+        }
+        _ => target.kind.clone(),
+    };
     Event {
         reminders: edited.reminders.clone(),
         color: edited.color.clone(),
         busy: edited.busy,
+        status: edited.status,
+        kind,
         ..target
     }
 }
@@ -256,6 +264,8 @@ fn one(series: &Event, changed: &[Event], picked: Picked, edited: Event) -> Even
         rules: Vec::new(),
         series: Some(series.id.clone()),
         original_start: Some(picked.original_start),
+        // A call the series asks for is the series' own, never one more.
+        meet_request: None,
         ..edited
     }
 }
@@ -316,6 +326,8 @@ fn split(
         series: None,
         original_start: None,
         rules,
+        // The old half keeps any call its waiting create asks for.
+        meet_request: None,
         ..edited
     };
     let mut steps = vec![Step::Save(old), Step::Save(new)];
@@ -926,6 +938,38 @@ mod tests {
         assert_eq!(new.series, None);
     }
 
+    /// A series still waiting to go out asks for its call once, on itself:
+    /// a changed occurrence or the later half of a split asks for none.
+    #[test]
+    fn the_call_a_waiting_series_asks_for_stays_on_the_series() {
+        let series = Event {
+            etag: String::new(),
+            meet_request: Some("r1".into()),
+            ..standup(&["RRULE:FREQ=DAILY;COUNT=10"])
+        };
+        let edited = moved(&series, thursday(), 1);
+        let asked = |scope| {
+            let steps = change(&series, &[], thursday(), edited.clone(), scope, "pmnew");
+            saved(&steps)
+                .iter()
+                .map(|e| (e.id.clone(), e.meet_request.clone()))
+                .collect::<Vec<_>>()
+        };
+        let r1 = Some("r1".to_string());
+        assert_eq!(
+            asked(RepeatScope::This),
+            [("standup_20260924T080000Z".to_string(), None)]
+        );
+        assert_eq!(
+            asked(RepeatScope::All),
+            [("standup".to_string(), r1.clone())]
+        );
+        assert_eq!(
+            asked(RepeatScope::Following),
+            [("standup".to_string(), r1), ("pmnew".to_string(), None)]
+        );
+    }
+
     #[test]
     fn excluded_dates_follow_their_half() {
         let series = standup(&[
@@ -1402,5 +1446,35 @@ mod tests {
             ),
             steps
         );
+    }
+
+    #[test]
+    fn guest_series_change_carries_tentative_status_and_oof_kind() {
+        let mut series = standup(&["RRULE:FREQ=DAILY;COUNT=5"]);
+        series.guests = vec![
+            crate::calendar::Guest {
+                email: "org@example.com".into(),
+                organizer: true,
+                ..Default::default()
+            },
+            crate::calendar::Guest {
+                email: "me@example.com".into(),
+                me: true,
+                ..Default::default()
+            },
+        ];
+        let edited = Event {
+            title: "Ignored title".into(),
+            status: Status::Tentative,
+            kind: Kind::OutOfOffice(Default::default()),
+            ..series.clone()
+        };
+        let steps = change(&series, &[], thursday(), edited, RepeatScope::All, "new");
+        let [Step::Save(saved)] = steps.as_slice() else {
+            panic!("one save: {steps:?}");
+        };
+        assert_eq!(saved.title, series.title);
+        assert_eq!(saved.status, Status::Tentative);
+        assert!(matches!(saved.kind, Kind::OutOfOffice(_)));
     }
 }

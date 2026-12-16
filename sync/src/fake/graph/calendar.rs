@@ -2,7 +2,7 @@
 
 use mailrs_graph::{
     Attendee, DateTimeZone, DeltaPage, GraphCalendar, GraphError, GraphEvent, ItemBody, Location,
-    Page, PatternedRecurrence, Removed, Response, ResponseStatus, nearest_color,
+    OnlineMeeting, Page, PatternedRecurrence, Removed, Response, ResponseStatus, nearest_color,
 };
 use serde_json::Value;
 
@@ -115,6 +115,15 @@ fn read_body(event: &mut GraphEvent, body: &Value) {
     if let Some(show_as) = body["showAs"].as_str() {
         event.show_as = Some(show_as.into());
     }
+    if let Some(sensitivity) = body["sensitivity"].as_str() {
+        event.sensitivity = Some(sensitivity.into());
+    }
+    if let Some(reminder_on) = body["isReminderOn"].as_bool() {
+        event.is_reminder_on = Some(reminder_on);
+    }
+    if let Some(minutes) = body["reminderMinutesBeforeStart"].as_i64() {
+        event.reminder_minutes_before_start = Some(minutes as i32);
+    }
     if let Some(place) = body["location"]["displayName"].as_str() {
         event.location = Some(Location {
             display_name: place.into(),
@@ -126,12 +135,24 @@ fn read_body(event: &mut GraphEvent, body: &Value) {
     if let Some(attendees) = field::<Vec<Attendee>>(body, "attendees") {
         event.attendees = attendees;
     }
+    if let Some(categories) = field::<Vec<String>>(body, "categories") {
+        event.categories = categories;
+    }
     if body.get("recurrence").is_some_and(Value::is_null) {
         event.recurrence = None;
         event.kind = Some("singleInstance".into());
     } else if let Some(recurrence) = field::<PatternedRecurrence>(body, "recurrence") {
         event.recurrence = Some(recurrence);
         event.kind = Some("seriesMaster".into());
+    }
+    // Graph makes a Teams meeting once and keeps it.
+    if body["isOnlineMeeting"].as_bool() == Some(true) && event.online_meeting.is_none() {
+        event.online_meeting = Some(OnlineMeeting {
+            join_url: Some(format!(
+                "https://teams.microsoft.com/l/meetup-join/{}",
+                event.id
+            )),
+        });
     }
 }
 
@@ -352,6 +373,38 @@ pub(super) fn respond(
     });
     log(s, &calendar, id);
     Ok(())
+}
+
+/// `getSchedule`: the seeded items of each address, whatever the span,
+/// and a not-found error for an address nobody seeded.
+pub(super) fn schedules(
+    s: &mut GraphState,
+    addresses: &[String],
+    _start: &str,
+    _end: &str,
+) -> Answer<Vec<mailrs_graph::ScheduleInformation>> {
+    s.refuses(Area::Calendar)?;
+    s.schedule_calls.push(addresses.to_vec());
+    Ok(addresses
+        .iter()
+        .map(|address| match s.schedules.get(&address.to_lowercase()) {
+            Some(items) => mailrs_graph::ScheduleInformation {
+                schedule_id: address.clone(),
+                schedule_items: items.clone(),
+                error: None,
+                working_hours: s.working_hours.get(&address.to_lowercase()).cloned(),
+            },
+            None => mailrs_graph::ScheduleInformation {
+                schedule_id: address.clone(),
+                schedule_items: Vec::new(),
+                error: Some(mailrs_graph::FreeBusyError {
+                    message: "The specified object was not found in the store.".into(),
+                    response_code: "ErrorMailRecipientNotFound".into(),
+                }),
+                working_hours: None,
+            },
+        })
+        .collect())
 }
 
 pub(super) fn calendar_view_of(

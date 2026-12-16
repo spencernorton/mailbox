@@ -39,6 +39,18 @@ pub struct Theme {
     /// ([`css_family`]), or empty when it is not known. The page and every
     /// body that names no font of its own read in it.
     pub font: String,
+    /// Whether mail that paints its own colours is adapted for a dark
+    /// page ([`crate::mail_colors`]) rather than kept on white paper. It
+    /// counts only when the page is dark.
+    pub adapt_mail: bool,
+}
+
+impl Theme {
+    /// Whether this page draws mail that paints its own colours adapted
+    /// for the dark.
+    pub fn adapts_mail(&self) -> bool {
+        self.dark && self.adapt_mail
+    }
 }
 
 /// The family of a GTK font name such as "Ubuntu Sans 11", quoted for
@@ -93,12 +105,16 @@ pub struct MessageView<'a> {
 }
 
 /// A body's cleaned HTML, and whether it chooses its own colours. Mail
-/// that does is written for a white page and keeps one; mail that does not
-/// takes the window's colours.
+/// that does is written for a white page and keeps one, unless the copy is
+/// the one adapted for a dark page; mail that does not takes the window's
+/// colours.
 #[derive(Debug, Clone)]
 pub struct Sanitized<'a> {
     pub html: &'a str,
     pub paints: bool,
+    /// The copy with its colours moved for a dark page, drawn on the dark
+    /// paper rather than on white.
+    pub adapted: bool,
     /// The quoted history at the end of `html`, which the page folds away
     /// behind a button.
     pub history: Option<Range<usize>>,
@@ -459,9 +475,14 @@ fn render_body(html: &mut String, view: &MessageView) {
                 // clips whatever the host paints outside it.
                 let _ = write!(
                     html,
-                    "<div class=\"body-frame\"><div class=\"body html{plain}\"><template shadowrootmode=\"open\"><style>{HTML_BODY_CSS}{TRIMMED_CSS}</style>\
+                    "<div class=\"body-frame\"><div class=\"body html{plain}\"><template shadowrootmode=\"open\"><style>{HTML_BODY_CSS}{TRIMMED_CSS}{adapted_css}</style>\
                      <div class=\"root\">",
-                    plain = if clean.paints { "" } else { " plain" },
+                    plain = match (clean.adapted, clean.paints) {
+                        (true, _) => " adapted",
+                        (false, true) => "",
+                        (false, false) => " plain",
+                    },
+                    adapted_css = if clean.adapted { adapted_body_css() } else { "" },
                 );
                 match &clean.history {
                     Some(history) => {
@@ -894,6 +915,23 @@ background:color-mix(in srgb,var(--fg) 20%,transparent)}\
 :host(.plain) details.trimmed>summary:focus-visible,.text details.trimmed>summary:focus-visible{\
 outline-color:var(--accent)}";
 
+/// Styles for a body adapted for a dark page, inside its shadow root:
+/// text and links that name no colour of their own take the adapted ink,
+/// and the quoted history's button the page's colours, as on plain mail.
+fn adapted_body_css() -> &'static str {
+    static CSS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            ":host(.adapted) .root{{color:{ink}}}:host(.adapted) a{{color:{link}}}\
+             :host(.adapted) details.trimmed>summary{{background:color-mix(in srgb,var(--fg) 12%,transparent);color:var(--dim)}}\
+             :host(.adapted) details.trimmed>summary:hover{{background:color-mix(in srgb,var(--fg) 20%,transparent)}}\
+             :host(.adapted) details.trimmed>summary:focus-visible{{outline-color:var(--accent)}}",
+            ink = crate::mail_colors::ink(),
+            link = crate::mail_colors::link(),
+        )
+    });
+    &CSS
+}
+
 /// The page's column: at most this wide, with this much room at each side
 /// of its text. The cards GTK lays above the page (`ui::page_column`)
 /// take the same column, so their edges line up with the text under them.
@@ -1105,7 +1143,7 @@ opacity 180ms cubic-bezier(0.23,1,0.32,1)}}\
 .body.text{{margin-left:0}}\
 .body.status,.html{{background:var(--surface);border-radius:12px;padding:14px;\
 border:1px solid var(--line);overflow:hidden;margin-left:0}}\
-.html{{background:#fff}}\
+.html{{background:#fff}}.html.adapted{{background:{paper}}}\
 .body-frame{{contain:paint;margin:14px 0 2px}}.body-frame>.html{{margin:0}}\
 .link-warning{{margin:14px 0;padding:12px 14px;border-radius:10px;background:color-mix(in srgb,var(--caution) 9%,var(--bg));border:1px solid var(--line);font-size:13px}}\
 .link-warning strong{{color:var(--caution)}}\
@@ -1144,6 +1182,7 @@ color:inherit;text-decoration:none;min-width:0}}\
         caution = if theme.dark { "#f8e45c" } else { "#8f5902" },
         fold = FOLD_MS,
         trimmed = TRIMMED_CSS,
+        paper = crate::mail_colors::paper(),
         receipts = receipt::css(theme.dark),
         scheme = if theme.dark { "dark" } else { "light" },
         accent = theme.accent,
@@ -1295,6 +1334,7 @@ mod tests {
             summarize: false,
             colors: None,
             font: String::new(),
+            adapt_mail: true,
         }
     }
 
@@ -1443,6 +1483,7 @@ mod tests {
             sanitized: body.html.as_deref().map(|html| Sanitized {
                 html,
                 paints,
+                adapted: false,
                 history: None,
             }),
         };
@@ -1760,6 +1801,7 @@ mod tests {
                 sanitized: Some(Sanitized {
                     html: "<p>Hi</p>",
                     paints: false,
+                    adapted: false,
                     history: None,
                 }),
             }],
@@ -2307,6 +2349,7 @@ mod tests {
             summarize: false,
             colors: None,
             font: String::new(),
+            adapt_mail: true,
         });
         assert!(dark.contains("color-scheme:dark") && dark.contains("#1e1e21"));
     }
@@ -2469,6 +2512,7 @@ mod tests {
         view.sanitized = Some(Sanitized {
             html: "<a href=\"https://evil.example\">https://bank.example</a>",
             paints: true,
+            adapted: false,
             history: None,
         });
         let page = page("Rota", vec![view]);
@@ -2488,6 +2532,7 @@ mod tests {
         view.sanitized = Some(Sanitized {
             html: "<a href=\"https://example.com/read\">Read more</a>",
             paints: true,
+            adapted: false,
             history: None,
         });
         let page = page("Reading", vec![view]);
@@ -2557,6 +2602,7 @@ mod tests {
         view.sanitized = Some(Sanitized {
             html: "<p>Hi</p>",
             paints: false,
+            adapted: false,
             history: None,
         });
         let page = page("Hi", vec![view]);

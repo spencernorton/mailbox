@@ -24,6 +24,10 @@ pub struct SmartMailbox {
     /// Allow matching Sent messages to be trashed here without another question.
     #[serde(default)]
     pub trash_sent_without_asking: bool,
+    /// A folder or label name. Alone, the mailbox lists that folder from every account and
+    /// takes dropped mail into it; with conditions, they must hold inside that folder.
+    #[serde(default)]
+    pub folder: Option<String>,
 }
 
 /// How a smart mailbox obtains its unread message count.
@@ -225,6 +229,22 @@ impl SmartMailbox {
         self.query_in(Some(account))
     }
 
+    /// The folder name, when the mailbox is that folder in every account
+    /// and nothing else: no account and no usable condition. The store
+    /// lists such a mailbox, and dropped mail moves into the folder.
+    pub fn lists_folder(&self) -> Option<&str> {
+        let folder = self.folder_name()?;
+        (self.account.is_none() && self.conditions.iter().all(|c| c.query(None).is_none()))
+            .then_some(folder)
+    }
+
+    fn folder_name(&self) -> Option<&str> {
+        self.folder
+            .as_deref()
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+    }
+
     fn query_in(&self, account: Option<&str>) -> Option<Query> {
         let mut terms = Vec::new();
         for condition in &self.conditions {
@@ -237,11 +257,18 @@ impl SmartMailbox {
                 return None;
             }
         }
-        match terms.len() {
+        let conditions = match terms.len() {
             0 => None,
             1 => terms.pop(),
             _ if self.match_all => Some(Query::And(terms)),
             _ => Some(Query::Or(terms)),
+        };
+        let folder = self
+            .folder_name()
+            .map(|f| Query::Term(Term::MailboxNamed(f.into())));
+        match (folder, conditions) {
+            (Some(folder), Some(conditions)) => Some(Query::And(vec![folder, conditions])),
+            (folder, conditions) => folder.or(conditions),
         }
     }
 }
@@ -266,7 +293,50 @@ mod tests {
             account: None,
             match_all,
             conditions,
+            folder: None,
         }
+    }
+
+    #[test]
+    fn a_folder_alone_lists_it_everywhere() {
+        let smart = SmartMailbox {
+            folder: Some(" Newsletters ".into()),
+            ..mailbox(true, vec![cond(Field::From, "  ")])
+        };
+        assert_eq!(smart.lists_folder(), Some("Newsletters"));
+        assert_eq!(
+            smart.query(),
+            Some(Query::Term(Term::MailboxNamed("Newsletters".into())))
+        );
+    }
+
+    #[test]
+    fn a_folder_with_conditions_is_a_search() {
+        let folder = || Some("Newsletters".into());
+        let from = SmartMailbox {
+            folder: folder(),
+            ..mailbox(true, vec![cond(Field::From, "ann@example.com")])
+        };
+        assert_eq!(from.lists_folder(), None);
+        assert_eq!(
+            from.query(),
+            Some(Query::And(vec![
+                Query::Term(Term::MailboxNamed("Newsletters".into())),
+                Query::Term(Term::From("ann@example.com".into())),
+            ]))
+        );
+        let one_account = SmartMailbox {
+            folder: folder(),
+            account: Some("ann@example.com".into()),
+            ..mailbox(true, vec![])
+        };
+        assert_eq!(one_account.lists_folder(), None);
+        assert!(one_account.query_for("ann@example.com").is_some());
+        let blank = SmartMailbox {
+            folder: Some("  ".into()),
+            ..mailbox(true, vec![])
+        };
+        assert_eq!((blank.lists_folder(), blank.query()), (None, None));
     }
 
     #[test]
@@ -275,6 +345,7 @@ mod tests {
         let mut one: SmartMailbox = serde_json::from_str(old).unwrap();
         let two = one.clone();
         assert!(!one.trash_sent_without_asking);
+        assert_eq!(one.folder, None);
         one.trash_sent_without_asking = true;
         let restored: SmartMailbox =
             serde_json::from_str(&serde_json::to_string(&one).unwrap()).unwrap();

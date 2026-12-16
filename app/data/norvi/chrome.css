@@ -1,0 +1,108 @@
+/* The desktop paints .navigation-sidebar at user priority. Keep the
+   Norvi sidebar's material on one enclosing pane, above that generic
+   fill, so its header, list and resize target share the same surface.
+   Named theme colours still follow the desktop's palette. */
+window.norvi-glass .inset-sidebar > .sidebar-pane {
+  background: @sidebar_bg_color;
+  transition: background-color 200ms ease;
+}
+/* Backdrop follows the compositor's decoration focus. Keyboard focus
+   can leave during a window move without deactivating its decorations. */
+window.norvi-glass:backdrop .inset-sidebar > .sidebar-pane {
+  background: transparent;
+}
+/* When the sidebar collapses into an overlay drawer over the mail list or
+   calendar, no compositor blur sits behind it inside the window. Paint a
+   solid sidebar surface and subtle elevation shadow so underlying text
+   never bleeds through. */
+window.norvi-glass .inset-sidebar.sidebar-collapsed {
+  --sidebar-bg-color: #ebebed;
+}
+window.norvi-glass.app-dark .inset-sidebar.sidebar-collapsed {
+  --sidebar-bg-color: #2e2e33;
+}
+window.norvi-glass .inset-sidebar.sidebar-collapsed .sidebar-pane,
+window.norvi-glass:backdrop .inset-sidebar.sidebar-collapsed .sidebar-pane,
+window.norvi-glass .inset-sidebar.sidebar-collapsed .sidebar-card {
+  background: #ebebed;
+}
+window.norvi-glass.app-dark .inset-sidebar.sidebar-collapsed .sidebar-pane,
+window.norvi-glass.app-dark:backdrop .inset-sidebar.sidebar-collapsed .sidebar-pane,
+window.norvi-glass.app-dark .inset-sidebar.sidebar-collapsed .sidebar-card {
+  background: #2e2e33;
+}
+window.norvi-glass .inset-sidebar.sidebar-collapsed .sidebar-pane {
+  box-shadow: 0 0 18px alpha(black, 0.22);
+}
+window.norvi-glass.app-dark .inset-sidebar.sidebar-collapsed .sidebar-pane {
+  box-shadow: 0 0 22px alpha(black, 0.45);
+}
+window.norvi-glass .sidebar-card,
+window.norvi-glass .sidebar-card .navigation-sidebar,
+window.norvi-glass .thread-list,
+window.norvi-glass .sidebar-card headerbar,
+window.norvi-glass .sidebar-card > .top-bar,
+window.norvi-glass .mail-columns > .sidebar-pane headerbar,
+window.norvi-glass .mail-columns > .sidebar-pane toolbarview > .top-bar,
+window.norvi-glass toolbarview.conversation-toolbar > .top-bar {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+}
+
+/* The rail stretches with the row, including when previews are hidden.
+   Keep 10 px in its gutter so the sender stays aligned as read state changes. */
+.thread-list {
+  --thread-unread-tint: 0.08;
+  /* Strengthen the marker against the selection tint as well as glass. */
+  --thread-indicator-color: color-mix(in oklab, var(--accent-color) 86%, black);
+}
+.app-dark .thread-list {
+  --thread-unread-tint: 0.12;
+  --thread-indicator-color: color-mix(in oklab, var(--accent-color) 86%, white);
+}
+.thread-list .thread-row .unread-indicator {
+  min-width: 4px;
+  min-height: 0;
+  margin: 8px 3px;
+}
+.thread-list .thread-row.unread .unread-indicator {
+  background: var(--thread-indicator-color);
+}
+/* Use the rail for the accent so dates stay readable over the tint. */
+.thread-list .thread-row .unread.date { color: inherit; }
+.thread-list > row:not(:selected) > .thread-row.unread {
+  border-radius: 12px;
+  background-color: alpha(var(--accent-bg-color), var(--thread-unread-tint));
+}
+.thread-list > row > .thread-row.unread .thread-text {
+  border-bottom-color: transparent;
+}
+.thread-list > row:selected {
+  box-shadow: inset 0 0 0 1px var(--thread-indicator-color);
+}
+@media (prefers-contrast: more) {
+  .thread-list,
+  .app-dark .thread-list { --thread-indicator-color: currentColor; }
+}
+
+/* Both splits use the same one-pixel inset line. Their eight-pixel
+   keyboard and drag targets stay transparent until hovered or focused. */
+window.norvi-glass .inset-sidebar > .sidebar-pane:dir(ltr),
+window.norvi-glass .mail-columns > .sidebar-pane:dir(ltr) {
+  box-shadow: inset -1px 0 var(--sidebar-border-color);
+}
+window.norvi-glass .inset-sidebar > .sidebar-pane:dir(rtl),
+window.norvi-glass .mail-columns > .sidebar-pane:dir(rtl) {
+  box-shadow: inset 1px 0 var(--sidebar-border-color);
+}
+@media (prefers-contrast: more) {
+  window.norvi-glass .inset-sidebar > .sidebar-pane:dir(ltr),
+  window.norvi-glass .mail-columns > .sidebar-pane:dir(ltr) {
+    box-shadow: inset -1px 0 color-mix(in srgb, currentColor var(--border-opacity), transparent);
+  }
+  window.norvi-glass .inset-sidebar > .sidebar-pane:dir(rtl),
+  window.norvi-glass .mail-columns > .sidebar-pane:dir(rtl) {
+    box-shadow: inset 1px 0 color-mix(in srgb, currentColor var(--border-opacity), transparent);
+  }
+}

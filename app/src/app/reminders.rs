@@ -156,8 +156,8 @@ impl App {
             let Some(link) = found
                 .ok()
                 .flatten()
-                .and_then(|event| event.conference)
-                .filter(|link| notice::joinable(link))
+                .and_then(|event| crate::meeting::join(&event))
+                .map(|join| join.url)
             else {
                 return;
             };

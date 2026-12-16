@@ -58,7 +58,7 @@ fn matches(contact: &Suggestion, query: &str) -> bool {
         || name.starts_with(query)
         || name.split_whitespace().any(|w| w.starts_with(query))
         || email
-            .split(['.', '_', '-', '@'])
+            .split(['.', '_', '-', '+', '@'])
             .any(|part| part.starts_with(query))
 }
 

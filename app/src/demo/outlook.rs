@@ -8,8 +8,9 @@ use std::sync::Arc;
 use chrono::Datelike;
 use mailrs_domain::EpochMillis;
 use mailrs_graph::{
-    DateTimeZone, EmailAddress, GraphContact, GraphEvent, MessageRule, PatternedRecurrence,
-    Recipient, RecurrencePattern, RecurrenceRange, RuleActions, RulePredicates,
+    DateTimeZone, EmailAddress, GraphContact, GraphEvent, MessageRule, OnlineMeeting,
+    PatternedRecurrence, Recipient, RecurrencePattern, RecurrenceRange, RuleActions,
+    RulePredicates,
 };
 use mailrs_store::{Db, StoreError, accounts};
 use mailrs_sync::fake::{FakeGraph, FakeMail, fill_store};
@@ -17,6 +18,10 @@ use mailrs_sync::services::microsoft::MicrosoftSettings;
 use mailrs_sync::{AccountServices, AccountSync, SyncError};
 
 pub const OUTLOOK: &str = "dana.reyes@outlook.com";
+
+/// The standup's call. A personal account's Teams link, as Graph hands
+/// one to Outlook.com.
+const STANDUP_TEAMS: &str = "https://teams.live.com/meet/9381604527";
 
 const HOUR: i64 = 60 * 60 * 1000;
 const DAY: i64 = 24 * HOUR;
@@ -138,6 +143,10 @@ pub async fn seed_outlook(
     let (master, occurrence) = standup(now);
     graph.put_event("cal-1", master);
     graph.put_event("cal-1", occurrence);
+    graph.with(|s| {
+        s.schedules = demo_schedules(now);
+        s.working_hours = demo_working_hours();
+    });
     graph.put_contact(
         "contacts-1",
         GraphContact {
@@ -174,6 +183,61 @@ pub async fn seed_outlook(
     Ok((account_id, graph, sync))
 }
 
+/// Free/busy for quick create's People tab. Rui's work calendar shares
+/// his weekday afternoons, taken from 14:30 to 15:30 and tentative from
+/// 16:00 to 16:30, over the weeks around `now`; Dana's own calendar is
+/// clear then. Mum's family address is outside any organization, so
+/// Graph says nothing about her.
+fn demo_schedules(
+    now: EpochMillis,
+) -> std::collections::BTreeMap<String, Vec<mailrs_graph::ScheduleItem>> {
+    let today = chrono::DateTime::from_timestamp_millis(now)
+        .unwrap_or_default()
+        .date_naive();
+    let at = |day: chrono::NaiveDate, time: &str| DateTimeZone {
+        date_time: format!("{day}T{time}"),
+        time_zone: "UTC".into(),
+    };
+    let mut rui = Vec::new();
+    for offset in -7..28 {
+        let day = today + chrono::Duration::days(offset);
+        if day.weekday().num_days_from_monday() >= 5 {
+            continue;
+        }
+        for (status, start, end) in [
+            ("busy", "14:30:00", "15:30:00"),
+            ("tentative", "16:00:00", "16:30:00"),
+        ] {
+            rui.push(mailrs_graph::ScheduleItem {
+                status: status.into(),
+                start: at(day, start),
+                end: at(day, end),
+            });
+        }
+    }
+    std::collections::BTreeMap::from([
+        ("rui@work.example".to_string(), rui),
+        (OUTLOOK.to_string(), Vec::new()),
+    ])
+}
+
+/// Rui works nine to five, Monday to Friday, on the clock Lisbon shares
+/// with London, by the Windows name Outlook gives it.
+fn demo_working_hours() -> std::collections::BTreeMap<String, mailrs_graph::GraphWorkingHours> {
+    let weekdays = ["monday", "tuesday", "wednesday", "thursday", "friday"];
+    std::collections::BTreeMap::from([(
+        "rui@work.example".to_string(),
+        mailrs_graph::GraphWorkingHours {
+            days_of_week: weekdays.iter().map(|d| d.to_string()).collect(),
+            start_time: "09:00:00.0000000".into(),
+            end_time: "17:00:00.0000000".into(),
+            time_zone: Some(mailrs_graph::GraphTimeZone {
+                name: "GMT Standard Time".into(),
+            }),
+        },
+    )])
+}
+
 /// A weekly standup on Monday mornings that started a few weeks ago, with
 /// one occurrence. Graph names a series only through its occurrences, so
 /// the calendar delta finds the master through that one.
@@ -197,6 +261,9 @@ fn standup(now: EpochMillis) -> (GraphEvent, GraphEvent) {
         end: Some(at(start, "09:15:00.0000000")),
         kind: Some("seriesMaster".into()),
         show_as: Some("busy".into()),
+        online_meeting: Some(OnlineMeeting {
+            join_url: Some(STANDUP_TEAMS.into()),
+        }),
         recurrence: Some(PatternedRecurrence {
             pattern: RecurrencePattern {
                 kind: "weekly".into(),
@@ -222,6 +289,9 @@ fn standup(now: EpochMillis) -> (GraphEvent, GraphEvent) {
         series_master_id: Some("standup".into()),
         original_start: Some(format!("{next}T09:00:00Z")),
         etag: Some("W/\"1\"".into()),
+        online_meeting: Some(OnlineMeeting {
+            join_url: Some(STANDUP_TEAMS.into()),
+        }),
         ..GraphEvent::default()
     };
     (master, occurrence)

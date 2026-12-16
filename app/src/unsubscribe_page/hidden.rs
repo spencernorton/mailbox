@@ -42,6 +42,8 @@ pub struct Waits {
     pub settle: Duration,
     /// See `AGAIN`.
     pub again: Duration,
+    /// How long a script has to answer: `LIMIT`, as a load has.
+    pub script: Duration,
 }
 
 impl Default for Waits {
@@ -49,6 +51,7 @@ impl Default for Waits {
         Waits {
             settle: SETTLE,
             again: AGAIN,
+            script: LIMIT,
         }
     }
 }
@@ -206,10 +209,15 @@ impl<E: Engine> Hidden<E> {
             }
             // A page mid-navigation may answer nothing at all, and that
             // is not an answer where it stands.
-            if let Some(now) = self.length().await
-                && now != before
+            match self
+                .run(LENGTH)
+                .await
+                .map(|now| now.trim().parse::<usize>())
             {
-                return false;
+                Ok(Ok(now)) if now != before => return false,
+                // A hung page makes each glance wait a script's limit; only a navigation is left to see.
+                Err(PageError::Timeout) => return matches!(hear.try_recv(), Ok(Some(()))),
+                _ => {}
             }
             let Some(rest) = left.checked_sub(GLANCE) else {
                 return false;
@@ -239,8 +247,14 @@ impl<E: Engine> Hidden<E> {
         }
     }
 
+    /// Runs `script` in the page, for at most `script` of the waits: a
+    /// page whose script hangs its web process never answers.
     async fn run(&self, script: &str) -> Result<String, PageError> {
-        self.engine.run(script).await.map_err(PageError::Script)
+        let limit = glib::timeout_future(self.waits.script);
+        match select(self.engine.run(script), limit).await {
+            Either::Left((answer, _)) => answer.map_err(PageError::Script),
+            Either::Right(_) => Err(PageError::Timeout),
+        }
     }
 
     async fn read(&self) -> Result<PageForm, PageError> {
@@ -350,4 +364,94 @@ fn held(answer: &str) -> Result<(), PageError> {
         return Ok(());
     }
     Err(PageError::Changed)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl<E> Hidden<E> {
+    pub fn engine(&self) -> &E {
+        &self.engine
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An engine whose page never answers a script, as one whose script
+    /// hangs its web process.
+    struct Hung;
+
+    impl Engine for Hung {
+        fn start(_: Rc<State>) -> Hung {
+            Hung
+        }
+        fn load(&self, _: &str) {}
+        fn at(&self) -> String {
+            String::new()
+        }
+        fn run(&self, _: &str) -> LocalBoxFuture<'_, Result<String, String>> {
+            Box::pin(futures::future::pending())
+        }
+    }
+
+    #[test]
+    fn a_script_the_page_never_answers_ends_as_a_timeout() {
+        let page = Hidden::<Hung>::with_waits(Waits {
+            settle: Duration::ZERO,
+            again: Duration::ZERO,
+            script: Duration::from_millis(50),
+        });
+        // Far past the script's limit: a read still waiting then waits for ever.
+        let read = glib::MainContext::new().block_on(async {
+            match select(page.reread(), glib::timeout_future(Duration::from_secs(5))).await {
+                Either::Left((read, _)) => Some(read),
+                Either::Right(_) => None,
+            }
+        });
+        assert_eq!(read, Some(Err(PageError::Timeout)), "the read hung");
+    }
+
+    /// An engine whose page answers the glance before the press and the
+    /// press itself, then never again, as one whose button sets off a
+    /// script that hangs its web process.
+    struct HangsOncePressed(RefCell<Vec<&'static str>>);
+
+    impl Engine for HangsOncePressed {
+        fn start(_: Rc<State>) -> HangsOncePressed {
+            HangsOncePressed(RefCell::new(vec![r#"{"missing":[]}"#, "10"]))
+        }
+        fn load(&self, _: &str) {}
+        fn at(&self) -> String {
+            String::new()
+        }
+        fn run(&self, _: &str) -> LocalBoxFuture<'_, Result<String, String>> {
+            match self.0.borrow_mut().pop() {
+                Some(answer) => Box::pin(futures::future::ready(Ok(answer.to_string()))),
+                None => Box::pin(futures::future::pending()),
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_that_stops_answering_once_pressed_is_not_glanced_at_again() {
+        let page = Hidden::<HangsOncePressed>::with_waits(Waits {
+            settle: Duration::ZERO,
+            again: Duration::ZERO,
+            script: Duration::from_millis(50),
+        });
+        // Glancing on would take AFTER's 5 s in pauses alone, and a whole
+        // script limit per glance on a real page.
+        let pressed = glib::MainContext::new().block_on(async {
+            let press = page.submit(&Plan::default(), "me@example.com");
+            match select(press, glib::timeout_future(Duration::from_secs(3))).await {
+                Either::Left((pressed, _)) => Some(pressed),
+                Either::Right(_) => None,
+            }
+        });
+        assert_eq!(
+            pressed,
+            Some(Err(PageError::Timeout)),
+            "glanced on at a hung page"
+        );
+    }
 }

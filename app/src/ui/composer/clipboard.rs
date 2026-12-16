@@ -99,6 +99,7 @@ pub(super) mod checks {
                 encrypt_when_possible: false,
             },
             Default::default(),
+            None,
             Draft::new(1, address),
             ComposeFormat::Rich,
             |_, _, _| {},

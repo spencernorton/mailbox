@@ -1123,9 +1123,178 @@ CREATE TABLE microsoft_shared (
     // Retire refresh callbacks after a sign-in or removal, even if an
     // account id is reused for the same address.
     "ALTER TABLE accounts ADD COLUMN microsoft_session TEXT;",
+    // Passage vectors for search by meaning (store::embeddings). One row
+    // per passage; the vector is the model's dimension of little-endian
+    // f32. Deleting the message takes its vectors with it.
+    r#"
+CREATE TABLE IF NOT EXISTS embeddings (
+    account_id INTEGER NOT NULL,
+    message_id TEXT NOT NULL,
+    passage    INTEGER NOT NULL,
+    vector     BLOB NOT NULL,
+    PRIMARY KEY (account_id, message_id, passage),
+    FOREIGN KEY (account_id, message_id) REFERENCES messages(account_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS embeddings_by_account ON embeddings(account_id);
+"#,
     // An IMAP account shows only the folders the person subscribes to,
     // as Thunderbird does, unless this asks for every folder.
     "ALTER TABLE accounts ADD COLUMN all_folders INTEGER NOT NULL DEFAULT 0;",
+    // Generic cross-account plugin/extension storage: virtual folder items
+    // and per-plugin persistent key-value state.
+    r#"
+CREATE TABLE IF NOT EXISTS plugin_items (
+    id            INTEGER PRIMARY KEY,
+    plugin_id     TEXT NOT NULL,
+    folder_id     TEXT NOT NULL,
+    account_id    INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    thread_id     TEXT NOT NULL,
+    message_id    TEXT,
+    status        TEXT NOT NULL DEFAULT 'queued',
+    summary       TEXT NOT NULL DEFAULT '',
+    detail_url    TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL,
+    UNIQUE (plugin_id, folder_id, account_id, thread_id)
+);
+CREATE INDEX IF NOT EXISTS plugin_items_folder_idx
+    ON plugin_items(plugin_id, folder_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS plugin_kv (
+    plugin_id  TEXT NOT NULL,
+    key        TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (plugin_id, key)
+);
+"#,
+    // The search index (store::search): a document per message, its words
+    // in FTS5 and its passage vectors, which move here from `embeddings`.
+    // Triggers keep it in step with messages and bodies. A body's words
+    // stay after the body cache drops the body, and a document marked
+    // kept stays after its message leaves with the sync window. A doc
+    // number is an INTEGER PRIMARY KEY, so a VACUUM keeps it.
+    r#"
+CREATE TABLE search_docs (
+    doc        INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    message_id TEXT NOT NULL,
+    thread_id  TEXT NOT NULL,
+    date       INTEGER NOT NULL,
+    kept       INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (account_id, message_id)
+);
+CREATE INDEX search_docs_by_thread ON search_docs(account_id, thread_id);
+CREATE INDEX search_docs_by_date ON search_docs(account_id, date);
+CREATE VIRTUAL TABLE search_text USING fts5(
+    subject, people, body,
+    tokenize = 'unicode61 remove_diacritics 2',
+    prefix = '2 3'
+);
+CREATE TABLE search_vectors (
+    doc     INTEGER NOT NULL REFERENCES search_docs(doc) ON DELETE CASCADE,
+    passage INTEGER NOT NULL,
+    vector  BLOB NOT NULL,
+    PRIMARY KEY (doc, passage)
+);
+-- How far the index has read each account's mail older than its window:
+-- the next page's cursor, and whether it reached the end.
+CREATE TABLE search_history (
+    account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+    cursor     TEXT,
+    done       INTEGER NOT NULL DEFAULT 0
+);
+
+INSERT INTO search_docs (account_id, message_id, thread_id, date)
+    SELECT account_id, id, thread_id, date FROM messages;
+INSERT INTO search_text (rowid, subject, people, body)
+    SELECT d.doc, m.subject, penguin_people(m.from_name, m.from_addr, m.to_addrs, m.cc_addrs),
+           coalesce(nullif(penguin_mail_text(y.text, y.html), ''), m.snippet)
+    FROM search_docs d
+    JOIN messages m ON m.account_id = d.account_id AND m.id = d.message_id
+    LEFT JOIN bodies y ON y.account_id = d.account_id AND y.message_id = d.message_id;
+INSERT INTO search_vectors (doc, passage, vector)
+    SELECT d.doc, e.passage, e.vector FROM embeddings e
+    JOIN search_docs d ON d.account_id = e.account_id AND d.message_id = e.message_id;
+DROP TABLE embeddings;
+-- The old step embedded an HTML-only body as its head alone. Mail whose
+-- body is here and holds one passage is embedded again with its words.
+DELETE FROM search_vectors WHERE doc IN (
+    SELECT v.doc FROM search_vectors v
+    JOIN search_docs d ON d.doc = v.doc
+    JOIN bodies y ON y.account_id = d.account_id AND y.message_id = d.message_id
+    GROUP BY v.doc HAVING count(*) = 1);
+
+CREATE TRIGGER search_message_added AFTER INSERT ON messages
+BEGIN
+    INSERT INTO search_docs (account_id, message_id, thread_id, date)
+        VALUES (NEW.account_id, NEW.id, NEW.thread_id, NEW.date)
+        ON CONFLICT (account_id, message_id) DO UPDATE
+        SET thread_id = excluded.thread_id, date = excluded.date, kept = 0;
+    INSERT INTO search_text (rowid, subject, people, body)
+        SELECT d.doc, '', '', '' FROM search_docs d
+        WHERE d.account_id = NEW.account_id AND d.message_id = NEW.id
+          AND NOT EXISTS (SELECT 1 FROM search_text t WHERE t.rowid = d.doc);
+    UPDATE search_text
+        SET subject = NEW.subject,
+            people = penguin_people(NEW.from_name, NEW.from_addr, NEW.to_addrs, NEW.cc_addrs),
+            body = CASE WHEN body = '' THEN NEW.snippet ELSE body END
+        WHERE rowid = (SELECT doc FROM search_docs WHERE account_id = NEW.account_id AND message_id = NEW.id);
+END;
+CREATE TRIGGER search_message_changed
+AFTER UPDATE OF thread_id, date, subject, from_name, from_addr, to_addrs, cc_addrs ON messages
+BEGIN
+    UPDATE search_docs SET thread_id = NEW.thread_id, date = NEW.date
+        WHERE account_id = NEW.account_id AND message_id = NEW.id;
+    UPDATE search_text
+        SET subject = NEW.subject,
+            people = penguin_people(NEW.from_name, NEW.from_addr, NEW.to_addrs, NEW.cc_addrs)
+        WHERE rowid = (SELECT doc FROM search_docs WHERE account_id = NEW.account_id AND message_id = NEW.id);
+END;
+CREATE TRIGGER search_message_gone AFTER DELETE ON messages
+BEGIN
+    DELETE FROM search_docs
+        WHERE account_id = OLD.account_id AND message_id = OLD.id AND kept = 0;
+END;
+CREATE TRIGGER search_doc_gone AFTER DELETE ON search_docs
+BEGIN
+    DELETE FROM search_text WHERE rowid = OLD.doc;
+    DELETE FROM search_vectors WHERE doc = OLD.doc;
+END;
+-- A body brings its words. When they differ from the words the index
+-- holds (the preview, before a body came), the message's vectors go, so
+-- it is embedded again with them; a body fetched again after the cache
+-- let it go brings the same words and changes nothing.
+CREATE TRIGGER search_body_added AFTER INSERT ON bodies
+WHEN penguin_mail_text(NEW.text, NEW.html) <> ''
+BEGIN
+    DELETE FROM search_vectors
+        WHERE doc = (SELECT d.doc FROM search_docs d JOIN search_text t ON t.rowid = d.doc
+                     WHERE d.account_id = NEW.account_id AND d.message_id = NEW.message_id
+                       AND t.body <> penguin_mail_text(NEW.text, NEW.html));
+    UPDATE search_text SET body = penguin_mail_text(NEW.text, NEW.html)
+        WHERE rowid = (SELECT doc FROM search_docs WHERE account_id = NEW.account_id AND message_id = NEW.message_id)
+          AND body <> penguin_mail_text(NEW.text, NEW.html);
+END;
+CREATE TRIGGER search_body_changed AFTER UPDATE OF text, html ON bodies
+WHEN penguin_mail_text(NEW.text, NEW.html) <> ''
+BEGIN
+    DELETE FROM search_vectors
+        WHERE doc = (SELECT d.doc FROM search_docs d JOIN search_text t ON t.rowid = d.doc
+                     WHERE d.account_id = NEW.account_id AND d.message_id = NEW.message_id
+                       AND t.body <> penguin_mail_text(NEW.text, NEW.html));
+    UPDATE search_text SET body = penguin_mail_text(NEW.text, NEW.html)
+        WHERE rowid = (SELECT doc FROM search_docs WHERE account_id = NEW.account_id AND message_id = NEW.message_id)
+          AND body <> penguin_mail_text(NEW.text, NEW.html);
+END;
+"#,
+    // The words the search index holds, with how many documents hold
+    // each, read straight from `search_text` (it stores nothing of its
+    // own), so a search can tell a word the index never saw and find the
+    // nearest one it did (`store::search::lexical`).
+    r#"
+CREATE VIRTUAL TABLE search_words USING fts5vocab(search_text, row);
+"#,
 ];
 
 /// How long the copy taken before a migration stays once the store has
@@ -1305,6 +1474,32 @@ pub(crate) fn configure(conn: &Connection) -> Result<()> {
                 .to_lowercase())
         },
     )?;
+    // The search index's triggers read a message's people and a body's
+    // words through these (store::search).
+    conn.create_scalar_function(
+        crate::search::PEOPLE,
+        4,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            Ok(crate::search::people(
+                ctx.get::<Option<String>>(0)?.as_deref(),
+                ctx.get::<Option<String>>(1)?.as_deref(),
+                &ctx.get::<Option<String>>(2)?.unwrap_or_default(),
+                &ctx.get::<Option<String>>(3)?.unwrap_or_default(),
+            ))
+        },
+    )?;
+    conn.create_scalar_function(
+        crate::search::MAIL_TEXT,
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            Ok(crate::search::mail_text(
+                ctx.get::<Option<String>>(0)?.as_deref(),
+                ctx.get::<Option<String>>(1)?.as_deref(),
+            ))
+        },
+    )?;
     // An event description may be the HTML Google Calendar's own editor
     // writes; a search matches the words it shows, not its tags.
     conn.create_scalar_function(
@@ -1320,11 +1515,33 @@ pub(crate) fn configure(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
     let current = usize::try_from(schema_version(conn)?).unwrap_or(0);
     for (index, sql) in migrations.iter().enumerate().skip(current) {
         let tx = conn.transaction()?;
-        tx.execute_batch(sql)?;
+        // Norvi shipped `embeddings` at version 69 before upstream shipped
+        // `accounts.all_folders` at version 69. If an upstream v69 database
+        // already has `all_folders`, create `embeddings` instead so both
+        // histories converge cleanly at version 70.
+        if index == 69
+            && sql.contains("ADD COLUMN all_folders")
+            && has_column(&tx, "accounts", "all_folders")?
+        {
+            tx.execute_batch(migrations[68])?;
+        } else {
+            tx.execute_batch(sql)?;
+        }
         tx.pragma_update(None, "user_version", (index + 1) as i64)?;
         tx.commit()?;
     }

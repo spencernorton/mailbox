@@ -119,6 +119,12 @@ pub struct OpenThread {
     reports: HashMap<String, bool>,
     /// The cleaned HTML of each body the page draws, by message id.
     cleaned: HashMap<String, page::Cleaned>,
+    /// Whether the page last drawn adapts mail that paints its own colours
+    /// for the dark ([`crate::render::Theme::adapts_mail`]).
+    adapting: bool,
+    /// The messages the reader asked to see in their sender's colours on
+    /// a page that adapts the rest.
+    original_colors: HashSet<String>,
     /// The articles last built, and what the page on screen holds.
     drawn: page::Drawn,
 }
@@ -174,6 +180,8 @@ impl OpenThread {
             receipts_answered: HashSet::new(),
             reports: HashMap::new(),
             cleaned: HashMap::new(),
+            adapting: false,
+            original_colors: HashSet::new(),
             drawn: page::Drawn::default(),
         }
     }
@@ -674,6 +682,8 @@ mod tests {
             receipts_answered: HashSet::new(),
             reports: HashMap::new(),
             cleaned: HashMap::new(),
+            adapting: false,
+            original_colors: HashSet::new(),
             drawn: super::page::Drawn::default(),
         }
     }

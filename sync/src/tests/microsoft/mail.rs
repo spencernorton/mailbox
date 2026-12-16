@@ -122,6 +122,33 @@ async fn check_for_mail_reads_every_folder_before_the_slow_poll_is_due() {
     assert!(!h.stored(&id).await);
 }
 
+/// When resolving an unpaired removal fails during a slow poll, the slow
+/// poll stays due so the very next retry reads the non-Inbox folders again
+/// instead of silently skipping them for five minutes.
+#[tokio::test]
+async fn a_failed_slow_poll_lookup_retries_every_folder_on_the_next_look() {
+    let h = outlook().await;
+    h.sync.services().mail.set_window_open(true);
+    let junk = h.fake.folder_id("junkemail");
+    let id = h.fake.deliver(&junk, fresh());
+    h.bootstrap_all().await;
+    h.look().await;
+    assert!(h.stored(&id).await);
+
+    h.fake.delete(&id);
+    h.fake.with(|s| {
+        s.fail_next_messages = Some(mailrs_graph::GraphError::Network("transient".into()));
+    });
+    h.sync.services().mail.check_now();
+    assert!(h.sync.look_for_mail().await.is_err());
+    assert!(h.stored(&id).await, "the failed look did not commit");
+
+    // Without another check_now(), the retry must still poll Junk Email and
+    // apply the removal once the lookup succeeds.
+    h.look().await;
+    assert!(!h.stored(&id).await);
+}
+
 #[tokio::test]
 async fn marks_changed_elsewhere_come_back_whole() {
     let h = outlook().await;
@@ -433,4 +460,125 @@ async fn a_microsoft_account_offers_folders_tags_and_focus() {
     assert!(!offers.labels && offers.tags && offers.focused && !offers.categories);
     assert!(offers.calendar && offers.contacts && offers.rules && offers.auto_reply);
     assert!(!offers.event_files && !offers.moves_events && offers.calendar_list);
+}
+
+#[tokio::test]
+async fn fast_poll_cadence_scales_on_throttle_and_recovers() {
+    use std::time::Duration;
+    let h = outlook().await;
+    h.sync.services().mail.set_window_open(true);
+    assert_eq!(
+        h.sync.services().mail.poll_interval(),
+        Some(Duration::from_secs(5)),
+        "open window polls Inbox every 5 seconds"
+    );
+    h.sync.services().mail.set_window_open(false);
+    assert_eq!(
+        h.sync.services().mail.poll_interval(),
+        Some(Duration::from_secs(15)),
+        "tray mode polls Inbox every 15 seconds rather than 15 minutes"
+    );
+    h.sync.services().mail.set_window_open(true);
+    h.bootstrap_all().await;
+    h.fake.refuse(
+        crate::fake::Area::Mail,
+        mailrs_graph::GraphError::Throttled { retry_after: None },
+    );
+    assert!(h.sync.incremental().await.is_err());
+    assert_eq!(
+        h.sync.services().mail.poll_interval(),
+        Some(Duration::from_secs(10)),
+        "throttle backs off active polling smoothly"
+    );
+    h.fake.with(|s| {
+        s.refused.remove(&crate::fake::Area::Mail);
+    });
+    h.look().await;
+    assert_eq!(
+        h.sync.services().mail.poll_interval(),
+        Some(Duration::from_secs(5)),
+        "a clean poll restores fast polling"
+    );
+}
+
+#[tokio::test]
+async fn count_probe_catches_rule_filed_non_inbox_mail_before_slow_poll() {
+    let h = outlook().await;
+    h.sync.services().mail.set_window_open(true);
+    let news = h.fake.add_folder("Newsletters", None);
+    h.bootstrap_all().await;
+    assert!(h.sync.services().mail.follow(&news));
+    h.look().await;
+    // Deliver directly into Newsletters (as an Exchange rule does), bypassing Inbox.
+    let id = h.fake.deliver(&news, fresh());
+    // Immediate look before the 15s count probe skips Newsletters.
+    h.look().await;
+    assert!(!h.stored(&id).await);
+    // Once the count probe is due, the single mailFolders count check detects
+    // the moved item count and pulls the new message right away.
+    let crate::AnyMail::Microsoft(ms) = &h.sync.services().mail else {
+        panic!("expected Microsoft backend");
+    };
+    ms.expire_count_probe();
+    h.look().await;
+    assert!(
+        h.stored(&id).await,
+        "count probe catches non-Inbox arrival without waiting for slow poll"
+    );
+}
+
+#[tokio::test]
+async fn followed_custom_folders_survive_restart_via_sync_state() {
+    let h = outlook().await;
+    let news = h.fake.add_folder("Newsletters", None);
+    h.bootstrap_all().await;
+    assert!(h.sync.services().mail.follow(&news));
+    h.look().await;
+    // Simulate a fresh process restart by recreating the Microsoft services
+    // over the same database and FakeGraph.
+    let services = crate::AccountServices::microsoft(
+        std::sync::Arc::clone(&h.fake),
+        crate::MicrosoftSettings {
+            shared: false,
+            address: "me@example.com".into(),
+            provider_name: "Microsoft 365".into(),
+            window_days: crate::DEFAULT_WINDOW_DAYS,
+        },
+    );
+    let sync = crate::AccountSync::new(
+        h.account_id,
+        services,
+        h.db.clone(),
+        async_channel::unbounded().0,
+    );
+    let id = h.fake.deliver(&news, fresh());
+    sync.incremental().await.unwrap();
+    assert!(
+        h.stored(&id).await,
+        "custom folder persisted in sync_state keeps syncing after restart"
+    );
+}
+
+#[tokio::test]
+async fn follow_mailbox_downloads_and_follows_custom_folder_on_microsoft() {
+    let h = outlook().await;
+    let queue = h.fake.add_folder("Unsubscribe Queue", None);
+    let existing = h.fake.deliver(&queue, fresh());
+    h.bootstrap_all().await;
+
+    h.sync
+        .follow_mailbox(&queue)
+        .await
+        .expect("follow_mailbox works for Microsoft custom folders");
+    assert!(
+        h.stored(&existing).await,
+        "follow_mailbox downloads existing messages in the custom folder"
+    );
+
+    let later = h.fake.deliver(&queue, fresh());
+    h.look().await;
+    assert!(
+        h.stored(&later).await,
+        "follow_mailbox registers the folder for subsequent delta syncs"
+    );
 }

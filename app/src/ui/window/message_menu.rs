@@ -52,6 +52,9 @@ pub(super) struct Message {
     /// A message from its own bytes, in no mailbox, so nothing files,
     /// marks or labels it.
     pub loose: bool,
+    /// Whether the message shows adapted for the dark style, or `None`
+    /// when there is nothing to switch, for the colours item.
+    pub colors: Option<bool>,
 }
 
 /// What the menu needs about one message of `open`. `None` when the thread
@@ -80,6 +83,7 @@ pub(super) fn message_of(open: &OpenThread, message_id: &str) -> Option<Message>
             .filter(|shown| !shown.trim().is_empty()),
         alone: open.messages.len() == 1,
         loose: open.is_loose(),
+        colors: open.adapted_colors(message_id),
     })
 }
 
@@ -118,6 +122,11 @@ pub(super) enum Item {
     Tags,
     Export,
     CopyAddress,
+    /// Shows a message adapted for the dark style in its sender's colours.
+    OriginalColors,
+    /// Adapts a message shown in its sender's colours for the dark style
+    /// again.
+    AdaptColors,
 }
 
 impl Item {
@@ -142,6 +151,8 @@ impl Item {
             Item::Tags => gettext("Tags…"),
             Item::Export => gettext("Export…"),
             Item::CopyAddress => gettext("Copy Address"),
+            Item::OriginalColors => gettext("Show Original Colors"),
+            Item::AdaptColors => gettext("Adapt Colors to Dark Style"),
         }
     }
 
@@ -163,6 +174,7 @@ impl Item {
             Item::Tags => "win.message-tag",
             Item::Export => "win.message-export",
             Item::CopyAddress => "win.message-copy-address",
+            Item::OriginalColors | Item::AdaptColors => "win.message-colors",
         })
     }
 }
@@ -178,6 +190,11 @@ pub(super) fn groups(message: &Message, mailbox: &Mailbox, offers: Offers) -> Ve
     let mut out = vec![Item::Export];
     if message.sender.is_some() {
         out.push(Item::CopyAddress);
+    }
+    match message.colors {
+        Some(true) => out.push(Item::OriginalColors),
+        Some(false) => out.push(Item::AdaptColors),
+        None => {}
     }
     if message.loose {
         groups.push(out);
@@ -463,6 +480,7 @@ mod tests {
             from: Some("Ana".into()),
             alone: false,
             loose: false,
+            colors: None,
         }
     }
 
@@ -497,6 +515,25 @@ mod tests {
                 Item::CopyAddress
             ]
         );
+    }
+
+    /// The colours item shows only where there is something to switch,
+    /// and says which way it goes.
+    #[test]
+    fn the_colours_item_switches_the_way_the_message_is_not_shown() {
+        let adapted = Message {
+            colors: Some(true),
+            ..message()
+        };
+        let original = Message {
+            colors: Some(false),
+            loose: true,
+            ..message()
+        };
+        assert!(items(&adapted, &inbox()).ends_with(&[Item::CopyAddress, Item::OriginalColors]));
+        assert!(items(&original, &inbox()).ends_with(&[Item::CopyAddress, Item::AdaptColors]));
+        assert!(!items(&message(), &inbox()).contains(&Item::OriginalColors));
+        assert_eq!(Item::AdaptColors.action(), Item::OriginalColors.action());
     }
 
     #[test]

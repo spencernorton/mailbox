@@ -6,12 +6,12 @@
 //! assistant waits for that first sync itself (`crate::calendar`), then
 //! reads through the same calls.
 
-use mailrs_domain::calendar::{Calendar, Event, Occurrence};
+use mailrs_domain::calendar::{Calendar, Event, Occurrence, Schedule};
 use mailrs_domain::{AccountId, EpochMillis};
 use mailrs_store::calendar::{self as store, CalendarScope};
 
 use super::CalendarCopy;
-use crate::{Accounts, SyncError};
+use crate::{Accounts, BackendError, CalendarService, SyncError};
 
 /// One account's calendars as the sidebar lists them.
 #[derive(Debug, Clone, PartialEq)]
@@ -119,6 +119,27 @@ impl<A: Accounts> CalendarCopy<A> {
                     .collect())
             })
             .await?)
+    }
+
+    /// What the calendars of `addresses` say about their time from `from`
+    /// to `to`, asked of the server through `account_id`, for help with
+    /// picking a time when inviting them. Nothing is stored. An account
+    /// whose provider shares no free/busy answers `Unsupported`.
+    pub async fn schedules(
+        &self,
+        account_id: AccountId,
+        addresses: Vec<String>,
+        from: EpochMillis,
+        to: EpochMillis,
+    ) -> Result<Vec<Schedule>, SyncError> {
+        let services = self
+            .accounts
+            .services(account_id)
+            .ok_or(SyncError::UnknownAccount(account_id))?;
+        let calendar = services
+            .calendar
+            .ok_or(SyncError::Backend(BackendError::Unsupported))?;
+        Ok(calendar.schedules(&addresses, from, to).await?)
     }
 
     /// Shows or hides a calendar's events on this computer. The provider

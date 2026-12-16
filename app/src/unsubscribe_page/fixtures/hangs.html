@@ -1,0 +1,19 @@
+<!doctype html>
+<!--
+  A page whose script never stops, as a broken or hostile one may. The
+  loop starts just after the load ends, so the load finishes and every
+  script the run sends afterwards waits on a web process that never
+  answers.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Leave the Example list</title>
+  </head>
+  <body>
+    <h1>Leave the Example list</h1>
+    <script>
+      addEventListener("load", () => setTimeout(() => { for (;;) {} }));
+    </script>
+  </body>
+</html>

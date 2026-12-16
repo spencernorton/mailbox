@@ -137,7 +137,9 @@ impl Aftermath {
 fn relists(action: &MailAction, mailbox: &Mailbox) -> bool {
     match mailbox {
         Mailbox::Folder { .. } => moves_mail(action) && !leaves(action, mailbox),
-        Mailbox::Smart(_) | Mailbox::Search { .. } => true,
+        // A smart folder lists from the store, whose change events carry it.
+        Mailbox::Smart(smart) => smart.lists_folder().is_none(),
+        Mailbox::Search { .. } => true,
         _ => false,
     }
 }
@@ -163,14 +165,16 @@ fn moves_mail(action: &MailAction) -> bool {
 
 /// Whether `action` takes its targets out of `mailbox`'s list.
 pub(super) fn leaves(action: &MailAction, mailbox: &Mailbox) -> bool {
+    // A plugin's folder lists its items, which only these take out.
+    if matches!(mailbox, Mailbox::Plugin(_)) {
+        return takes_out(action);
+    }
     match action {
         MailAction::Triage(triage) => leaves_list(mailbox, triage),
         MailAction::Mute { muted: true } => leaves_list(mailbox, &TriageAction::Mute),
         MailAction::Mute { muted: false } => leaves_list(mailbox, &TriageAction::Unmute),
-        // A reminder archives the mail and lists it under Remind Me.
-        MailAction::Remind { .. } => {
-            *mailbox != Mailbox::Reminders && leaves_list(mailbox, &TriageAction::Archive)
-        }
+        // A reminder archives the mail, which Remind Me then lists.
+        MailAction::Remind { .. } => leaves_list(mailbox, &TriageAction::Archive),
         MailAction::CancelReminder => *mailbox == Mailbox::Reminders,
         MailAction::DismissFollowUp => *mailbox == Mailbox::FollowUp,
         MailAction::Flag(_) | MailAction::Label { .. } => false,
@@ -204,13 +208,15 @@ fn leaves_list(mailbox: &Mailbox, action: &TriageAction) -> bool {
                 && *set != MailSet::Mailbox(id.clone())
         }),
         TriageAction::Unstar => removes(&MailSet::flagged()),
-        TriageAction::Archive => !matches!(folder, Some(Folder::AllMail | Folder::Archive)),
+        TriageAction::Archive => {
+            !matches!(folder, Some(Folder::AllMail | Folder::Archive)) && !lists_by_mark(mailbox)
+        }
         TriageAction::Trash => folder != Some(Folder::Trash),
         TriageAction::Junk => folder != Some(Folder::Junk),
         TriageAction::Untrash => folder == Some(Folder::Trash),
         TriageAction::NotJunk => folder == Some(Folder::Junk),
         TriageAction::Mute => {
-            !matches!(folder, Some(Folder::AllMail | Folder::Archive)) && !lists_muted(mailbox)
+            !matches!(folder, Some(Folder::AllMail | Folder::Archive)) && !lists_by_mark(mailbox)
         }
         TriageAction::Unmute => lists_muted(mailbox),
         _ => false,
@@ -236,9 +242,52 @@ fn listed_set(mailbox: &Mailbox) -> Option<MailSet> {
     }
 }
 
+/// Whether `mailbox` lists mail by what it carries rather than where it
+/// sits: a mark such as Flagged's or Muted's, a flag colour, a VIP sender
+/// or a reminder, and the unread or category sets the assistant lists.
+/// Archive, Mute and Remind Me take none of these away, so such a list
+/// goes on listing the mail on every account while the store holds it:
+/// `ThreadFilter` leaves out only the Trash and Spam, and Remind Me lists
+/// every reminder wherever its mail sits.
+fn lists_by_mark(mailbox: &Mailbox) -> bool {
+    matches!(
+        mailbox,
+        Mailbox::Flag(_) | Mailbox::Vips { .. } | Mailbox::Reminders
+    ) || listed_set(mailbox)
+        .is_some_and(|set| !matches!(set, MailSet::Role(_) | MailSet::Mailbox(_)))
+}
+
 /// Whether `mailbox` is the Muted list, unified or for one account.
 fn lists_muted(mailbox: &Mailbox) -> bool {
     mailbox.standard() == Some(Standard::Muted)
+}
+
+/// Whether `action` takes mail out of a plugin's folder: a delete, an
+/// archive, Spam, a move into a folder, or a move back to the Inbox. A
+/// label only added, as a Gmail move into a label is, keeps it there.
+fn takes_out(action: &MailAction) -> bool {
+    match action {
+        MailAction::Triage(
+            TriageAction::Trash
+            | TriageAction::Archive
+            | TriageAction::Junk
+            | TriageAction::MoveTo(_),
+        ) => true,
+        MailAction::Triage(TriageAction::Relabel { add, .. }) => {
+            add.contains(&MailSet::Role(Role::Inbox))
+        }
+        _ => false,
+    }
+}
+
+/// The plugin and folder ids whose items go with the mail `action` takes
+/// out of `listed`, the list a person took it in (see [`takes_out`]).
+/// What a plugin does itself is taken in no list, so it keeps them.
+pub(super) fn dismissed_by(listed: &Mailbox, action: &MailAction) -> Option<(String, String)> {
+    let Mailbox::Plugin(plugin) = listed else {
+        return None;
+    };
+    takes_out(action).then(|| (plugin.plugin_id.clone(), plugin.folder_id.clone()))
 }
 
 /// Whether `row` is mail `target` names: the thread, or its one message
@@ -247,6 +296,42 @@ pub(super) fn covers(target: &Target, row: &ThreadSummary) -> bool {
     target.account_id == row.account_id
         && target.thread_id == row.id
         && (target.message_id.is_none() || target.message_id == row.message_id)
+}
+
+/// What the list on screen does as an action whose rows it held out ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Settle {
+    Stays,
+    /// Read the action's conversations again.
+    Reread,
+    /// List the mailbox again whole.
+    Whole,
+}
+
+/// A list opened while the action ran (`switched`) may have been read
+/// before the action reached the servers, so it lists again whole, as the
+/// mailbox does when some of the action failed. In the list the action
+/// was taken in, a refresh that kept the rows out (`withheld`) may have
+/// dropped some that still belong, such as a conversation archived from a
+/// smart folder over a Gmail label, so they are read again; a folder
+/// cannot read single rows and drops what left it. A list the action
+/// already listed again (`relisted`) stays.
+pub(super) fn settle(
+    withheld: bool,
+    relisted: bool,
+    all_done: bool,
+    folder: bool,
+    switched: bool,
+) -> Settle {
+    if relisted {
+        Settle::Stays
+    } else if !all_done || switched {
+        Settle::Whole
+    } else if withheld && !folder {
+        Settle::Reread
+    } else {
+        Settle::Stays
+    }
 }
 
 impl MainWindow {
@@ -276,6 +361,9 @@ impl MainWindow {
     /// Redraws what a mail action from the assistant or a notification
     /// changed.
     pub(super) fn mail_changed(self: &Rc<Self>, action: &MailAction, outcome: &Outcome) {
+        if outcome.recorded.is_some() {
+            self.in_flight.recorded_unannounced();
+        }
         self.after_mail(Cause::Did(action, History::Record), outcome, None);
     }
 
@@ -283,6 +371,8 @@ impl MainWindow {
     /// The store's change events redraw what the store lists; a listing
     /// the server answered asks again.
     pub(super) fn inboxes_read(self: &Rc<Self>) {
+        // Mail was read, so the tray's run is on the undo stack.
+        self.in_flight.recorded_unannounced();
         if self.shown().is_remote() {
             self.core.forget_remote();
             self.listing.reload_remote();
@@ -292,12 +382,13 @@ impl MainWindow {
 
     /// Brings the window back in line after `cause`. `view` is the
     /// conversation the action was taken from, when there was one.
+    /// Answers whether the list on screen is listed again whole.
     pub(super) fn after_mail(
         self: &Rc<Self>,
         cause: Cause,
         outcome: &Outcome,
         view: Option<&ConversationView>,
-    ) {
+    ) -> bool {
         let after = Aftermath::of(cause, &self.shown(), outcome);
         let done = &outcome.done;
         if after.move_on
@@ -313,12 +404,14 @@ impl MainWindow {
         if after.prune {
             self.listing.prune(done.to_vec());
         }
+        let mut relisted = false;
         if after.relist_remote {
             self.core.forget_remote();
-            self.listing.reload_remote();
+            relisted = self.listing.reload_remote();
         }
         if after.refresh {
             self.listing.everything();
+            relisted = true;
         }
         if after.counts {
             self.refresh_counts();
@@ -335,11 +428,12 @@ impl MainWindow {
             Flag::Reread => self.refresh_flag_color(),
         }
         if after.reminders {
-            self.reminders_changed();
+            relisted |= self.reminders_changed();
         }
         if after.follow_ups {
-            self.follow_ups_changed();
+            relisted |= self.follow_ups_changed();
         }
+        relisted
     }
 
     /// Whether a selected row is among `done`. The reader may have moved
@@ -379,6 +473,58 @@ mod tests {
 
     fn after(cause: Cause, mailbox: Mailbox) -> Aftermath {
         Aftermath::of(cause, &mailbox, &done())
+    }
+
+    /// Mail a person takes out of a plugin's folder takes the plugin's items
+    /// with it, and its rows leave at once. A label only added, a mute, a
+    /// reminder, a mark, or an archive taken in another list keeps them.
+    #[test]
+    fn mail_taken_out_of_a_plugins_folder_takes_its_items() {
+        let plugin = Mailbox::Plugin(mailrs_sync::PluginMailbox {
+            plugin_id: "paperless".into(),
+            folder_id: "receipts".into(),
+            name: "Receipts".into(),
+            icon: String::new(),
+            linked_folder: None,
+            empty_title: String::new(),
+            empty_description: String::new(),
+            accepts_drop: true,
+        });
+        let ids = Some(("paperless".to_string(), "receipts".to_string()));
+        let did = |action| MailAction::Triage(action);
+        let receipts = || vec![MailSet::Mailbox("Label_receipts".into())];
+        let in_inbox = MailSet::Role(Role::Inbox);
+        let relabel = |add, remove| did(TriageAction::Relabel { add, remove });
+        for gone in [
+            did(TriageAction::Trash),
+            did(TriageAction::Archive),
+            did(TriageAction::Junk),
+            did(TriageAction::MoveTo("Label_receipts".into())),
+            // Move to Inbox.
+            relabel(vec![in_inbox.clone()], vec![]),
+        ] {
+            assert_eq!(dismissed_by(&plugin, &gone), ids, "{gone:?}");
+            assert!(leaves(&gone, &plugin), "{gone:?} takes the row");
+        }
+        for kept in [
+            // A Gmail move into a label.
+            relabel(receipts(), vec![in_inbox]),
+            relabel(receipts(), vec![]),
+            did(TriageAction::AddLabel("Label_receipts".into())),
+            did(TriageAction::MarkRead),
+            did(TriageAction::Star),
+            MailAction::Mute { muted: true },
+            MailAction::Remind { at: 1 },
+            MailAction::Flag(None),
+        ] {
+            assert_eq!(dismissed_by(&plugin, &kept), None, "{kept:?}");
+            assert!(!leaves(&kept, &plugin), "{kept:?} keeps the row");
+        }
+        assert_eq!(
+            dismissed_by(&inbox(), &did(TriageAction::Archive)),
+            None,
+            "an archive in the Inbox keeps a plugin's items"
+        );
     }
 
     #[test]
@@ -438,6 +584,7 @@ mod tests {
     #[test]
     fn a_smart_mailbox_or_a_search_lists_again_after_any_change() {
         let smart = Mailbox::Smart(mailrs_domain::SmartMailbox {
+            folder: None,
             trash_sent_without_asking: false,
             unread_count: Default::default(),
             id: "s1".into(),
@@ -459,6 +606,35 @@ mod tests {
                 assert!(after.relist_remote, "{mailbox:?} after {action:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_smart_folder_follows_the_store_instead_of_searching_again() {
+        let smart = |folder: Option<&str>, from: &str| {
+            Mailbox::Smart(mailrs_domain::SmartMailbox {
+                folder: folder.map(str::to_string),
+                trash_sent_without_asking: false,
+                unread_count: Default::default(),
+                id: "s1".into(),
+                name: "Newsletters".into(),
+                account: None,
+                match_all: true,
+                conditions: vec![mailrs_domain::smart::Condition {
+                    field: mailrs_domain::smart::Field::From,
+                    value: from.into(),
+                }],
+            })
+        };
+        let archive = MailAction::Triage(TriageAction::Archive);
+        let did = |mailbox| Aftermath::of(Cause::Did(&archive, History::Record), &mailbox, &done());
+        // An empty condition gives no query, so the folder stands alone.
+        let listed = did(smart(Some("Newsletters"), ""));
+        assert!(listed.prune && !listed.relist_remote);
+        assert!(did(smart(None, "ann@example.com")).relist_remote);
+        assert!(
+            did(smart(Some("Newsletters"), "ann@example.com")).relist_remote,
+            "a search inside the folder"
+        );
     }
 
     #[test]
@@ -539,6 +715,46 @@ mod tests {
             &Mailbox::Unified(Standard::Muted)
         ));
         assert!(!leaves(&MailAction::Flag(None), &inbox()));
+        // A list of mail by a mark, a sender or a reminder keeps what is
+        // filed away, on every account. A delete takes the row out at once,
+        // though Remind Me lists it again while its reminder stands.
+        let marked = [
+            Mailbox::Unified(Standard::Flagged),
+            Mailbox::Unified(Standard::Muted),
+            Mailbox::Set {
+                account_id: 1,
+                set: MailSet::Unseen,
+                name: "Unread".into(),
+            },
+            Mailbox::Flag(FlagColor::Red),
+            Mailbox::Vips {
+                emails: vec!["ines@example.com".into()],
+                name: "VIPs".into(),
+            },
+            Mailbox::Reminders,
+        ];
+        let filed = [
+            triage(TriageAction::Archive),
+            MailAction::Mute { muted: true },
+            MailAction::Remind { at: 1 },
+        ];
+        for listed in &marked {
+            for action in &filed {
+                assert!(!leaves(action, listed), "{action:?} in {listed:?}");
+            }
+            assert!(leaves(&triage(TriageAction::Trash), listed), "{listed:?}");
+        }
+        // Where the mail sits decides the rest.
+        let sent = Mailbox::Unified(Standard::Sent);
+        let work = Mailbox::Label {
+            account_id: 1,
+            label_id: "Work".into(),
+            name: "Work".into(),
+        };
+        for action in &filed {
+            assert!(leaves(action, &sent), "{action:?} in Sent");
+            assert!(leaves(action, &work), "{action:?} in a label");
+        }
     }
 
     #[test]
@@ -612,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reminder_takes_mail_out_of_every_list_but_its_own_and_all_mail() {
+    fn a_reminder_takes_mail_out_of_the_inbox_but_not_out_of_remind_me_or_all_mail() {
         let remind = MailAction::Remind { at: 1 };
         assert!(leaves(&remind, &inbox()));
         assert!(!leaves(&remind, &Mailbox::Reminders));
@@ -638,5 +854,38 @@ mod tests {
         assert!(covers(&one, &row(Some("m1"))));
         assert!(!covers(&one, &row(Some("m2"))));
         assert!(!covers(&Target::thread(2, "t1"), &row(None)));
+    }
+
+    #[test]
+    fn the_end_of_a_held_action_reads_again_what_its_list_may_have_lost() {
+        use Settle::*;
+        // (withheld, relisted, all done, folder, switched) and what the
+        // list on screen does.
+        let cases = [
+            ((false, false, true, false, false), Stays),
+            ((true, false, true, false, false), Reread),
+            // The folder the action was taken in prunes what left it.
+            ((false, false, true, true, false), Stays),
+            ((true, false, true, true, false), Stays),
+            // A list opened meanwhile, folder or not.
+            ((false, false, true, false, true), Whole),
+            ((true, false, true, false, true), Whole),
+            ((false, false, true, true, true), Whole),
+            // Some of the action failed.
+            ((false, false, false, false, false), Whole),
+            ((true, false, false, false, false), Whole),
+            ((true, false, false, true, false), Whole),
+            ((true, true, true, false, false), Stays),
+            ((false, true, true, true, true), Stays),
+            ((false, true, false, false, false), Stays),
+        ];
+        for ((withheld, relisted, all_done, folder, switched), want) in cases {
+            assert_eq!(
+                settle(withheld, relisted, all_done, folder, switched),
+                want,
+                "withheld {withheld}, relisted {relisted}, all done {all_done}, \
+                 folder {folder}, switched {switched}"
+            );
+        }
     }
 }

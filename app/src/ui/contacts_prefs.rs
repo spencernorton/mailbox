@@ -1,7 +1,7 @@
 //! Contacts and service servers belong to their account in Preferences.
 //! The calendar page keeps reminders and GNOME Online Accounts together.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -31,10 +31,44 @@ pub fn calendar_page(
         .build();
     let missed = |id, missing| app.core.missed(id, missing);
     let known = |email: &str| crate::goa::known(&app.core, email);
-    let (calendar, online) = calendar(accounts, &withheld, &missed, &known, grant, calendar_rows);
+    let calendar_accounts: Vec<(Account, Offers)> = accounts
+        .iter()
+        .filter(|(account, offers)| {
+            !offers.shared_mailbox && app.microsoft_owner(account.id).is_none()
+        })
+        .cloned()
+        .collect();
+    let (calendar, online) = calendar(
+        &calendar_accounts,
+        &withheld,
+        &missed,
+        &known,
+        grant,
+        calendar_rows,
+    );
     page.add(&calendar);
     if let Some(online) = online {
         page.add(&online);
+    }
+    let calendar_only = adw::PreferencesGroup::builder()
+        .title(gettext("Calendar Accounts"))
+        .build();
+    let mut has_calendar_only = false;
+    for (account, offers) in &calendar_accounts {
+        if !account.provider.serves_mail() && offers.calendar {
+            let row = crate::ui::disclosure::row(
+                adw::ExpanderRow::builder()
+                    .use_markup(false)
+                    .title(&account.email)
+                    .build(),
+            );
+            row.add_row(&hidden_calendar_row(app, account.id));
+            calendar_only.add(&row);
+            has_calendar_only = true;
+        }
+    }
+    if has_calendar_only {
+        page.add(&calendar_only);
     }
     page
 }
@@ -79,7 +113,109 @@ pub fn account_rows(
     if added {
         parent.add_row(&build(offers));
     }
+    if offers.calendar && !offers.shared_mailbox {
+        parent.add_row(&hidden_calendar_row(app, account.id));
+    }
     Contacts { build, added }
+}
+
+/// The restore list belongs to the account, even if every calendar is hidden.
+fn hidden_calendar_row(app: &Rc<App>, account: AccountId) -> adw::ExpanderRow {
+    let row = crate::ui::disclosure::row(
+        adw::ExpanderRow::builder()
+            .title(gettext("Hidden Calendars"))
+            .build(),
+    );
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .build();
+    let placeholder = gtk::Label::builder()
+        .label(gettext("No hidden calendars"))
+        .css_classes(["dim-label"])
+        .margin_top(8)
+        .margin_bottom(8)
+        .build();
+    list.set_placeholder(Some(&placeholder));
+    row.add_row(&list);
+    let weak_app = Rc::downgrade(app);
+    let loaded = Rc::new(Cell::new(false));
+    row.connect_expanded_notify(move |row| {
+        let Some(app) = weak_app.upgrade() else {
+            return;
+        };
+        if !row.is_expanded() || loaded.replace(true) {
+            return;
+        }
+        let loaded = Rc::clone(&loaded);
+        let weak_list = list.downgrade();
+        let copy = app.core.calendar_copy();
+        let core = Rc::clone(&app.core);
+        let weak_app = Rc::downgrade(&app);
+        glib::spawn_future_local(async move {
+            let result = core
+                .call(async move { copy.listed(&[account]).await })
+                .await;
+            let Some(list) = weak_list.upgrade() else {
+                return;
+            };
+            while let Some(row) = list.row_at_index(0) {
+                list.remove(&row);
+            }
+            let Ok(mut accounts) = result else {
+                loaded.set(false);
+                list.append(&gtk::Label::new(Some(&gettext(
+                    "Could not load hidden calendars",
+                ))));
+                return;
+            };
+            let Some(listed) = accounts.pop() else { return };
+            for calendar in listed.calendars {
+                if !listed.unlisted.contains(&calendar.id) {
+                    continue;
+                }
+                let entry = adw::ActionRow::builder()
+                    .use_markup(false)
+                    .title(&calendar.name)
+                    .build();
+                let restore = gtk::Button::builder()
+                    .label(gettext("Restore"))
+                    .valign(gtk::Align::Center)
+                    .build();
+                crate::ui::name(
+                    &restore,
+                    &fill(&gettext("Show {calendar}"), &[("calendar", &calendar.name)]),
+                );
+                let weak_app = weak_app.clone();
+                let (entry_ref, list_ref) = (entry.downgrade(), list.downgrade());
+                restore.connect_clicked(move |button| {
+                    let Some(view) = weak_app
+                        .upgrade()
+                        .and_then(|app| app.window())
+                        .map(|window| Rc::clone(&window.calendar))
+                    else {
+                        return;
+                    };
+                    button.set_sensitive(false);
+                    let (entry_ref, list_ref, button) =
+                        (entry_ref.clone(), list_ref.clone(), button.downgrade());
+                    view.restore_calendar(account, calendar.id.clone(), move |saved| {
+                        if saved {
+                            if let (Some(entry), Some(list)) =
+                                (entry_ref.upgrade(), list_ref.upgrade())
+                            {
+                                list.remove(&entry);
+                            }
+                        } else if let Some(button) = button.upgrade() {
+                            button.set_sensitive(true);
+                        }
+                    });
+                });
+                entry.add_suffix(&restore);
+                list.append(&entry);
+            }
+        });
+    });
+    row
 }
 
 /// The rows an earlier fill put in an account's row. They are held

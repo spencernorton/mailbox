@@ -36,16 +36,66 @@ pub fn html(text: &str) -> String {
     lines.join("<br>")
 }
 
-/// Whether a description holds markup: a tag, a comment or a character
-/// reference, anything the tokenizer reads as more than its own text.
+/// Whether `description` is markup as [`html`] writes it, with no tag but
+/// `<br>` and `<a>`: notes typed here, which a provider that keeps plain
+/// text takes as [`text`]. Plain text that only looks like markup, such
+/// as Outlook's `words<https://…>` links, is not, and neither is the HTML
+/// of another editor.
+// shortcut: typed text holding an end tag (`</b>`), `<br>`, `<hr>`, `<img>`, `<wbr>`, `<p>`, `<li>` or `<div>`, a comment (`<!--`), or a reference such as `&lt;` comes back from a plain-text provider (Outlook, CalDAV) as plain text that `text` reads as markup and cuts, read the notes from the HTML kept beside that text (Graph's html body, an X-ALT-DESC) when someone loses a line to it.
+pub fn is_typed_html(description: &str) -> bool {
+    let mut other_tag = false;
+    walk(description, |piece| {
+        if let Piece::Tag(tag) = piece {
+            other_tag |= !matches!(tag.name, "br" | "a");
+        }
+    });
+    !other_tag && is_html(description)
+}
+
+/// Whether a description holds markup: an end tag with an element's name
+/// (letters, digits and `-`), a start tag of an element that needs no
+/// end tag or that other clients' HTML often leaves open (`<br>`, `<p>`,
+/// `<li>`, `<div>` and the like), a comment, or a character reference
+/// closed by `;`. Plain text that only looks like it stays plain: an
+/// address in brackets (`<https://…>`, `<ana@example.com>`), a
+/// placeholder (`<TBD>`, `<your name here>`), a `<` never closed (`x<y`),
+/// and a bare `&` in an address (`?a=1&region=eu`), which HTML would read
+/// as `®ion`.
 fn is_html(description: &str) -> bool {
     let mut tags = false;
-    let mut plain = String::with_capacity(description.len());
-    walk(description, |piece| match piece {
-        Piece::Text(words) => plain.push_str(words),
-        Piece::Tag(_) => tags = true,
+    walk(description, |piece| {
+        if let Piece::Tag(tag) = piece {
+            // Real HTML closes its elements, or uses one that needs no
+            // close or is often left open; a word in brackets does neither.
+            tags |= (tag.closing
+                || matches!(tag.name, "br" | "hr" | "img" | "wbr" | "p" | "li" | "div"))
+                && tag
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-');
+        }
     });
-    tags || plain != description
+    tags || description.contains("<!--") || has_reference(description)
+}
+
+/// Whether `description` holds a reference such as `&amp;` or `&#39;` that
+/// HTML reads as another character.
+fn has_reference(description: &str) -> bool {
+    description.match_indices('&').any(|(at, _)| {
+        let rest = &description[at + 1..];
+        let name = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '#'))
+            .unwrap_or(rest.len());
+        if name == 0 || !rest[name..].starts_with(';') {
+            return false;
+        }
+        let reference = &description[at..at + name + 2];
+        let mut decoded = false;
+        walk(reference, |piece| {
+            decoded |= matches!(piece, Piece::Text(words) if words != reference);
+        });
+        decoded
+    })
 }
 
 #[derive(Default)]
@@ -308,5 +358,75 @@ mod tests {
             r#"Line one<br><a href="https://example.com/doc">the doc</a><ul><li>A</li></ul>"#;
         let read = text(google);
         assert_eq!(text(&html(&read)), read);
+    }
+
+    #[test]
+    fn plain_text_that_only_looks_like_markup_reads_as_it_is() {
+        for plain in [
+            "x<y",
+            "<https://example.com/a>",
+            "Ana <ana@example.com>",
+            "Map: https://maps.example/?q=Lisbon&region=eu&section=2",
+            "Join Microsoft Teams Meeting<https://teams.microsoft.com/l/meetup-join/19%3am>",
+            "Agenda <TBD>",
+            "a<b>c",
+            "Dial-in: <number>",
+            "<your name here>",
+            "Call Ana <ana@example.com>\nBring <laptop>",
+        ] {
+            assert_eq!(text(plain), plain, "{plain:?}");
+            assert!(!is_typed_html(plain), "{plain:?}");
+            // Typed here, sent to a provider that keeps its lines, read back.
+            assert_eq!(text(&text(&html(plain))), plain, "{plain:?}");
+        }
+        assert_eq!(text("<!-- kept -->Agenda"), "Agenda");
+    }
+
+    #[test]
+    fn other_clients_html_still_reads_as_lines() {
+        // Each start tag that needs no end tag, or is often left open,
+        // counts alone.
+        for (html, lines) in [
+            ("one<p>two", "one\n\ntwo"),
+            ("<p>Bring <b>beans</b></p>", "Bring beans"),
+            ("One<div>Two", "One\nTwo"),
+            ("Agenda<li>Budget<li>Hiring", "Agenda\n- Budget\n- Hiring"),
+            ("Above<hr>Below", "Above\nBelow"),
+            ("<img src=\"https://x.example/a.png\">Caption", "Caption"),
+            ("long<wbr>word", "longword"),
+            ("Line one<br>Line two", "Line one\nLine two"),
+            (
+                "<html><head>\r\n<meta http-equiv=\"Content-Type\" content=\"text/html\">\r\n\
+                 </head>\r\n<body>\r\n<p>Hi all</p>\r\n</body>\r\n</html>\r\n",
+                "Hi all",
+            ),
+        ] {
+            assert_eq!(text(html), lines, "{html:?}");
+        }
+    }
+
+    #[test]
+    fn only_notes_typed_here_read_as_typed_html() {
+        for typed in [
+            "Room\nJoin the meeting: https://zoom.us/j/1",
+            "Tom & Jerry",
+            "<b>not bold</b>",
+            "Agenda <TBD>",
+            "a<b>c",
+            "Ana <ana@example.com>",
+            "x<y",
+        ] {
+            assert!(is_typed_html(&html(typed)), "{typed:?}");
+        }
+        for other in [
+            "One line",
+            "Join Microsoft Teams Meeting<https://teams.microsoft.com/l/meetup-join/19%3am>",
+            "<p>Agenda</p><ul><li>Budget</li></ul>",
+            "one<p>two",
+            "Agenda <TBD>",
+            "<your name here>",
+        ] {
+            assert!(!is_typed_html(other), "{other:?}");
+        }
     }
 }

@@ -15,7 +15,7 @@ use gtk::{gdk, gio, glib};
 use mailrs_domain::{AccountId, Address};
 
 use crate::compose::{is_address, parse_recipients};
-use crate::ui::autocomplete::{self, Contacts, Sending};
+use crate::ui::autocomplete::{self, Contacts, Lookup, Sending};
 use crate::ui::roving::{self, Move};
 use crate::ui::{describe, name};
 use mailrs_domain::translate::{fill, gettext};
@@ -38,6 +38,8 @@ pub struct Recipients {
     /// The account the message goes out from, whose contacts the
     /// suggestions put first.
     sending: Sending,
+    /// The field's suggestions, so Tab can pick one instead of moving on.
+    completion: crate::ui::autocomplete::Attached,
 }
 
 /// What one chip says out loud: the name it shows, the address behind it
@@ -74,7 +76,12 @@ fn after_removal(index: usize, before: usize, backspace: bool) -> Option<usize> 
 
 impl Recipients {
     /// A field holding `addresses`, with `placeholder` shown while empty.
-    pub fn new(placeholder: &str, addresses: &[Address], contacts: Contacts) -> Rc<Recipients> {
+    pub fn new(
+        placeholder: &str,
+        addresses: &[Address],
+        contacts: Contacts,
+        lookup: Option<Lookup>,
+    ) -> Rc<Recipients> {
         let entry = gtk::Entry::builder()
             .placeholder_text(placeholder)
             .hexpand(true)
@@ -98,7 +105,7 @@ impl Recipients {
         // placeholder is not its name, so it is given as one too.
         name(&entry, placeholder);
         let sending = Sending::default();
-        autocomplete::attach(&entry, contacts, Rc::clone(&sending));
+        let completion = autocomplete::attach(&entry, contacts, Rc::clone(&sending), lookup);
         let holder = gtk::FlowBoxChild::builder()
             .child(&entry)
             .focusable(false)
@@ -114,6 +121,7 @@ impl Recipients {
             next: RefCell::new(None),
             previous: RefCell::new(None),
             sending,
+            completion,
         });
         field.rebuild();
         field.wire();
@@ -403,6 +411,9 @@ impl Recipients {
             let Some(field) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
+            if field.completion.menu_has_focus() {
+                return glib::Propagation::Proceed;
+            }
             match key {
                 gdk::Key::comma | gdk::Key::semicolon => {
                     field.commit();
@@ -413,8 +424,15 @@ impl Recipients {
                     glib::Propagation::Stop
                 }
                 gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {
-                    field.commit();
-                    field.tab(key == gdk::Key::Tab)
+                    // Tab picks the highlighted suggestion while one is
+                    // offered; only with none does it move on, committing
+                    // what was typed as before.
+                    if key == gdk::Key::Tab && field.completion.accept_top() {
+                        glib::Propagation::Stop
+                    } else {
+                        field.commit();
+                        field.tab(key == gdk::Key::Tab)
+                    }
                 }
                 _ if field.leaves_for_chips(key) => {
                     // What is typed becomes a chip first, so the chip the

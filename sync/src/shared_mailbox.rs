@@ -72,9 +72,14 @@ async fn add_at<P: PasswordStore + 'static>(
     .map_err(|_| BackendError::Refused(gettext("Enter a valid shared mailbox address.")))?;
     // Probe the target before creating an account. Access to the owner's
     // profile alone says nothing about access to this mailbox.
-    graph.folders(None, None).await.map_err(|err| match err {
+    graph.folders(None, None).await.map_err(|err| {
+        // The dialog collapses Graph's answer to one sentence; keep the
+        // code it carried, so a refusal can be told from an outage.
+        tracing::warn!(address = %address, error = %err, "shared mailbox probe failed");
+        match err {
         mailrs_graph::GraphError::AccessDenied { .. } | mailrs_graph::GraphError::NotFound => BackendError::Refused(gettext("Microsoft could not open this shared mailbox. Check its address and ask your administrator for Full Access permission.")),
         err => crate::services::microsoft::backend(err),
+        }
     })?;
     let email = address.clone();
     let owner_address = parent.email;

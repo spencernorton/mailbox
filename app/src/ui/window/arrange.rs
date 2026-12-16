@@ -8,10 +8,11 @@ use gtk::{gio, glib};
 use mailrs_domain::{Account, AccountId, Label};
 
 use super::MainWindow;
+use crate::plugins::Contributions;
 use crate::settings::{Change, Settings};
 use crate::ui::confirm::{Tone, confirm};
 use crate::ui::sidebar::Extras;
-use crate::ui::{Mailbox, Standard};
+use crate::ui::{Mailbox, Standard, smart_editor};
 use mailrs_domain::translate::{fill, gettext};
 
 impl MainWindow {
@@ -21,6 +22,7 @@ impl MainWindow {
         &self,
         data: Vec<(Account, Vec<Label>)>,
         settings: &Settings,
+        contributions: &Contributions,
         not_downloading: HashSet<AccountId>,
         switchable: HashSet<AccountId>,
     ) -> (Vec<(Account, Vec<Label>)>, Extras) {
@@ -60,6 +62,8 @@ impl MainWindow {
                 .map(|(e, n)| (e.clone(), n.clone()))
                 .collect(),
             smart: settings.smart_mailboxes.clone(),
+            plugin_folders: contributions.folders.clone(),
+            hidden_account_folders: contributions.hidden_account_folders.clone(),
             names: settings
                 .account_names
                 .iter()
@@ -80,25 +84,14 @@ impl MainWindow {
             self.settings_with(|s| s.smart_mailboxes.iter().find(|m| m.id == id).cloned())
         });
         let accounts: Vec<String> = self.mail_accounts().into_iter().map(|a| a.email).collect();
-        let mailboxes: Vec<(String, Vec<String>)> = self
-            .mail_accounts()
-            .iter()
-            .map(|a| {
-                (
-                    a.email.clone(),
-                    self.labels_of(a.id)
-                        .into_iter()
-                        .filter(|label| label.kind == mailrs_domain::LabelKind::User)
-                        .map(|label| label.name)
-                        .collect(),
-                )
-            })
-            .collect();
+        let (folders, mailboxes) =
+            smart_editor::folder_lists(|keep_hidden| self.accounts_with_labels(keep_hidden));
         let weak = Rc::downgrade(self);
-        super::super::smart_editor::present(
+        smart_editor::present(
             &self.window,
             existing,
             accounts,
+            folders,
             mailboxes,
             move |mailbox| {
                 let (Some(win), Some(app)) =
@@ -233,6 +226,9 @@ impl MainWindow {
                 app.change_settings(Change::MoveSmartMailbox { id, step: 1 });
             }
         });
+        with_id("mailbox-hide", |win, key| win.hide_mailbox(&key));
+        with_id("mailbox-up", |win, key| win.move_mailbox(&key, -1));
+        with_id("mailbox-down", |win, key| win.move_mailbox(&key, 1));
         let new = gio::SimpleAction::new("smart-new", None);
         let weak = Rc::downgrade(self);
         new.connect_activate(move |_, _| {

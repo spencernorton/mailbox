@@ -416,3 +416,150 @@ async fn an_unread_listing_filters_on_the_read_state() {
     let pairs: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
     assert_eq!(pairs["$filter"], "isRead eq false");
 }
+
+#[tokio::test]
+async fn a_batch_message_lookup_treats_exchange_non_item_403_as_not_found() {
+    let server = MockServer::start().await;
+    common::token_endpoint(&server, "r").await;
+    Mock::given(method("POST"))
+        .and(path("/v1.0/$batch"))
+        .respond_with(|request: &Request| {
+            let body: Value = request.body_json().unwrap();
+            let calls = body["requests"].as_array().unwrap();
+            assert_eq!(calls.len(), 2);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "responses": [
+                    {
+                        "id": calls[0]["id"],
+                        "status": 403,
+                        "body": {
+                            "error": {
+                                "code": "ErrorAccessDenied",
+                                "message": "Access is denied. Check credentials and try again., The store ID provided isn't an ID of an item."
+                            }
+                        }
+                    },
+                    {
+                        "id": calls[1]["id"],
+                        "status": 403,
+                        "body": {
+                            "error": {
+                                "code": "ErrorAccessDenied",
+                                "message": "Access is denied. Check credentials and try again."
+                            }
+                        }
+                    }
+                ]
+            }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let answers = common::graph(&server)
+        .messages(&["purged".into(), "forbidden".into()])
+        .await
+        .unwrap();
+    assert!(matches!(answers[0], Err(GraphError::NotFound)));
+    assert!(matches!(
+        answers[1],
+        Err(GraphError::AccessDenied { ref code }) if code == "ErrorAccessDenied"
+    ));
+}
+
+#[tokio::test]
+async fn message_deltas_batches_multiple_folders_in_one_call() {
+    let server = MockServer::start().await;
+    common::token_endpoint(&server, "refresh-0").await;
+    let delta_link = format!("{}/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=t1", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/v1.0/$batch"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let calls = body["requests"].as_array().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0]["method"], "GET");
+            assert_eq!(
+                calls[0]["url"],
+                "/me/mailFolders/inbox/messages/delta?$deltatoken=t1"
+            );
+            assert!(
+                calls[0]["headers"]["Prefer"]
+                    .as_str()
+                    .unwrap()
+                    .contains("odata.maxpagesize=50")
+            );
+            assert!(
+                calls[1]["url"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("/me/mailFolders/news/messages/delta?")
+            );
+            ResponseTemplate::new(200).set_body_json(json!({
+                "responses": [
+                    {
+                        "id": calls[0]["id"],
+                        "status": 200,
+                        "body": {
+                            "value": [{"id": "m1", "parentFolderId": "inbox"}],
+                            "@odata.deltaLink": "https://graph.microsoft.com/v1.0/d1"
+                        }
+                    },
+                    {
+                        "id": calls[1]["id"],
+                        "status": 404,
+                        "body": {
+                            "error": { "code": "ErrorItemNotFound", "message": "gone" }
+                        }
+                    }
+                ]
+            }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let answers = common::graph(&server)
+        .message_deltas(&[
+            mailrs_graph::DeltaQuery {
+                folder: "inbox".into(),
+                link: Some(delta_link),
+                received_since: None,
+            },
+            mailrs_graph::DeltaQuery {
+                folder: "news".into(),
+                link: None,
+                received_since: Some("2026-01-01T00:00:00Z".into()),
+            },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(answers.len(), 2);
+    let page = answers[0].as_ref().unwrap();
+    assert_eq!(page.value.len(), 1);
+    assert_eq!(page.value[0].id, "m1");
+    assert_eq!(
+        page.delta_link.as_deref(),
+        Some("https://graph.microsoft.com/v1.0/d1")
+    );
+    assert!(matches!(answers[1], Err(GraphError::NotFound)));
+}
+
+#[tokio::test]
+async fn message_deltas_rejects_off_host_links() {
+    let server = MockServer::start().await;
+    let err = common::graph(&server)
+        .message_deltas(&[
+            mailrs_graph::DeltaQuery {
+                folder: "inbox".into(),
+                link: Some("https://evil.example/v1.0/me/messages/delta".into()),
+                received_since: None,
+            },
+            mailrs_graph::DeltaQuery {
+                folder: "archive".into(),
+                link: None,
+                received_since: None,
+            },
+        ])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, GraphError::OffHost(_)));
+}

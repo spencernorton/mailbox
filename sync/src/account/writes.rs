@@ -13,7 +13,7 @@ use mailrs_store::{labels, mailboxes, messages, reminders, remote_refs, threads}
 use super::store_mail::{Moves, Named};
 use super::{AccountSync, FETCH_CONCURRENCY};
 use crate::ops::{
-    Roles, Tags, drop_protected, local_changes, moved_out_of, ops_for, reverse_changes,
+    Roles, Tags, drop_protected, leaves_bin, local_changes, moved_out_of, ops_for, reverse_changes,
     source_mailbox, split_keywords,
 };
 use crate::services::{Relocated, Unapplied};
@@ -250,8 +250,10 @@ impl AccountSync {
         let mail = &self.mail;
         let set_of = |id: &str| mail.set_of(id);
         let tags = self.tags().await?;
-        let ops = ops_for(action, &mail.capabilities(), &self.roles(), &tags, set_of)?;
+        let (caps, roles) = (mail.capabilities(), self.roles());
+        let mut ops = ops_for(action, &caps, &roles, &tags, set_of)?;
         let from = moved_out_of(action, &tags, set_of).or_else(|| from.cloned());
+        ops.extend(leaves_bin(action, &caps, &roles, from.as_ref()));
         let what = self.describe_named(action).await;
         self.change_all(targets, &ops, &what, from.as_ref()).await
     }

@@ -72,6 +72,44 @@ pub enum ReminderMethod {
     Email,
 }
 
+/// How a person's calendar marks a stretch of their time, as free/busy
+/// shares it with someone inviting them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusyKind {
+    Tentative,
+    Busy,
+    /// Out of office.
+    Away,
+}
+
+/// A stretch of someone's time their calendar marks taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BusySpan {
+    pub start: EpochMillis,
+    pub end: EpochMillis,
+    pub kind: BusyKind,
+}
+
+/// What a person's calendar server says about their time over a span:
+/// the stretches it marks taken, or `None` when it will not say, as for
+/// an address outside the organization or a calendar it does not share;
+/// and the hours they work, when it says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Schedule {
+    pub email: String,
+    pub busy: Option<Vec<BusySpan>>,
+    pub working: Option<TheirHours>,
+}
+
+/// Someone's working week in their own zone, an IANA name, as their
+/// calendar server keeps it. The planner reads a meeting's fit against
+/// it in that zone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TheirHours {
+    pub hours: hours::WorkingHours,
+    pub zone: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reminder {
     pub minutes: u32,
@@ -466,9 +504,11 @@ pub struct Event {
     /// stale. Only read from the provider; a write never sends it.
     #[serde(default)]
     pub sequence: i64,
-    /// A Google Meet link to ask for with the next write, named by a
-    /// request id so a retry does not make two. Only the queue body
-    /// carries it; the store does not keep it.
+    /// The call link to ask the account's own server for with the next
+    /// write: Google Meet on Google, Microsoft Teams on Microsoft 365.
+    /// Named by a request id so a retry does not make two. The events
+    /// table has no column for it: the store reads it, for an event still
+    /// waiting to go out, from the queued create or save that carries it.
     #[serde(default)]
     pub meet_request: Option<String>,
     /// An ordinary event, or out of office, focus time, a working

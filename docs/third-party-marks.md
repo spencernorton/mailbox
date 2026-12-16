@@ -10,6 +10,30 @@ Penguin Mail uses them only to identify the service. Files are in
 | Microsoft four squares | Microsoft Corporation | <https://learn.microsoft.com/en-us/entra/identity-platform/media/howto-add-branding-in-apps/ms-symbollockup_mssymbol_19.svg>, from Microsoft's Sign in with Microsoft branding guidelines, unaltered. Not shown yet: the Microsoft tile arrives with Microsoft sign-in. | `microsoft.svg` |
 | Cloud for iCloud Mail | Penguin Mail | Drawn for this app. It is a plain cloud, not Apple's logo, which Apple's trademark guidelines do not let third parties use. | `icloud.svg` |
 
+## Sender pictures
+
+Mailbox bundles four small PNGs under `app/data/logos/senders/`. Each mark
+identifies the company that owns the matched sender domain (and its corporate
+subdomains, never hosted personal mailboxes such as gmail.com or outlook.com).
+For other company domains, when **Automatic Company Logos** is on in
+Preferences → Appearance, Mailbox resolves the sender's domain off the UI
+thread using BIMI DNS TXT records, direct HTTPS website icons and Web App
+Manifests, and a public-domain fallback (DuckDuckGo Icons, then Google Favicon
+V2) when direct lookup is blocked, including when the local DNS answers a
+public domain with private addresses, as a DNS filter's block does. The
+fallback asks only those two services, never the blocked domain, and never
+runs for a domain that does not exist. Normalized 128 x 128 PNGs are cached locally
+under `~/.cache/penguin-mail/sender-logos/` and shown in the message list, open
+conversation headers, and contact cards. A saved contact photo always takes
+precedence, and personal or unknown senders keep native colored initials. The
+row supplies the accessible sender name.
+
+| Mark | Source |
+|---|---|
+| GitHub | [GitHub’s mark for dark backgrounds](https://github.githubassets.com/favicons/favicon-dark.svg) |
+| Figma | [Figma’s app icon](https://static.figma.com/app/icon/1/favicon.svg) |
+| Google and Microsoft | The artwork credited above, scaled onto white backgrounds. |
+
 ## Marks not used
 
 - **Yahoo.** Yahoo's brand guidelines

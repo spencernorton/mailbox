@@ -602,6 +602,97 @@ async fn a_new_event_takes_graphs_id_and_names_its_own_as_the_transaction() {
     assert_ne!(made.id, "pmabc");
     assert_eq!(made.title, "Dentist");
     assert!(h.fake.with(|s| s.transactions.contains_key("pmabc")));
+    let sent = h.fake.with(|s| s.event_bodies.last().cloned()).unwrap();
+    assert!(sent.get("isOnlineMeeting").is_none(), "{sent}");
+}
+
+fn asking_for_a_call() -> Event {
+    Event {
+        calendar: "cal-1".into(),
+        id: "pmcall".into(),
+        title: "Design review".into(),
+        start: 1_790_000_000_000,
+        end: 1_790_003_600_000,
+        zone: "UTC".into(),
+        busy: true,
+        meet_request: Some("pmcall-meet".into()),
+        ..Event::default()
+    }
+}
+
+#[tokio::test]
+async fn a_work_account_asks_graph_for_a_teams_meeting() {
+    let h = super::outlook_named("Microsoft 365").await;
+    let calendar = h.sync.services().calendar.clone().unwrap();
+    let made = calendar
+        .put_event(&asking_for_a_call(), None, true, Notify::Guests)
+        .await
+        .unwrap();
+    let sent = h.fake.with(|s| s.event_bodies.last().cloned()).unwrap();
+    assert_eq!(sent["isOnlineMeeting"], serde_json::json!(true), "{sent}");
+    assert_eq!(
+        sent["onlineMeetingProvider"],
+        serde_json::json!("teamsForBusiness"),
+        "{sent}"
+    );
+    assert!(
+        made.conference
+            .as_deref()
+            .is_some_and(|link| link.starts_with("https://teams.microsoft.com/l/meetup-join/")),
+        "{:?}",
+        made.conference
+    );
+}
+
+#[tokio::test]
+async fn an_outlook_com_account_never_asks_for_teams() {
+    let h = outlook().await;
+    let calendar = h.sync.services().calendar.clone().unwrap();
+    let made = calendar
+        .put_event(&asking_for_a_call(), None, true, Notify::Guests)
+        .await
+        .unwrap();
+    let sent = h.fake.with(|s| s.event_bodies.last().cloned()).unwrap();
+    assert!(sent.get("isOnlineMeeting").is_none(), "{sent}");
+    assert!(sent.get("onlineMeetingProvider").is_none(), "{sent}");
+    assert_eq!(made.conference, None);
+}
+
+#[tokio::test]
+async fn an_edit_adds_teams_to_an_event_that_had_none() {
+    let h = super::outlook_named("Microsoft 365").await;
+    let calendar = h.sync.services().calendar.clone().unwrap();
+    let plain = Event {
+        meet_request: None,
+        ..asking_for_a_call()
+    };
+    let made = calendar
+        .put_event(&plain, None, true, Notify::Guests)
+        .await
+        .unwrap();
+    assert!(
+        h.fake
+            .with(|s| s.events[&made.id].1.online_meeting.is_none())
+    );
+    let edited = calendar
+        .put_event(
+            &Event {
+                meet_request: Some("pmcall-meet".into()),
+                ..made.clone()
+            },
+            None,
+            false,
+            Notify::Guests,
+        )
+        .await
+        .unwrap();
+    let sent = h.fake.with(|s| s.event_bodies.last().cloned()).unwrap();
+    assert_eq!(sent["isOnlineMeeting"], serde_json::json!(true), "{sent}");
+    assert!(
+        h.fake
+            .with(|s| s.events[&made.id].1.online_meeting.is_some())
+    );
+    assert!(edited.conference.is_some());
 }
 
 #[tokio::test]
@@ -1245,6 +1336,43 @@ async fn saving_a_series_with_no_repeat_tells_outlook_to_stop_repeating_it() {
 }
 
 #[tokio::test]
+async fn editing_the_title_of_a_tentative_all_day_event_keeps_its_availability() {
+    let h = outlook().await;
+    h.fake.put_event(
+        "cal-1",
+        GraphEvent {
+            id: "e-tentative".into(),
+            subject: Some("Hold".into()),
+            start: Some(at("2026-10-06T00:00:00")),
+            end: Some(at("2026-10-07T00:00:00")),
+            kind: Some("singleInstance".into()),
+            is_all_day: true,
+            show_as: Some("tentative".into()),
+            ..Default::default()
+        },
+    );
+    let page = read_all(&h).await;
+    let event = page.events.iter().find(|e| e.id == "e-tentative").unwrap();
+    assert_eq!(event.status, Status::Tentative);
+    assert!(event.all_day && event.busy);
+    let calendar = h.sync.services().calendar.clone().unwrap();
+    calendar
+        .put_event(
+            &Event {
+                title: "Workshop hold".into(),
+                ..event.clone()
+            },
+            None,
+            false,
+            Notify::Guests,
+        )
+        .await
+        .unwrap();
+    let sent = h.fake.with(|s| s.event_bodies.last().cloned()).unwrap();
+    assert_eq!(sent["showAs"], "tentative");
+}
+
+#[tokio::test]
 async fn an_out_of_office_made_here_goes_to_graph_as_oof_and_comes_back_as_one() {
     use mailrs_domain::calendar::{Decline, Kind};
     let h = outlook().await;
@@ -1640,6 +1768,119 @@ async fn an_edit_that_leaves_the_description_keeps_graphs_html_body() {
 }
 
 #[tokio::test]
+async fn notes_typed_with_a_link_go_as_html_and_read_back_as_typed() {
+    let h = outlook().await;
+    let calendar = h.sync.services().calendar.clone().unwrap();
+    let typed = "Room\nJoin the meeting: https://zoom.us/j/1";
+    let made = calendar
+        .put_event(
+            &Event {
+                description: mailrs_mime::notes::html(typed),
+                meet_request: None,
+                ..asking_for_a_call()
+            },
+            None,
+            true,
+            Notify::Guests,
+        )
+        .await
+        .unwrap();
+    let sent = h.fake.with(|s| s.event_bodies.last().cloned()).unwrap();
+    assert_eq!(sent["body"]["contentType"], "html", "{sent}");
+    assert_eq!(made.description, typed);
+    // The copy reads as typed, so a save that leaves the notes sends none.
+    calendar
+        .put_event(
+            &Event {
+                title: "Design review, moved".into(),
+                ..made.clone()
+            },
+            None,
+            false,
+            Notify::Guests,
+        )
+        .await
+        .unwrap();
+    let sent = h.fake.with(|s| s.event_bodies.last().cloned()).unwrap();
+    assert!(sent.get("body").is_none(), "{sent}");
+    calendar
+        .put_event(
+            &Event {
+                description: "New agenda".into(),
+                ..made.clone()
+            },
+            None,
+            false,
+            Notify::Guests,
+        )
+        .await
+        .unwrap();
+    let sent = h.fake.with(|s| s.event_bodies.last().cloned()).unwrap();
+    assert_eq!(sent["body"]["contentType"], "text", "{sent}");
+    // Graph hands the body back inside a page of its own.
+    h.fake.put_event(
+        "cal-1",
+        GraphEvent {
+            body: Some(mailrs_graph::ItemBody {
+                content_type: "html".into(),
+                content: format!(
+                    "<html><head>\r\n<meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\">\r\n</head>\r\n<body>\r\n{}\r\n</body>\r\n</html>\r\n",
+                    mailrs_mime::notes::html(typed)
+                ),
+            }),
+            ..teams_meeting()
+        },
+    );
+    let read = read_all(&h)
+        .await
+        .events
+        .into_iter()
+        .find(|e| e.id == "t1")
+        .unwrap();
+    assert_eq!(read.description, typed);
+}
+
+#[tokio::test]
+async fn notes_typed_with_words_in_brackets_read_back_as_typed() {
+    let h = outlook().await;
+    let calendar = h.sync.services().calendar.clone().unwrap();
+    for (n, typed) in [
+        "Agenda <TBD>",
+        "Tags: a<b>c",
+        "Dial-in: <number>",
+        "<your name here>",
+        "x<y",
+        "Call Ana <ana@example.com>\nBring <laptop>",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let made = calendar
+            .put_event(
+                &Event {
+                    // Its own id, so Graph takes each as a new create.
+                    id: format!("pmnotes{n}"),
+                    description: mailrs_mime::notes::html(typed),
+                    meet_request: None,
+                    ..asking_for_a_call()
+                },
+                None,
+                true,
+                Notify::Guests,
+            )
+            .await
+            .unwrap();
+        // What the editor, the popover and the assistant show.
+        assert_eq!(
+            mailrs_mime::notes::text(&made.description),
+            typed,
+            "{:?}",
+            made.description
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_edit_keeps_each_attendees_type() {
     let h = outlook().await;
     h.fake.put_event("cal-1", teams_meeting());
@@ -1727,4 +1968,493 @@ async fn hiding_an_outlook_calendar_stays_on_this_computer() {
             .find(|c| c.id == "cal-1")
             .map(|c| c.shown);
     assert_eq!(listed, Some(false), "the calendar is off the list here");
+}
+
+/// Outlook calendar events carry category names whose colours come from
+/// `/me/outlook/masterCategories`. Single events, series masters and
+/// exceptions all pick up the first category that carries a preset colour,
+/// case-insensitively, while uncategorized events leave `color` as `None`
+/// so the calendar's own colour applies.
+#[tokio::test]
+async fn outlook_event_categories_resolve_to_master_category_colours() {
+    let h = outlook().await;
+    h.fake.add_category("Work - Fernwood", "preset22");
+    h.fake.add_category("PTO", "preset1");
+    h.fake.add_category("NoColor", "none");
+
+    h.fake.put_event(
+        "cal-1",
+        GraphEvent {
+            id: "e-fernwood".into(),
+            subject: Some("Sprint sync".into()),
+            start: Some(at("2026-10-05T14:00:00")),
+            end: Some(at("2026-10-05T15:00:00")),
+            kind: Some("singleInstance".into()),
+            categories: vec!["NoColor".into(), "work - fernwood".into()],
+            ..Default::default()
+        },
+    );
+    h.fake.put_event(
+        "cal-1",
+        GraphEvent {
+            id: "e-plain".into(),
+            subject: Some("Uncategorized".into()),
+            start: Some(at("2026-10-05T16:00:00")),
+            end: Some(at("2026-10-05T17:00:00")),
+            kind: Some("singleInstance".into()),
+            ..Default::default()
+        },
+    );
+    let mut series = weekday_series();
+    series.categories = vec!["PTO".into()];
+    h.fake.put_event("cal-1", series);
+    let mut exc = moved("w1x", "2026-10-05", "08:30");
+    exc.categories = vec!["Work - Fernwood".into()];
+    h.fake.put_event("cal-1", exc);
+
+    let copy = copy_of(&h);
+    copy.refresh(h.account_id, crate::now_millis())
+        .await
+        .unwrap();
+
+    let account = h.account_id;
+    let color_of = |id: &str| {
+        let id = id.to_string();
+        let db = h.db.clone();
+        async move {
+            db.read(move |c| store::event(c, account, "cal-1", &id))
+                .await
+                .unwrap()
+                .map(|e| e.color)
+        }
+    };
+    assert_eq!(color_of("e-fernwood").await, Some(Some("#004e8c".into())));
+    assert_eq!(color_of("e-plain").await, Some(None));
+    assert_eq!(color_of("w1").await, Some(Some("#ff8c00".into())));
+    assert_eq!(color_of("w1x").await, Some(Some("#004e8c".into())));
+}
+
+/// A token written by a shape-1 build (before category colours were read)
+/// triggers `StateLost` and re-reads the calendar once so existing events
+/// receive their Outlook category colours.
+#[tokio::test]
+async fn a_shape_one_token_re_reads_outlook_category_colours() {
+    let h = outlook().await;
+    h.fake.add_category("Health", "preset4");
+    h.fake.put_event(
+        "cal-1",
+        GraphEvent {
+            id: "e-health".into(),
+            subject: Some("Dentist".into()),
+            start: Some(at("2026-10-06T09:00:00")),
+            end: Some(at("2026-10-06T10:00:00")),
+            kind: Some("singleInstance".into()),
+            categories: vec!["Health".into()],
+            ..Default::default()
+        },
+    );
+    let copy = copy_of(&h);
+    copy.refresh(h.account_id, crate::now_millis())
+        .await
+        .unwrap();
+
+    let account = h.account_id;
+    h.db.write(move |c| {
+        c.execute(
+            "UPDATE events SET color = NULL WHERE account_id = ?1 AND id = 'e-health'",
+            [account],
+        )?;
+        let held = store::token(c, account, "cal-1")?.unwrap();
+        let mut old: serde_json::Value = serde_json::from_str(&held).unwrap();
+        old["shape"] = serde_json::json!(1);
+        store::set_token(c, account, "cal-1", Some(&old.to_string()), 0)
+    })
+    .await
+    .unwrap();
+
+    copy.refresh(h.account_id, crate::now_millis())
+        .await
+        .unwrap();
+    let healed = h
+        .db
+        .read(move |c| store::event(c, account, "cal-1", "e-health"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(healed.color.as_deref(), Some("#47d041"));
+}
+
+/// If `/me/outlook/masterCategories` fails (e.g. mail/settings refused),
+/// calendar sync still succeeds and events fall back to calendar colour.
+#[tokio::test]
+async fn category_lookup_failure_does_not_break_calendar_sync() {
+    let h = outlook().await;
+    h.fake.refuse(
+        crate::fake::Area::Mail,
+        mailrs_graph::GraphError::AccessDenied {
+            code: "ErrorAccessDenied".into(),
+        },
+    );
+    h.fake.put_event(
+        "cal-1",
+        GraphEvent {
+            id: "e-ok".into(),
+            subject: Some("Check-in".into()),
+            start: Some(at("2026-10-06T11:00:00")),
+            end: Some(at("2026-10-06T12:00:00")),
+            kind: Some("singleInstance".into()),
+            categories: vec!["Work".into()],
+            ..Default::default()
+        },
+    );
+    let copy = copy_of(&h);
+    copy.refresh(h.account_id, crate::now_millis())
+        .await
+        .unwrap();
+    let account = h.account_id;
+    let stored = h
+        .db
+        .read(move |c| store::event(c, account, "cal-1", "e-ok"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.title, "Check-in");
+    assert_eq!(stored.color, None);
+}
+
+#[tokio::test]
+async fn shared_calendar_named_calendar_disambiguates_with_owner_name() {
+    let h = outlook().await;
+    h.fake.add_calendar(GraphCalendar {
+        id: "cal-shared".into(),
+        name: "Calendar".into(),
+        can_edit: true,
+        is_default_calendar: false,
+        owner: Some(EmailAddress {
+            name: Some("Kate Bailey".into()),
+            address: Some("kate@example.com".into()),
+        }),
+        ..GraphCalendar::default()
+    });
+    h.fake.add_calendar(GraphCalendar {
+        id: "cal-shared-custom".into(),
+        name: "Team".into(),
+        can_edit: false,
+        is_default_calendar: false,
+        owner: Some(EmailAddress {
+            name: Some("Kate Bailey".into()),
+            address: Some("kate@example.com".into()),
+        }),
+        ..GraphCalendar::default()
+    });
+    let list = h
+        .sync
+        .services()
+        .calendar
+        .clone()
+        .unwrap()
+        .calendars()
+        .await
+        .unwrap();
+    let primary = list.iter().find(|c| c.id == "cal-1").unwrap();
+    assert_eq!(primary.name, "Calendar");
+    assert_eq!(primary.access, Access::Owner);
+    let shared = list.iter().find(|c| c.id == "cal-shared").unwrap();
+    assert_eq!(shared.name, "Kate Bailey");
+    assert_eq!(shared.access, Access::Writer);
+    let shared_custom = list.iter().find(|c| c.id == "cal-shared-custom").unwrap();
+    assert_eq!(shared_custom.name, "Team (Kate Bailey)");
+    assert_eq!(shared_custom.access, Access::Reader);
+}
+
+#[tokio::test]
+async fn secondary_owned_calendar_gets_owner_access_while_readonly_stays_reader() {
+    let h = outlook().await;
+    h.fake.add_calendar(GraphCalendar {
+        id: "cal-owned-secondary".into(),
+        name: "Calendar".into(),
+        can_edit: true,
+        is_default_calendar: false,
+        owner: Some(EmailAddress {
+            name: Some("Test User".into()),
+            address: Some("me@outlook.com".into()),
+        }),
+        ..GraphCalendar::default()
+    });
+    h.fake.add_calendar(GraphCalendar {
+        id: "cal-birthdays".into(),
+        name: "Birthdays".into(),
+        can_edit: false,
+        is_default_calendar: false,
+        owner: Some(EmailAddress {
+            name: Some("Test User".into()),
+            address: Some("me@outlook.com".into()),
+        }),
+        ..GraphCalendar::default()
+    });
+    let list = h
+        .sync
+        .services()
+        .calendar
+        .clone()
+        .unwrap()
+        .calendars()
+        .await
+        .unwrap();
+    let secondary = list.iter().find(|c| c.id == "cal-owned-secondary").unwrap();
+    assert_eq!(secondary.access, Access::Owner);
+    assert!(!secondary.primary);
+    let birthdays = list.iter().find(|c| c.id == "cal-birthdays").unwrap();
+    assert_eq!(birthdays.access, Access::Reader);
+}
+
+#[tokio::test]
+async fn outlook_category_write_back_sets_clears_and_preserves_multi_categories() {
+    let h = outlook().await;
+    h.fake.add_category("Work", "preset22"); // #004e8c
+    h.fake.add_category("Personal", "preset4"); // #47d041
+    let calendar = h.sync.services().calendar.clone().unwrap();
+
+    // 1. Creating an event with a category colour writes `"categories": ["Work"]`.
+    let created = calendar
+        .put_event(
+            &Event {
+                calendar: "cal-1".into(),
+                id: "new-cat".into(),
+                title: "Deep work".into(),
+                start: millis("2026-10-06T10:00:00Z"),
+                end: millis("2026-10-06T11:00:00Z"),
+                zone: "UTC".into(),
+                busy: true,
+                color: Some("#004e8c".into()),
+                ..Event::default()
+            },
+            None,
+            true,
+            Notify::Nobody,
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.color.as_deref(), Some("#004e8c"));
+    assert_eq!(
+        h.fake.with(|s| s.events[&created.id].1.categories.clone()),
+        vec!["Work"]
+    );
+
+    // 2. Editing title without changing colour preserves existing multi-category list.
+    h.fake.with(|s| {
+        s.events.get_mut(&created.id).unwrap().1.categories =
+            vec!["Work".into(), "Extra".into()];
+    });
+    calendar
+        .put_event(
+            &Event {
+                title: "Deep work renamed".into(),
+                ..created.clone()
+            },
+            None,
+            false,
+            Notify::Nobody,
+        )
+        .await
+        .unwrap();
+    let patch_same = h.fake.with(|s| s.event_bodies.last().cloned()).unwrap();
+    assert!(
+        patch_same.get("categories").is_none(),
+        "unchanged colour omits categories from PATCH: {patch_same}"
+    );
+    assert_eq!(
+        h.fake.with(|s| s.events[&created.id].1.categories.clone()),
+        vec!["Work", "Extra"]
+    );
+
+    // 3. Changing colour to Personal writes `"categories": ["Personal"]`.
+    let recolored = calendar
+        .put_event(
+            &Event {
+                color: Some("#47d041".into()),
+                ..created.clone()
+            },
+            None,
+            false,
+            Notify::Nobody,
+        )
+        .await
+        .unwrap();
+    assert_eq!(recolored.color.as_deref(), Some("#47d041"));
+    assert_eq!(
+        h.fake.with(|s| s.events[&created.id].1.categories.clone()),
+        vec!["Personal"]
+    );
+
+    // 4. Clearing colour writes `"categories": []`.
+    let cleared = calendar
+        .put_event(
+            &Event {
+                color: None,
+                ..recolored
+            },
+            None,
+            false,
+            Notify::Nobody,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared.color, None);
+    assert!(
+        h.fake
+            .with(|s| s.events[&created.id].1.categories.is_empty())
+    );
+}
+
+#[tokio::test]
+async fn guest_patch_on_microsoft_sends_only_personal_fields() {
+    let h = outlook().await;
+    h.fake.add_category("Urgent", "preset0"); // #e74856
+    h.fake.put_event(
+        "cal-1",
+        GraphEvent {
+            id: "inv-1".into(),
+            subject: Some("Vendor sync".into()),
+            start: Some(at("2026-10-07T14:00:00")),
+            end: Some(at("2026-10-07T15:00:00")),
+            kind: Some("singleInstance".into()),
+            is_organizer: false,
+            organizer: Some(mailrs_graph::Recipient {
+                email_address: EmailAddress {
+                    name: Some("Alice".into()),
+                    address: Some("alice@vendor.com".into()),
+                },
+            }),
+            attendees: vec![
+                Attendee {
+                    email_address: EmailAddress {
+                        name: Some("Alice".into()),
+                        address: Some("alice@vendor.com".into()),
+                    },
+                    ..Default::default()
+                },
+                Attendee {
+                    email_address: EmailAddress {
+                        name: Some("Me".into()),
+                        address: Some("me@outlook.com".into()),
+                    },
+                    ..Default::default()
+                },
+            ],
+            show_as: Some("busy".into()),
+            ..Default::default()
+        },
+    );
+    let page = read_all(&h).await;
+    let inv = page.events.iter().find(|e| e.id == "inv-1").unwrap();
+    assert!(inv.limited());
+
+    let calendar = h.sync.services().calendar.clone().unwrap();
+    let updated = calendar
+        .put_event(
+            &Event {
+                status: Status::Tentative,
+                color: Some("#e74856".into()),
+                reminders: Some(vec![mailrs_domain::calendar::Reminder {
+                    minutes: 30,
+                    method: mailrs_domain::calendar::ReminderMethod::Notification,
+                }]),
+                ..inv.clone()
+            },
+            None,
+            false,
+            Notify::Nobody,
+        )
+        .await
+        .unwrap();
+    let sent = h.fake.with(|s| s.event_bodies.last().cloned()).unwrap();
+    assert_eq!(sent["showAs"], "tentative");
+    assert_eq!(sent["categories"], serde_json::json!(["Urgent"]));
+    assert_eq!(sent["isReminderOn"], true);
+    assert_eq!(sent["reminderMinutesBeforeStart"], 30);
+    assert!(sent.get("subject").is_none());
+    assert!(sent.get("attendees").is_none());
+    assert!(sent.get("start").is_none());
+    assert_eq!(updated.status, Status::Tentative);
+    assert_eq!(updated.color.as_deref(), Some("#e74856"));
+}
+
+/// Free/busy reads each guest's taken time from `getSchedule`: busy,
+/// tentative and out of office count, free time does not, and an address
+/// the server will not say anything about answers no schedule rather than
+/// a free one.
+#[tokio::test]
+async fn schedules_read_each_guests_taken_time() {
+    let h = outlook().await;
+    h.fake.with(|s| {
+        s.schedules.insert(
+            "priya@fernwood.example".into(),
+            vec![
+                mailrs_graph::ScheduleItem {
+                    status: "busy".into(),
+                    start: at("2026-12-15T21:30:00"),
+                    end: at("2026-12-15T22:00:00"),
+                },
+                mailrs_graph::ScheduleItem {
+                    status: "free".into(),
+                    start: at("2026-12-15T22:00:00"),
+                    end: at("2026-12-15T23:00:00"),
+                },
+                mailrs_graph::ScheduleItem {
+                    status: "oof".into(),
+                    start: at("2026-12-15T23:00:00"),
+                    end: at("2026-12-16T00:00:00"),
+                },
+            ],
+        );
+        s.working_hours.insert(
+            "priya@fernwood.example".into(),
+            mailrs_graph::GraphWorkingHours {
+                days_of_week: vec!["monday".into(), "wednesday".into(), "friday".into()],
+                start_time: "08:30:00.0000000".into(),
+                end_time: "17:00:00.0000000".into(),
+                time_zone: Some(mailrs_graph::GraphTimeZone {
+                    name: "Pacific Standard Time".into(),
+                }),
+            },
+        );
+    });
+    let calendar = h.sync.services().calendar.clone().unwrap();
+    let from = Utc.with_ymd_and_hms(2026, 12, 15, 7, 0, 0).unwrap().timestamp_millis();
+    let to = from + 24 * 3_600_000;
+    let found = calendar
+        .schedules(
+            &["Priya@fernwood.example".into(), "someone@elsewhere.example".into()],
+            from,
+            to,
+        )
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].email, "Priya@fernwood.example");
+    let busy = found[0].busy.as_ref().expect("Priya's calendar answers");
+    let kinds: Vec<_> = busy.iter().map(|b| b.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            mailrs_domain::calendar::BusyKind::Busy,
+            mailrs_domain::calendar::BusyKind::Away
+        ]
+    );
+    assert_eq!(
+        busy[0].start,
+        Utc.with_ymd_and_hms(2026, 12, 15, 21, 30, 0).unwrap().timestamp_millis()
+    );
+    let working = found[0].working.as_ref().expect("Priya's working week");
+    assert_eq!(working.zone, "America/Los_Angeles", "the Windows name, read as IANA");
+    assert_eq!(
+        (working.hours.start_minutes, working.hours.end_minutes),
+        (8 * 60 + 30, 17 * 60)
+    );
+    assert_eq!(working.hours.days, [true, false, true, false, true, false, false]);
+    assert_eq!(found[1].busy, None, "an outside address says nothing");
+    assert_eq!(found[1].working, None);
+    let asked = h.fake.with(|s| s.schedule_calls.clone());
+    assert_eq!(asked.len(), 1, "one call for both");
 }

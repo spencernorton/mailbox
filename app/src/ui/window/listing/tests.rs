@@ -654,7 +654,7 @@ async fn server_mailbox_changes_reload_while_other_labels_still_splice_locally()
         fake.settle().await;
         assert_eq!(fake.calls(Call::List), before + usize::from(remote));
         assert_eq!(fake.calls(Call::Replace), usize::from(!remote));
-        run.reload_remote();
+        assert_eq!(run.reload_remote(), remote);
         fake.settle().await;
         assert_eq!(fake.calls(Call::List), before + 2 * usize::from(remote));
     }

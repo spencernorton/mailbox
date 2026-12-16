@@ -36,8 +36,9 @@ impl MainWindow {
         });
     }
 
-    /// Refreshes counts, and the list when it shows Remind Me.
-    pub fn reminders_changed(self: &Rc<Self>) {
-        self.scheduled_changed();
+    /// Refreshes counts, and the list when it shows Remind Me. Answers
+    /// whether it listed the list again.
+    pub fn reminders_changed(self: &Rc<Self>) -> bool {
+        self.scheduled_changed()
     }
 }

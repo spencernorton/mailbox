@@ -189,8 +189,10 @@ either_client! {
         fn folders(parent: Option<&str>, next: Option<&str>) -> Graphed<Page<MailFolder>>;
         fn categories() -> Graphed<Vec<MasterCategory>>;
         fn message_delta(folder: &str, link: Option<&str>, received_since: Option<&str>) -> Graphed<DeltaPage<mailrs_graph::Message>>;
+        fn message_deltas(queries: &[mailrs_graph::DeltaQuery]) -> Graphed<Vec<Graphed<DeltaPage<mailrs_graph::Message>>>>;
         fn list_messages(listing: &Listing, next: Option<&str>) -> Graphed<Page<mailrs_graph::Message>>;
         fn messages(ids: &[String]) -> Graphed<Vec<Graphed<mailrs_graph::Message>>>;
+        fn texts(ids: &[String]) -> Graphed<Vec<Graphed<String>>>;
         fn raw(id: &str, limit: usize) -> Graphed<Vec<u8>>;
         fn body(id: &str) -> Graphed<MessageBody>;
         fn attachment(message: &str, attachment: &str, limit: usize) -> Graphed<Vec<u8>>;
@@ -217,6 +219,7 @@ either_client! {
         fn update_event(id: &str, body: &Value, etag: Option<&str>) -> Graphed<GraphEvent>;
         fn delete_event(id: &str, etag: Option<&str>) -> Graphed<()>;
         fn respond(id: &str, response: Response, comment: Option<&str>) -> Graphed<()>;
+        fn schedules(addresses: &[String], start: &str, end: &str) -> Graphed<Vec<mailrs_graph::ScheduleInformation>>;
         fn calendar_view_of(calendar: &str, start: &str, end: &str, link: Option<&str>) -> Graphed<Page<GraphEvent>>;
         fn create_calendar(name: &str, hex: &str) -> Graphed<GraphCalendar>;
         fn update_calendar(id: &str, body: &Value) -> Graphed<GraphCalendar>;

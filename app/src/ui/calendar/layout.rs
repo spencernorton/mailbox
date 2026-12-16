@@ -5,6 +5,9 @@
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use mailrs_domain::EpochMillis;
+use mailrs_domain::calendar::{Kind, Occurrence};
+
+use super::range::{Range, ViewKind};
 
 /// The most lanes an hour's events share before the rest fold into a
 /// "+N" card.
@@ -168,6 +171,31 @@ pub fn whole_days<Z: TimeZone>(
         .then(|| (from.date(), to.date() - chrono::Duration::days(1)))
 }
 
+/// Marks dates fully covered by an out-of-office occurrence. Date-only
+/// events keep their UTC dates. Timed events follow the visible day bounds,
+/// including clock changes and whole days within a longer timed absence.
+pub fn out_of_office_days<Z: TimeZone>(
+    days: &[NaiveDate],
+    occurrences: &[Occurrence],
+    zone: &Z,
+) -> Vec<bool> {
+    let absences: Vec<_> = occurrences
+        .iter()
+        .filter(|o| matches!(o.event.kind, Kind::OutOfOffice(_)))
+        .collect();
+    days.iter()
+        .map(|&day| {
+            let range = Range::around(ViewKind::Day, day);
+            let local = range.span(zone);
+            let utc = range.span(&Utc);
+            absences.iter().any(|o| {
+                let (start, end) = if o.event.all_day { utc } else { local };
+                end > start && o.start <= start && o.end >= end
+            })
+        })
+        .collect()
+}
+
 /// Hours from `day_start_local`'s midnight to `at`, by wall clock rather
 /// than elapsed time, so a clock-change day still places a 12:00 event
 /// at 12.0 whether that day held 23, 24 or 25 hours.
@@ -316,6 +344,23 @@ pub fn first_hour(timed_starts: &[f64]) -> f64 {
     timed_starts.iter().copied().fold(8.0, f64::min)
 }
 
+/// The hour a day or week grid opens scrolled to when its range includes
+/// today: 1.5 hours before `now`, so the live time line sits near the
+/// upper edge of the view with a little context above and the rest of the
+/// day visible below.
+pub fn current_hour<Z: TimeZone>(now: EpochMillis, tz: &Z) -> f64 {
+    let Some(local) =
+        DateTime::<Utc>::from_timestamp_millis(now).map(|utc| utc.with_timezone(tz))
+    else {
+        return 8.0;
+    };
+    let midnight = local
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight exists");
+    (wall_offset(now, midnight, tz) - 1.5).max(0.0)
+}
+
 /// The hour a grid scrolls to when it opens an event starting at
 /// `start`: an hour above the event, so its block and the popover
 /// pointing at it land in the upper part of the view with some of the
@@ -336,6 +381,50 @@ pub fn open_hour<Z: TimeZone>(start: EpochMillis, tz: &Z) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_fully_covered_out_of_office_days_are_shaded_across_dst() {
+        use mailrs_domain::calendar::Event;
+        use std::sync::Arc;
+
+        let first = NaiveDate::from_ymd_opt(2026, 3, 7).unwrap();
+        let days = [
+            first,
+            first.succ_opt().unwrap(),
+            first + chrono::Days::new(2),
+        ];
+        let zone = chrono_tz::America::Denver;
+        let (first_start, _) = Range::around(ViewKind::Day, first).span(&zone);
+        let (last_start, last_end) = Range::around(ViewKind::Day, days[2]).span(&zone);
+        let occurrence = |start, end, all_day, kind| Occurrence {
+            account_id: 1,
+            event: Arc::new(Event {
+                all_day,
+                kind,
+                ..Event::default()
+            }),
+            start,
+            end,
+        };
+        let timed = occurrence(
+            first_start + 1,
+            last_start + 1,
+            false,
+            Kind::OutOfOffice(Default::default()),
+        );
+        let (start, end) = Range::around(ViewKind::Day, days[2]).span(&Utc);
+        let all_day = occurrence(start, end, true, Kind::OutOfOffice(Default::default()));
+        let ordinary = occurrence(first_start, last_end, false, Kind::default());
+
+        assert_eq!(
+            out_of_office_days(&days, &[timed], &zone),
+            [false, true, false]
+        );
+        assert_eq!(
+            out_of_office_days(&days, &[all_day, ordinary], &zone),
+            [false, false, true]
+        );
+    }
 
     const H: EpochMillis = 3_600_000;
 
@@ -730,5 +819,13 @@ mod tests {
         assert_eq!(first_hour(&[]), 8.0);
         assert_eq!(first_hour(&[9.5, 10.0]), 8.0);
         assert_eq!(first_hour(&[6.25, 9.0]), 6.25);
+    }
+
+    #[test]
+    fn current_hour_anchors_just_above_now() {
+        let midnight = 1_791_244_800_000;
+        assert_eq!(current_hour(midnight + 9 * H + H / 2, &Utc), 8.0);
+        assert_eq!(current_hour(midnight + 14 * H, &Utc), 12.5);
+        assert_eq!(current_hour(midnight + H, &Utc), 0.0);
     }
 }

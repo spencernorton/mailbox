@@ -39,7 +39,9 @@ pub(crate) struct Entry {
     #[serde(default)]
     pub(crate) custom_domain_smtp: Vec<Server>,
     pub(crate) pop3: Option<Server>,
-    pub(crate) password: Option<PasswordKind>,
+    /// Which password the provider takes: the account's own or an app
+    /// password. Named for what it is, not `password`, which reads as one.
+    pub(crate) password_kind: Option<PasswordKind>,
     pub(crate) app_password_url: Option<String>,
     pub(crate) enable_imap_url: Option<String>,
     pub(crate) documentation_url: Option<String>,
@@ -278,7 +280,7 @@ impl Entry {
     pub(crate) fn info(&self) -> ProviderInfo {
         ProviderInfo {
             name: self.name.clone(),
-            password: self.password.unwrap_or(PasswordKind::AccountPassword),
+            password: self.password_kind.unwrap_or(PasswordKind::AccountPassword),
             app_password_url: self.app_password_url.clone(),
             enable_imap_url: self.enable_imap_url.clone(),
             documentation_url: self.documentation_url.clone(),
@@ -409,7 +411,7 @@ mod tests {
             if entry.kind == Kind::Imap {
                 assert!(entry.imap.is_some(), "{}", entry.id);
                 assert!(!entry.smtp.is_empty(), "{}", entry.id);
-                assert!(entry.password.is_some(), "{}", entry.id);
+                assert!(entry.password_kind.is_some(), "{}", entry.id);
                 assert_eq!(
                     entry.custom_domain_imap.is_some(),
                     !entry.custom_domain_smtp.is_empty(),
@@ -422,7 +424,7 @@ mod tests {
                 assert!(!entry.smtp.is_empty(), "{}", entry.id);
             } else {
                 assert!(servers_of(entry).is_empty(), "{}", entry.id);
-                assert!(entry.password.is_none(), "{}", entry.id);
+                assert!(entry.password_kind.is_none(), "{}", entry.id);
             }
         }
     }

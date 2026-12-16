@@ -21,7 +21,7 @@ use super::beside::RulesBeside;
 use super::clients::{AnyDav, AnyGmail, AnyGraph, AnyImap, AnyJmap, AnyPop3, AnySieve, AnySmtp};
 use super::local::LocalRules;
 use super::{
-    AutoReplyService, Backfill, CalDav, CalendarService, CardDav, Changes, Claimed,
+    AutoReplyService, Backfill, OlderMail, CalDav, CalendarService, CardDav, Changes, Claimed,
     ContactsService, Found, GmailImap, Google, Held, IdentityService, Imap, Jmap, JmapSieve,
     KeywordsPage, Look, MailBackend, MailCapabilities, Microsoft, NoMail, Pop3, RawMessage,
     ReceiptOut, Refused, Relocated, RemoteRef, RulesPlace, RulesService, SearchQuery,
@@ -267,6 +267,15 @@ impl AnyMail {
             _ => Refused::default(),
         }
     }
+
+    /// A delegated Microsoft 365 shared mailbox: mail only, opened through
+    /// another account's grant.
+    pub fn is_shared_mailbox(&self) -> bool {
+        match self {
+            AnyMail::Microsoft(adapter) => adapter.is_shared(),
+            _ => false,
+        }
+    }
 }
 
 impl MailBackend for AnyMail {
@@ -345,6 +354,14 @@ impl MailBackend for AnyMail {
         limit: usize,
     ) -> Result<Backfill, BackendError> {
         forward_all!(AnyMail, self, mailbox_page(mailbox, cursor, limit))
+    }
+
+    async fn older_mail(&self, days: i64, cursor: Option<&str>) -> Result<OlderMail, BackendError> {
+        forward_all!(AnyMail, self, older_mail(days, cursor))
+    }
+
+    async fn texts_of(&self, ids: &[String]) -> Result<Vec<(String, String)>, BackendError> {
+        forward_all!(AnyMail, self, texts_of(ids))
     }
 
     async fn unread_page(
@@ -541,6 +558,15 @@ impl MailBackend for AnyMail {
 impl CalendarService for AnyCalendar {
     async fn calendars(&self) -> Result<Vec<model::Calendar>, BackendError> {
         forward_dav!(AnyCalendar, self, calendars())
+    }
+
+    async fn schedules(
+        &self,
+        addresses: &[String],
+        from: EpochMillis,
+        to: EpochMillis,
+    ) -> Result<Vec<model::Schedule>, BackendError> {
+        forward_dav!(AnyCalendar, self, schedules(addresses, from, to))
     }
 
     async fn event_changes(

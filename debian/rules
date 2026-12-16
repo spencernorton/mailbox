@@ -1,0 +1,50 @@
+#!/usr/bin/make -f
+# Builds Mailbox from this tree with the packaging-norvi feature, which
+# registers it as com.norvitech.Mailbox and leaves updates to APT, and lays
+# it out with scripts/stage.sh under that ID.
+
+# Mailbox signs in to Microsoft 365 as a public client: the ID names the app
+# to Microsoft and is no secret, so the public build carries it in the open.
+export PENGUIN_MAIL_MICROSOFT_CLIENT_ID = c321f746-3b83-4493-947b-9019ce9193cf
+
+ID = com.norvitech.Mailbox
+# stage.sh lays the tree out straight into the package's /usr.
+STAGE = debian/mailbox/usr
+
+%:
+	dh $@
+
+override_dh_auto_configure:
+
+override_dh_auto_build:
+	cargo build --release --locked -p mailrs -p mailrs-cli \
+		--features mailrs/packaging-norvi
+
+# CI runs the test suite before it builds the package.
+override_dh_auto_test:
+
+override_dh_auto_install:
+	scripts/stage.sh $(STAGE) $(ID)
+	python3 scripts/norvi-rename.py Mailbox app/data/norvi/name-forms.tsv \
+		$(STAGE)/share/applications/$(ID).desktop \
+		$(STAGE)/share/metainfo/$(ID).metainfo.xml
+	# The command is the product's name; the upstream names stay as links
+	# for login items and scripts written before the rename.
+	mv $(STAGE)/bin/penguin-mail $(STAGE)/bin/mailbox
+	mv $(STAGE)/bin/penguin-mail-cli $(STAGE)/bin/mailbox-cli
+	ln -s mailbox $(STAGE)/bin/penguin-mail
+	ln -s mailbox-cli $(STAGE)/bin/penguin-mail-cli
+	sed -i 's/^Exec=penguin-mail /Exec=mailbox /' $(STAGE)/share/applications/$(ID).desktop
+	# The ID Mailbox had before, as a hidden launcher, so a dock or a mail
+	# handler that still names it opens Mailbox until the app moves it over.
+	sed -e '/^\[Desktop Action /,$$d' -e '/^Actions=/d' \
+		$(STAGE)/share/applications/$(ID).desktop \
+		> $(STAGE)/share/applications/dev.norvi.PenguinMail.desktop
+	printf 'NoDisplay=true\n' >> $(STAGE)/share/applications/dev.norvi.PenguinMail.desktop
+	desktop-file-validate $(STAGE)/share/applications/$(ID).desktop
+	desktop-file-validate $(STAGE)/share/applications/dev.norvi.PenguinMail.desktop
+	appstreamcli validate --strict --no-net $(STAGE)/share/metainfo/$(ID).metainfo.xml
+
+# The release carries the one package; symbols stay out of it.
+override_dh_strip:
+	dh_strip --no-automatic-dbgsym

@@ -69,8 +69,9 @@ impl Shell {
     }
 }
 
-/// Where each conversation's scratch folder goes.
-fn scratch_root() -> PathBuf {
+/// Where each conversation's scratch folder goes, and each plugin script
+/// run's.
+pub(crate) fn scratch_root() -> PathBuf {
     gtk::glib::user_cache_dir()
         .join("penguin-mail")
         .join("skill-work")
@@ -88,22 +89,22 @@ pub fn clear_leftovers() {
     }
 }
 
-/// One conversation's scratch folder, made on the first command and
-/// removed when the conversation ends.
-struct Scratch {
+/// One conversation's scratch folder, or one plugin script run's, made on
+/// the first command and removed when the conversation or the run ends.
+pub(crate) struct Scratch {
     root: PathBuf,
     dir: Mutex<Option<PathBuf>>,
 }
 
 impl Scratch {
-    fn new(root: PathBuf) -> Scratch {
+    pub(crate) fn new(root: PathBuf) -> Scratch {
         Scratch {
             root,
             dir: Mutex::new(None),
         }
     }
 
-    fn get(&self) -> std::io::Result<PathBuf> {
+    pub(crate) fn get(&self) -> std::io::Result<PathBuf> {
         let mut dir = self.dir.lock().map_err(|_| std::io::Error::other("lock"))?;
         if let Some(dir) = dir.as_ref() {
             return Ok(dir.clone());

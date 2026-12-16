@@ -78,6 +78,18 @@ pub fn classify(status: u16, code: &str, message: &str) -> GraphError {
     if status == 410 || lower.contains("syncstate") || lower == "resyncrequired" {
         return GraphError::SyncStateLost;
     }
+    // Exchange Online answers 403 ErrorAccessDenied with this detail when an
+    // immutable message id was purged or quarantined out of the mailbox store
+    // (for example after Defender ZAP removes a Junk Email item). Treat it as
+    // gone rather than a missing OAuth scope so delta sync does not stall.
+    if status == 403
+        && lower == "erroraccessdenied"
+        && message
+            .to_ascii_lowercase()
+            .contains("the store id provided isn't an id of an item")
+    {
+        return GraphError::NotFound;
+    }
     match status {
         401 => GraphError::NeedsReauth,
         403 => GraphError::AccessDenied {
@@ -128,6 +140,14 @@ mod tests {
         assert!(matches!(
             classify(403, "ErrorAccessDenied", "Access is denied."),
             GraphError::AccessDenied { code } if code == "ErrorAccessDenied"
+        ));
+        assert!(matches!(
+            classify(
+                403,
+                "ErrorAccessDenied",
+                "Access is denied. Check credentials and try again., The store ID provided isn't an ID of an item."
+            ),
+            GraphError::NotFound
         ));
         // An on-premises mailbox answers 404 on some tenants and 401 on
         // others; the code decides, whatever the status.

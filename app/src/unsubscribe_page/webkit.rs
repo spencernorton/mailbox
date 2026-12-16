@@ -13,6 +13,20 @@ pub struct WebkitEngine {
     view: webkit::WebView,
 }
 
+impl Drop for WebkitEngine {
+    fn drop(&mut self) {
+        // A script a hung page never answers holds the view, so only ending the process frees it.
+        self.view.terminate_web_process();
+    }
+}
+
+#[cfg(test)]
+impl WebkitEngine {
+    pub fn view(&self) -> &webkit::WebView {
+        &self.view
+    }
+}
+
 impl Engine for WebkitEngine {
     fn start(state: Rc<State>) -> WebkitEngine {
         // Ephemeral keeps the session's cookies and caches in memory,

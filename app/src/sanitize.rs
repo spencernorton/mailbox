@@ -9,7 +9,11 @@
 //!
 //! Mail is shown on a white card, so an email's dark mode rules would put
 //! its pale text on white. [`restyle`] takes those rules out and leaves the
-//! light ones, which is what the sender designed for.
+//! light ones, which is what the sender designed for. The copy adapted for
+//! a dark page ([`Cleaning::dark`]) keeps them instead and applies them
+//! whatever the page asks, then moves every colour the message names
+//! ([`crate::mail_colors`]): a sender who drew a dark design, or swapped a
+//! logo for one, gets it shown.
 //!
 //! The shadow root has no `<html>` or `<body>` of the message's own, so the
 //! cleaner puts two elements in their place, as Gmail does: the styles on
@@ -48,7 +52,53 @@ const LAYOUT_ATTRIBUTES: [&str; 17] = [
 /// the escaped `Content-ID`, the address the conversation view serves that
 /// picture at; with no `pictures` it loses its source.
 pub fn sanitize_html(html: &str, pictures: Option<&str>) -> String {
-    let root = Root::read(html, pictures);
+    Cleaning::new(html, pictures).light()
+}
+
+/// Which page a cleaned copy is drawn on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scheme {
+    Light,
+    Dark,
+}
+
+/// A message run through the cleaner once, from which the copy for a
+/// light page and the copy adapted for a dark one are both made. The
+/// cleaner is the slow part; each copy after it is one pass over the
+/// text.
+pub struct Cleaning {
+    root: Root,
+    cleaned: String,
+}
+
+impl Cleaning {
+    /// Cleans `html`, as [`sanitize_html`] describes.
+    pub fn new(html: &str, pictures: Option<&str>) -> Cleaning {
+        Cleaning {
+            root: Root::read(html, pictures),
+            cleaned: clean_markup(html, pictures),
+        }
+    }
+
+    /// The copy for a white page, as the sender designed it.
+    pub fn light(&self) -> String {
+        self.finish(Scheme::Light)
+    }
+
+    /// The copy for a dark page: the sender's dark mode rules apply, and
+    /// every colour the message names is moved for the dark paper.
+    pub fn dark(&self) -> String {
+        crate::mail_colors::adapt(&self.finish(Scheme::Dark))
+    }
+
+    fn finish(&self, scheme: Scheme) -> String {
+        let (styled, rewrote) = restyle(&self.cleaned, scheme);
+        name_images(&self.root.wrap(&styled, rewrote))
+    }
+}
+
+/// `html` through the cleaner, before its styles are read.
+fn clean_markup(html: &str, pictures: Option<&str>) -> String {
     let pictures = pictures.map(str::to_string);
     let mut builder = Builder::default();
     builder
@@ -70,8 +120,7 @@ pub fn sanitize_html(html: &str, pictures: Option<&str>) -> String {
         .attribute_filter(move |element, attribute, value| {
             filter_url(pictures.as_deref(), element, attribute, value)
         });
-    let (styled, rewrote) = restyle(&builder.clean(html).to_string());
-    name_images(&root.wrap(&styled, rewrote))
+    builder.clean(html).to_string()
 }
 
 /// The class of the element that stands in for a message's `<html>`.
@@ -372,11 +421,12 @@ fn has_alt(tag: &str) -> bool {
 }
 
 /// Rewrites a message's `<style>` blocks: takes out the `@media` blocks
-/// that only apply in dark mode and the `color-scheme` declarations that
-/// ask for one, and points `html` and `body` selectors at the elements
-/// that stand in for those tags. Everything else stays as it was. Also
-/// says whether any selector changed.
-fn restyle(html: &str) -> (String, bool) {
+/// that only apply in dark mode, or on a dark page applies them whatever
+/// the page asks, drops the `color-scheme` declarations that ask for one,
+/// and points `html` and `body` selectors at the elements that stand in
+/// for those tags. Everything else stays as it was. Also says whether any
+/// selector changed.
+fn restyle(html: &str, scheme: Scheme) -> (String, bool) {
     if !html.contains("<style") {
         return (html.to_string(), false);
     }
@@ -396,7 +446,7 @@ fn restyle(html: &str) -> (String, bool) {
         out.push_str(&rest[..open]);
         let css = &rest[open..end];
         let css = if dark {
-            Cow::Owned(clean_css(css))
+            Cow::Owned(clean_css(css, scheme))
         } else {
             Cow::Borrowed(css)
         };
@@ -518,8 +568,10 @@ fn point_selector(selector: &str) -> (String, bool) {
     (out, changed)
 }
 
-/// One stylesheet without its dark mode rules.
-fn clean_css(css: &str) -> String {
+/// One stylesheet without its dark mode rules, or on a dark page with
+/// them out of their query, in the place they had, so they still come
+/// after the light rules they override.
+fn clean_css(css: &str, scheme: Scheme) -> String {
     let mut out = String::with_capacity(css.len());
     let mut rest = css;
     while let Some(at) = rest.find('@') {
@@ -540,7 +592,15 @@ fn clean_css(css: &str) -> String {
             continue;
         }
         out.push_str(&rest[..at]);
-        rest = skip_block(&rest[head_end.min(rest.len())..]).unwrap_or_default();
+        let block = &rest[head_end.min(rest.len())..];
+        let after = skip_block(block).unwrap_or_default();
+        if scheme == Scheme::Dark {
+            // The rules inside the braces, without the braces.
+            let inner = &block[..block.len() - after.len()];
+            let inner = inner.strip_prefix('{').unwrap_or(inner);
+            out.push_str(inner.strip_suffix('}').unwrap_or(inner));
+        }
+        rest = after;
     }
     out.push_str(rest);
     strip_color_scheme(&out)
@@ -708,6 +768,26 @@ mod dark_tests {
         assert!(out.contains("Friday 18 Sept 2026"), "{out}");
         assert!(!out.contains("#e8eaed"), "{out}");
         assert!(!out.contains("#1f1f1f"), "{out}");
+    }
+
+    /// The copy for a dark page applies the sender's dark rules, where
+    /// they stood, and moves the light ones for the dark paper.
+    #[test]
+    fn the_dark_copy_keeps_the_sender_s_dark_rules_and_moves_the_rest() {
+        let html = "<style>.label{color:#616161}.value{color:#222}\
+            @media (prefers-color-scheme: dark){.label{color:#9aa0a6 !important}\
+            .value{color:#e8eaed !important}.card{background:#1f1f1f !important}}\
+            .card{border:1px solid #dadce0;background:#fff}</style>\
+            <div class=\"card\"><div class=\"value\">Friday 18 Sept 2026</div></div>";
+        let cleaning = super::Cleaning::new(html, None);
+        let dark = cleaning.dark();
+        assert!(dark.contains(".value{color:#e8eaed !important}"), "{dark}");
+        assert!(dark.contains(".card{background:#1f1f1f !important}"), "{dark}");
+        assert!(!dark.contains("prefers-color-scheme"), "{dark}");
+        assert!(!dark.contains("background:#fff}"), "{dark}");
+        assert!(!dark.contains("color:#222"), "{dark}");
+        assert!(dark.contains("Friday 18 Sept 2026"), "{dark}");
+        assert_eq!(cleaning.light(), clean(html));
     }
 
     #[test]

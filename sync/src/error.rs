@@ -150,6 +150,9 @@ pub enum SyncError {
     /// screen, and a tray-only process has no window to show one over.
     #[error("{0} did not answer in time")]
     NoAnswer(&'static str),
+    /// The on-device embedding model refused or failed on a passage.
+    #[error("could not embed mail for search: {0}")]
+    Embedding(String),
 }
 
 impl SyncError {

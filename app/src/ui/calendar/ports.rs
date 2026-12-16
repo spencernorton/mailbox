@@ -328,7 +328,7 @@ impl Effects for Ports {
             return Box::pin(async {});
         };
         let (send, receive) = oneshot::channel::<()>();
-        super::after_layout(&widget, move || {
+        crate::ui::after_layout(&widget, move || {
             let _ = send.send(());
         });
         Box::pin(async move {
@@ -362,9 +362,18 @@ impl Effects for Ports {
         let Some(page) = view.page_by_id(page) else {
             return;
         };
+        let is_current = view
+            .pages
+            .borrow()
+            .get(1)
+            .is_some_and(|middle| middle.id == page.id);
         let shown = page.view.borrow();
         if let PageView::Grid(grid) = &*shown {
-            let y = grid.grid.scroll_to_hour(hour);
+            let y = if is_current && let Some(saved) = view.keep_scroll.take() {
+                saved
+            } else {
+                grid.grid.scroll_to_hour(hour)
+            };
             let adjustment = grid.scroller.vadjustment();
             adjustment.set_value(y.min(adjustment.upper() - adjustment.page_size()));
         }

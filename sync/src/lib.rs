@@ -10,6 +10,7 @@ pub mod calendar_reach;
 pub mod config;
 mod connect;
 pub mod contacts;
+pub mod embed;
 mod engine;
 mod error;
 pub mod events;
@@ -79,7 +80,8 @@ pub use error::{BackendError, SyncError};
 pub use hidden::HiddenAddress;
 pub use invitations::{Change, Invitations, Opened, Sent, Spot, Told, Waiting};
 pub use mailbox::{
-    Changed, Counts, Empty, Listing, Loaded, Mailbox, Mailboxes, PAGE, Scope, Stop, View,
+    Changed, Counts, Empty, Listing, Loaded, Mailbox, Mailboxes, PAGE, PluginMailbox, Scope, Stop,
+    View,
     outbox_id, outbox_row, summarize_search, waiting_line,
 };
 pub use newsletters::Newsletters;
@@ -92,12 +94,12 @@ pub use services::{
     AutoReplyService, Backfill, CalDav, CalendarService, CardDav, Changes, Claimed,
     ContactsService, Found, GmailImap, GmailImapParts, Google, GraphApi, Held, ID_PAGE_SIZE,
     IdentityService, Imap, ImapApi, ImapSettings, Jmap, JmapApi, JmapSettings, JmapSieve,
-    KeywordsOf, KeywordsPage, LIST_PAGE_SIZE, LocalRules, Look, Looked, MailBackend,
-    MailCapabilities, Microsoft, MicrosoftSettings, Missing, NoMail, Offers, Pop3, Pop3Settings,
-    Priority, RAW_LIMIT, RawMessage, ReceiptOut, Refused, Relocated, RemoteChange, RemoteRef,
-    RulesBeside, RulesPlace, RulesService, SERVER_REPLY_SCRIPT, SearchQuery, SendAsAddress,
-    Settled, SieveRules, Storage, Submit, SyncState, Unapplied, Unheld, Want, Withheld, background,
-    withheld_by_grant,
+    KeywordsOf, KeywordsPage, LIST_PAGE_SIZE, LocalRules, Look, Looked, MailBackend, OlderMail,
+    MailCapabilities, Microsoft, MicrosoftSettings, Missing, NoMail, Offers, OwnCalls, Pop3,
+    Pop3Settings, Priority, RAW_LIMIT, RawMessage, ReceiptOut, Refused, Relocated, RemoteChange,
+    RemoteRef, RulesBeside, RulesPlace, RulesService, SERVER_REPLY_SCRIPT, SearchQuery,
+    SendAsAddress, Settled, SieveRules, Storage, Submit, SyncState, Unapplied, Unheld, Want,
+    Withheld, background, withheld_by_grant,
 };
 pub use settings::{
     AccountSettings, AutomaticReply, HIDE_MY_EMAIL_LABEL, Permitted, Replaced, RuleList, SentRules,

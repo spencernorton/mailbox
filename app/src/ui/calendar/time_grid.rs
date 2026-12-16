@@ -6,7 +6,7 @@
 //! occurrences the same days cover; both share [`GUTTER`] so their
 //! columns line up.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
 
 use adw::prelude::*;
@@ -21,6 +21,7 @@ use mailrs_domain::{AccountId, EpochMillis};
 use super::block::{self, EventBlock, EventKey};
 use super::drag::{self, Grab, Handle};
 use super::layout;
+use super::motion::{self, Motion};
 use super::range::{Range, ViewKind};
 
 /// A drag of a card, or across empty time, in progress: the card being
@@ -80,10 +81,17 @@ pub struct Nudging {
     pub placement: imp::Placement,
 }
 
-/// Width of the hour-label gutter down the left edge, shared with
+/// Width of one hour-label column down the left edge, shared with
 /// `AllDayStrip` so the day columns of both widgets line up. The values
 /// here are the approved mockup's (`calendar-mockup/mockups.py`).
 pub const GUTTER: f32 = 60.0;
+pub const SECONDARY_GUTTER: f32 = 88.0;
+
+/// Total left gutter width for `secondary_count` additional time zones
+/// alongside the local primary time column.
+pub fn gutter_width(secondary_count: usize) -> f32 {
+    GUTTER + secondary_count as f32 * SECONDARY_GUTTER
+}
 /// Height of one hour's row: 08:00 to 20:00 fill a 900-pixel window.
 pub const HOUR: f32 = 62.0;
 /// How far one all-day lane sits below the one above it.
@@ -111,8 +119,8 @@ const MIN_HEIGHT: f32 = ALL_DAY_CARD;
 /// height never draws under [`MIN_HEIGHT`]: the card's top stays at its
 /// event's real start, so a short event only runs further down than it
 /// truly does, never up past it. Returns a plain tuple rather than
-/// `graphene::Rect` so the test below needs no display; `size_allocate`
-/// builds the `Rect` from it.
+/// `graphene::Rect` so the test below needs no display.
+#[cfg(test)]
 pub fn rect(
     column: usize,
     columns: usize,
@@ -122,12 +130,35 @@ pub fn rect(
     bottom_hours: f64,
     width: f32,
 ) -> (f32, f32, f32, f32) {
+    rect_with_gutter(
+        column,
+        columns,
+        lane,
+        lanes,
+        top_hours,
+        bottom_hours,
+        width,
+        GUTTER,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rect_with_gutter(
+    column: usize,
+    columns: usize,
+    lane: usize,
+    lanes: usize,
+    top_hours: f64,
+    bottom_hours: f64,
+    width: f32,
+    gutter: f32,
+) -> (f32, f32, f32, f32) {
     let columns = columns.max(1) as f32;
     let lanes = lanes.max(1) as f32;
-    let column_width = (width - GUTTER) / columns;
+    let column_width = (width - gutter) / columns;
     let lane_width = (column_width - 2.0 * CARD_INSET - (lanes - 1.0) * LANE_GAP) / lanes;
     let x =
-        GUTTER + column as f32 * column_width + CARD_INSET + lane as f32 * (lane_width + LANE_GAP);
+        gutter + column as f32 * column_width + CARD_INSET + lane as f32 * (lane_width + LANE_GAP);
     let y = top_hours as f32 * HOUR + CARD_INSET / 2.0;
     let height = ((bottom_hours - top_hours) as f32 * HOUR - CARD_INSET).max(MIN_HEIGHT);
     (x, y, lane_width, height)
@@ -164,6 +195,7 @@ fn stretch_for_lanes(
 /// Where one all-day card sits: `start_day` to `end_day` (exclusive) of
 /// `days` equal shares of `width`, stacked at `lane` when more than one
 /// event covers the same day.
+#[cfg(test)]
 fn all_day_rect(
     start_day: usize,
     end_day: usize,
@@ -171,9 +203,20 @@ fn all_day_rect(
     days: usize,
     width: f32,
 ) -> (f32, f32, f32, f32) {
-    let column_width = (width - GUTTER) / days.max(1) as f32;
+    all_day_rect_with_gutter(start_day, end_day, lane, days, width, GUTTER)
+}
+
+fn all_day_rect_with_gutter(
+    start_day: usize,
+    end_day: usize,
+    lane: usize,
+    days: usize,
+    width: f32,
+    gutter: f32,
+) -> (f32, f32, f32, f32) {
+    let column_width = (width - gutter) / days.max(1) as f32;
     let span = (end_day.saturating_sub(start_day)).max(1) as f32;
-    let x = GUTTER + start_day as f32 * column_width + CARD_INSET;
+    let x = gutter + start_day as f32 * column_width + CARD_INSET;
     let width = span * column_width - 2.0 * CARD_INSET;
     let y = ALL_DAY_PAD + lane as f32 * ALL_DAY_ROW;
     (x, y, width, ALL_DAY_CARD)
@@ -220,6 +263,18 @@ fn hour_label_shown(hour: u32, top: f64, height: f64) -> bool {
     let clear_of_top = y - top >= 8.0 || y < top - 8.0;
     let clear_of_bottom = bottom - y >= 16.0 || y > bottom + 8.0;
     clear_of_top && clear_of_bottom
+}
+
+/// Whether the label of `hour` sits far enough from the current-time pill
+/// at `now_y` to avoid colliding with it in the left hour gutter.
+fn hour_label_clear_of_now(hour: u32, now_y: Option<f32>) -> bool {
+    now_y.is_none_or(|y| (hour as f32 * HOUR - y).abs() >= 22.0)
+}
+
+/// "10:17" or "10:17 AM" for `now` in `zone`, in the active clock format.
+fn now_text<Z: TimeZone>(now: EpochMillis, zone: &Z) -> Option<String> {
+    let dt = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now)?.with_timezone(zone);
+    Some(crate::clock_format::time_text(dt.time()))
 }
 
 /// How far to scroll the grid to open at `hour`: one pixel past the
@@ -418,15 +473,27 @@ mod imp {
             /// second line (`super::reach`); `bottom` when it may not.
             reach: f64,
         },
-        Hour(u32),
+        Hour {
+            column: usize,
+            hour: u32,
+            primary: bool,
+        },
     }
 
     type Activated = dyn Fn(&super::TimeGrid, &Occurrence, &gtk::Widget);
     type Edited = dyn Fn(&super::TimeGrid, &Occurrence);
+    type EventMenu = dyn Fn(&super::TimeGrid, &Occurrence, &gtk::Widget, Option<(f64, f64)>);
+    type SlotMenu = dyn Fn(&super::TimeGrid, EpochMillis, f64, f64);
     type MoreClicked = dyn Fn(&super::TimeGrid, &[Occurrence], &gtk::Widget);
+    type GutterMenu = dyn Fn(&super::TimeGrid, f64, f64);
     type StripActivated = dyn Fn(&super::AllDayStrip, &Occurrence, &gtk::Widget);
     type StripEdited = dyn Fn(&super::AllDayStrip, &Occurrence);
+    type StripEventMenu =
+        dyn Fn(&super::AllDayStrip, &Occurrence, &gtk::Widget, Option<(f64, f64)>);
+    type StripSlotMenu = dyn Fn(&super::AllDayStrip, NaiveDate, f64, f64);
     type StripMoreClicked = dyn Fn(&super::AllDayStrip, &[Occurrence], &gtk::Widget);
+    type StripGutterMenu = dyn Fn(&super::AllDayStrip, f64, f64);
+    type StripCreate = dyn Fn(NaiveDate);
     type Moved = dyn Fn(&super::TimeGrid, &Occurrence, drag::Landing);
     type Selected = dyn Fn(EpochMillis, EpochMillis);
     type CanMove = dyn Fn(&Occurrence) -> bool;
@@ -440,9 +507,11 @@ mod imp {
     pub struct TimeGrid {
         pub children: RefCell<Vec<(gtk::Widget, Placement)>>,
         pub days: RefCell<Vec<NaiveDate>>,
+        pub out_of_office: RefCell<Vec<bool>>,
         /// The hours to shade outside of, from the last `show`.
         pub working_hours: Cell<mailrs_domain::calendar::hours::WorkingHours>,
         pub now: Cell<EpochMillis>,
+        pub now_pill: OnceCell<gtk::Label>,
         pub now_timer: RefCell<Option<glib::SourceId>>,
         /// How far the parent scrolled window has scrolled the grid.
         pub scroll_top: Cell<f64>,
@@ -450,7 +519,12 @@ mod imp {
         /// Runs on a double click or Enter on a card, over the popover a
         /// single click or Space opens.
         pub edited: RefCell<Option<Box<Edited>>>,
+        pub event_menu: RefCell<Option<Box<EventMenu>>>,
+        pub slot_menu: RefCell<Option<Box<SlotMenu>>>,
         pub more_clicked: RefCell<Option<Box<MoreClicked>>>,
+        pub gutter_menu: RefCell<Option<Box<GutterMenu>>>,
+        /// Additional time zones drawn to the left of the local hour column.
+        pub secondary_zones: RefCell<Vec<Tz>>,
         /// Each block by the event it draws, cleared on every `show`.
         pub blocks: RefCell<Vec<(EventKey, Occurrence, gtk::Widget)>>,
         /// The time last clicked on empty grid, snapped to a quarter
@@ -466,6 +540,8 @@ mod imp {
         pub dragging: RefCell<Option<super::Dragging>>,
         /// The spring that settles a released card.
         pub settle: RefCell<Option<adw::SpringAnimation>>,
+        /// How the blocks move from the last refill to this one.
+        pub motion: std::rc::Rc<Motion>,
         pub moved: RefCell<Option<Box<Moved>>>,
         /// Keyboard nudges waiting for the keyboard to rest.
         pub nudging: RefCell<Option<super::Nudging>>,
@@ -516,11 +592,26 @@ mod imp {
                     .label(super::hour_text(hour))
                     .css_classes(["hour-label"])
                     .xalign(1.0)
+                    .can_target(false)
                     .build();
                 label.set_parent(&*obj);
-                children.push((label.upcast(), Placement::Hour(hour)));
+                children.push((
+                    label.upcast(),
+                    Placement::Hour {
+                        column: 0,
+                        hour,
+                        primary: true,
+                    },
+                ));
             }
             drop(children);
+            let now_pill = gtk::Label::builder()
+                .css_classes(["now-pill"])
+                .can_target(false)
+                .visible(false)
+                .build();
+            now_pill.set_parent(&*obj);
+            let _ = self.now_pill.set(now_pill);
             // A press on empty time remembers where, for the New Event
             // button and N; a press on a card leaves it alone, since the
             // grid is not the widget the pick lands on then.
@@ -536,6 +627,7 @@ mod imp {
         }
 
         fn dispose(&self) {
+            self.motion.finish();
             if let Some(source) = self.now_timer.take() {
                 source.remove();
             }
@@ -550,6 +642,9 @@ mod imp {
             self.ghost.take();
             for (child, _) in self.children.borrow_mut().drain(..) {
                 child.unparent();
+            }
+            if let Some(pill) = self.now_pill.get() {
+                pill.unparent();
             }
         }
     }
@@ -566,6 +661,7 @@ mod imp {
         }
 
         fn size_allocate(&self, width: i32, _height: i32, baseline: i32) {
+            let gutter = self.gutter_width();
             let dragged = self
                 .dragging
                 .borrow()
@@ -576,7 +672,7 @@ mod imp {
                     // Placed below from `dragging.rect`, not its own slot.
                     continue;
                 }
-                let (x, y, w, mut h) = placement_pixels(*placement, width as f32);
+                let (x, y, w, mut h) = placement_pixels(*placement, width as f32, gutter);
                 if let imp::Placement::Card {
                     top, reach, bottom, ..
                 } = *placement
@@ -587,13 +683,29 @@ mod imp {
                         child.measure(gtk::Orientation::Vertical, w.round().max(0.0) as i32);
                     h = h.max((wanted as f32).min(room));
                 }
-                allocate_at(child, x, y, w, h, baseline);
+                self.motion.allocate(child, (x, y, w, h), baseline);
             }
+            self.motion.allocate_leaving(baseline);
             if let Some(dragging) = self.dragging.borrow().as_ref()
                 && let Some((widget, _)) = &dragging.card
             {
                 let r = dragging.rect;
                 allocate_at(widget, r.x(), r.y(), r.width(), r.height(), baseline);
+            }
+            if let Some(pill) = self.now_pill.get()
+                && pill.is_visible()
+                && let Some((_, y)) = self.now_line(&self.days.borrow())
+            {
+                let primary_left = gutter - super::GUTTER;
+                let (_, nat_w, _, _) = pill.measure(gtk::Orientation::Horizontal, -1);
+                let max_w = (super::GUTTER - 6.0).max(1.0);
+                let w = (nat_w as f32).min(max_w);
+                let (_, nat_h, _, _) = pill.measure(gtk::Orientation::Vertical, w.round() as i32);
+                let h = nat_h as f32;
+                let max_y = (24.0 * super::HOUR - h).max(0.0);
+                let px = primary_left + (super::GUTTER - 6.0 - w).max(2.0);
+                let py = (y - h / 2.0).clamp(0.0, max_y);
+                allocate_at(pill.upcast_ref(), px, py, w, h, baseline);
             }
         }
 
@@ -603,12 +715,14 @@ mod imp {
             let height = widget.height() as f32;
             let days = self.days.borrow();
             let columns = days.len().max(1);
-            let column_width = (width - super::GUTTER) / columns as f32;
+            let secondary_count = self.secondary_zones.borrow().len();
+            let gutter = super::gutter_width(secondary_count);
+            let column_width = (width - gutter) / columns as f32;
 
             let shade = super::shade(&widget.color());
             let working_hours = self.working_hours.get();
             for (column, &day) in days.iter().enumerate() {
-                let x = super::GUTTER + column as f32 * column_width;
+                let x = gutter + column as f32 * column_width;
                 for (start, end) in working_hours.shaded_hour_ranges(day.weekday()) {
                     let y = start as f32 * super::HOUR;
                     let range_height = (end - start) as f32 * super::HOUR;
@@ -618,6 +732,13 @@ mod imp {
                     );
                 }
             }
+            super::shade_out_of_office(
+                snapshot,
+                gutter,
+                column_width,
+                height,
+                &self.out_of_office.borrow(),
+            );
 
             let hairline = super::hairline(&widget.color());
             let top = self.scroll_top.get() as f32;
@@ -630,12 +751,27 @@ mod imp {
                 }
                 snapshot.append_color(
                     &hairline,
-                    &graphene::Rect::new(super::GUTTER, y, width - super::GUTTER, 1.0),
+                    &graphene::Rect::new(gutter, y, width - gutter, 1.0),
                 );
             }
-            for day in 1..columns {
-                let x = super::GUTTER + day as f32 * column_width;
+            for col in 1..=secondary_count {
+                let x = col as f32 * super::SECONDARY_GUTTER;
                 snapshot.append_color(&hairline, &graphene::Rect::new(x, 0.0, 1.0, height));
+            }
+            for day in 1..columns {
+                let x = gutter + day as f32 * column_width;
+                snapshot.append_color(&hairline, &graphene::Rect::new(x, 0.0, 1.0, height));
+            }
+
+            let now = self.now_line(&days);
+            let accent = adw::StyleManager::default().accent_color_rgba();
+            // The time-zone clocks share today's marker. Leave any earlier
+            // date columns blank between the clocks and today's events.
+            if let Some((_, y)) = now {
+                snapshot.append_color(
+                    &accent,
+                    &graphene::Rect::new(0.0, y - 1.0, gutter.min(width), 2.0),
+                );
             }
 
             // Every child draws in the order `show` added it, but a card
@@ -656,12 +792,15 @@ mod imp {
                 widget.snapshot_child(&child, snapshot);
             }
 
-            if let Some((column, y)) = self.now_line(&days) {
-                let accent = adw::StyleManager::default().accent_color_rgba();
-                let x = super::GUTTER + column as f32 * column_width;
+            if let Some((column, y)) = now
+                && column_width > 0.0
+            {
+                let x = gutter + column as f32 * column_width;
                 snapshot.append_color(&accent, &graphene::Rect::new(x, y - 1.0, column_width, 2.0));
-                let dot_bounds = graphene::Rect::new(x - 4.5, y - 4.5, 9.0, 9.0);
-                let dot = gsk::RoundedRect::from_rect(dot_bounds, 4.5);
+                let diameter = column_width.min(9.0);
+                let radius = diameter / 2.0;
+                let dot_bounds = graphene::Rect::new(x, y - radius, diameter, diameter);
+                let dot = gsk::RoundedRect::from_rect(dot_bounds, radius);
                 snapshot.push_rounded_clip(&dot);
                 snapshot.append_color(&accent, &dot_bounds);
                 snapshot.pop();
@@ -701,9 +840,13 @@ mod imp {
     }
 
     impl TimeGrid {
+        pub(super) fn gutter_width(&self) -> f32 {
+            super::gutter_width(self.secondary_zones.borrow().len())
+        }
+
         /// Today's column and the now-line's y in pixels, when today is
         /// one of `days`.
-        fn now_line(&self, days: &[NaiveDate]) -> Option<(usize, f32)> {
+        pub(super) fn now_line(&self, days: &[NaiveDate]) -> Option<(usize, f32)> {
             let (column, hours) = super::now_column(self.now.get(), days, &chrono::Local)?;
             Some((column, hours as f32 * super::HOUR))
         }
@@ -731,11 +874,18 @@ mod imp {
     #[derive(Default)]
     pub struct AllDayStrip {
         pub children: RefCell<Vec<(gtk::Widget, StripPlacement)>>,
+        pub day_buttons: RefCell<Vec<gtk::Button>>,
+        pub create: RefCell<Option<Box<StripCreate>>>,
+        pub out_of_office: RefCell<Vec<bool>>,
         pub days: Cell<usize>,
         pub rows: Cell<usize>,
         pub activated: RefCell<Option<Box<StripActivated>>>,
         pub edited: RefCell<Option<Box<StripEdited>>>,
+        pub event_menu: RefCell<Option<Box<StripEventMenu>>>,
+        pub slot_menu: RefCell<Option<Box<StripSlotMenu>>>,
         pub more_clicked: RefCell<Option<Box<StripMoreClicked>>>,
+        pub gutter_menu: RefCell<Option<Box<StripGutterMenu>>>,
+        pub secondary_count: Cell<usize>,
         pub blocks: RefCell<Vec<(EventKey, Occurrence, gtk::Widget)>>,
         /// The days shown, in column order.
         pub dates: RefCell<Vec<NaiveDate>>,
@@ -752,6 +902,10 @@ mod imp {
         /// The hours below, which a card dragged down out of this row
         /// lands in as a timed event.
         pub grid: glib::WeakRef<super::TimeGrid>,
+        /// How the cards move from the last refill to this one.
+        pub motion: std::rc::Rc<Motion>,
+        /// The rows before the last refill, kept while a card of theirs leaves.
+        pub held_rows: Cell<usize>,
     }
 
     #[glib::object_subclass]
@@ -771,11 +925,15 @@ mod imp {
         }
 
         fn dispose(&self) {
+            self.motion.finish();
             self.blocks.borrow_mut().clear();
             self.dragging.take();
             self.landed.take();
             if let Some((ghost, _)) = self.ghost.take() {
                 ghost.unparent();
+            }
+            for child in self.day_buttons.borrow_mut().drain(..) {
+                child.unparent();
             }
             for (child, _) in self.children.borrow_mut().drain(..) {
                 child.unparent();
@@ -787,27 +945,49 @@ mod imp {
         fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
             match orientation {
                 gtk::Orientation::Vertical => {
-                    let height = super::all_day_height(self.rows.get()).round() as i32;
+                    // A card that leaves fades where it was, in the room it had.
+                    let rows = if self.motion.is_leaving() {
+                        self.rows.get().max(self.held_rows.get())
+                    } else {
+                        self.rows.get()
+                    };
+                    let height = super::all_day_height(rows).round() as i32;
                     (height, height, -1, -1)
                 }
                 _ => (0, 0, -1, -1),
             }
         }
 
-        fn size_allocate(&self, width: i32, _height: i32, baseline: i32) {
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             let days = self.days.get();
+            let gutter = super::gutter_width(self.secondary_count.get());
+            let column_width = (width as f32 - gutter) / days.max(1) as f32;
+            for (column, button) in self.day_buttons.borrow().iter().enumerate() {
+                let left = gutter + column as f32 * column_width;
+                let right = left + column_width;
+                allocate_at(
+                    button.upcast_ref(),
+                    left,
+                    0.0,
+                    right.round() - left.round(),
+                    height as f32,
+                    baseline,
+                );
+            }
             let ghost = self.ghost.borrow().clone();
             for (child, placement) in self.children.borrow().iter().chain(ghost.iter()) {
                 let (start_day, end_day, lane) = *placement;
-                let (x, y, w, h) =
-                    super::all_day_rect(start_day, end_day, lane, days, width as f32);
-                child.allocate(
-                    w.round().max(0.0) as i32,
-                    h.round().max(0.0) as i32,
-                    baseline,
-                    Some(gsk::Transform::new().translate(&graphene::Point::new(x, y))),
+                let (x, y, w, h) = super::all_day_rect_with_gutter(
+                    start_day,
+                    end_day,
+                    lane,
+                    days,
+                    width as f32,
+                    gutter,
                 );
+                self.motion.allocate(child, (x, y, w, h), baseline);
             }
+            self.motion.allocate_leaving(baseline);
         }
 
         /// The day lines run on through the all-day row, as in the
@@ -817,10 +997,23 @@ mod imp {
             let days = self.days.get().max(1);
             let width = widget.width() as f32;
             let height = widget.height() as f32;
-            let column_width = (width - super::GUTTER) / days as f32;
+            let secondary_count = self.secondary_count.get();
+            let gutter = super::gutter_width(secondary_count);
+            let column_width = (width - gutter) / days as f32;
+            super::shade_out_of_office(
+                snapshot,
+                gutter,
+                column_width,
+                height,
+                &self.out_of_office.borrow(),
+            );
             let hairline = super::hairline(&widget.color());
+            for col in 1..=secondary_count {
+                let x = col as f32 * super::SECONDARY_GUTTER;
+                snapshot.append_color(&hairline, &graphene::Rect::new(x, 0.0, 1.0, height));
+            }
             for day in 1..days {
-                let x = super::GUTTER + day as f32 * column_width;
+                let x = gutter + day as f32 * column_width;
                 snapshot.append_color(&hairline, &graphene::Rect::new(x, 0.0, 1.0, height));
             }
             self.parent_snapshot(snapshot);
@@ -828,9 +1021,33 @@ mod imp {
     }
 }
 
+fn shade_out_of_office(
+    snapshot: &gtk::Snapshot,
+    gutter: f32,
+    column_width: f32,
+    height: f32,
+    days: &[bool],
+) {
+    if column_width <= 0.0 {
+        return;
+    }
+    let rgb = if adw::StyleManager::default().is_dark() {
+        (0.75, 0.60, 0.96)
+    } else {
+        (0.48, 0.27, 0.72)
+    };
+    let tint = gdk::RGBA::new(rgb.0, rgb.1, rgb.2, 0.08);
+    for (column, &absent) in days.iter().enumerate() {
+        if absent {
+            let x = gutter + column as f32 * column_width;
+            snapshot.append_color(&tint, &graphene::Rect::new(x, 0.0, column_width, height));
+        }
+    }
+}
+
 /// A placement's pixel rect, `size_allocate`'s own match pulled out so
 /// the dragged card's allocation and the ghost's can share it.
-fn placement_pixels(placement: imp::Placement, width: f32) -> (f32, f32, f32, f32) {
+fn placement_pixels(placement: imp::Placement, width: f32, gutter: f32) -> (f32, f32, f32, f32) {
     match placement {
         imp::Placement::Card {
             column,
@@ -840,10 +1057,22 @@ fn placement_pixels(placement: imp::Placement, width: f32) -> (f32, f32, f32, f3
             top,
             bottom,
             ..
-        } => rect(column, columns, lane, lanes, top, bottom, width),
-        // Right-aligned 10 pixels short of the gutter's edge and centred
+        } => rect_with_gutter(column, columns, lane, lanes, top, bottom, width, gutter),
+        // Right-aligned 10 pixels short of its column's edge and centred
         // on its hairline, as the mockup sets them.
-        imp::Placement::Hour(hour) => (0.0, hour as f32 * HOUR - 8.0, GUTTER - 10.0, 16.0),
+        imp::Placement::Hour { column, hour, .. } => {
+            let width = if column as f32 * SECONDARY_GUTTER < gutter - GUTTER {
+                SECONDARY_GUTTER
+            } else {
+                GUTTER
+            };
+            (
+                column as f32 * SECONDARY_GUTTER,
+                hour as f32 * HOUR - 8.0,
+                width - 10.0,
+                16.0,
+            )
+        }
     }
 }
 
@@ -891,8 +1120,170 @@ impl Default for TimeGrid {
 }
 
 impl TimeGrid {
+    pub fn gutter_width(&self) -> f32 {
+        self.imp().gutter_width()
+    }
+
+    /// Configures additional time zones displayed to the left of the local
+    /// hour column and builds their hour labels.
+    pub fn set_secondary_zones(&self, zones: &[Tz]) {
+        self.build_hour_labels(zones, &[]);
+    }
+
+    /// Replaces the reference labels in their new order. The headers use
+    /// the same offsets so they move with their hours.
+    pub fn reorder_secondary_zones(
+        &self,
+        zones: &[Tz],
+        animate: bool,
+    ) -> Vec<Option<gtk::CssProvider>> {
+        let imp = self.imp();
+        let slides = if animate && self.is_mapped() && crate::ui::animations_on() {
+            let previous = imp.secondary_zones.borrow();
+            let children = imp.children.borrow();
+            zones
+                .iter()
+                .enumerate()
+                .map(|(slot, zone)| {
+                    let previous_slot = previous.iter().position(|old| old == zone)?;
+                    let drawn_x = children
+                        .iter()
+                        .find(|(widget, placement)| {
+                            matches!(placement, imp::Placement::Hour { column, primary: false, .. } if *column == previous_slot)
+                                && widget.is_mapped()
+                        })
+                        .and_then(|(widget, _)| widget.compute_bounds(self))
+                        .map_or(previous_slot as f32 * SECONDARY_GUTTER, |bounds| bounds.x());
+                    super::time_axis::reorder_slide(drawn_x - slot as f32 * SECONDARY_GUTTER, 0.0)
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        self.build_hour_labels(zones, &slides);
+        slides
+    }
+
+    fn build_hour_labels(&self, zones: &[Tz], slides: &[Option<gtk::CssProvider>]) {
+        let imp = self.imp();
+        let old = imp.secondary_zones.replace(zones.to_vec());
+        let primary_changed = old.len() != zones.len();
+        let mut children = imp.children.borrow_mut();
+        let mut cards = Vec::with_capacity(children.len());
+        for (widget, placement) in std::mem::take(&mut *children) {
+            if matches!(placement, imp::Placement::Hour { primary, .. } if !primary || primary_changed)
+            {
+                widget.unparent();
+            } else {
+                cards.push((widget, placement));
+            }
+        }
+        let ref_day =
+            super::time_axis::reference_day(&imp.days.borrow(), chrono::Local::now().date_naive());
+        for (column, &tz) in zones.iter().enumerate() {
+            for hour in 0..24 {
+                let label = gtk::Label::builder()
+                    .label(super::time_axis::current_hour_in_zone(ref_day, hour, tz))
+                    .css_classes(["hour-label", "secondary"])
+                    .xalign(1.0)
+                    .can_target(false)
+                    .build();
+                super::time_axis::apply_slide(&label, slides.get(column).and_then(Option::as_ref));
+                label.set_parent(self);
+                cards.push((
+                    label.upcast(),
+                    imp::Placement::Hour {
+                        column,
+                        hour,
+                        primary: false,
+                    },
+                ));
+            }
+        }
+        for hour in (0..24).filter(|_| primary_changed) {
+            let label = gtk::Label::builder()
+                .label(hour_text(hour))
+                .css_classes(["hour-label"])
+                .xalign(1.0)
+                .can_target(false)
+                .build();
+            label.set_parent(self);
+            cards.push((
+                label.upcast(),
+                imp::Placement::Hour {
+                    column: zones.len(),
+                    hour,
+                    primary: true,
+                },
+            ));
+        }
+        *children = cards;
+        drop(children);
+        self.sync_hour_labels();
+        self.queue_resize();
+        self.queue_draw();
+    }
+
+    /// Updates secondary time zone hour labels for the visible range's DST
+    /// rules without recreating widgets.
+    fn refresh_secondary_hour_labels(&self) {
+        let imp = self.imp();
+        let zones = imp.secondary_zones.borrow();
+        if zones.is_empty() {
+            return;
+        }
+        let ref_day =
+            super::time_axis::reference_day(&imp.days.borrow(), chrono::Local::now().date_naive());
+        for (child, placement) in imp.children.borrow().iter() {
+            if let imp::Placement::Hour {
+                column,
+                hour,
+                primary: false,
+            } = placement
+                && let Some(&tz) = zones.get(*column)
+                && let Some(label) = child.downcast_ref::<gtk::Label>()
+            {
+                label.set_label(&super::time_axis::current_hour_in_zone(ref_day, *hour, tz));
+            }
+        }
+    }
+
+    /// Runs `f` when the person right-clicks anywhere on the left hour gutter.
+    pub fn connect_gutter_menu(&self, f: impl Fn(&TimeGrid, f64, f64) + 'static) {
+        self.imp().gutter_menu.replace(Some(Box::new(f)));
+    }
+
+    fn sync_hour_labels(&self) {
+        let imp = self.imp();
+        let top = imp.scroll_top.get();
+        let height = imp.view_height.get();
+        let now_y = imp.now_line(&imp.days.borrow()).map(|(_, y)| y);
+        for (child, placement) in imp.children.borrow().iter() {
+            if let imp::Placement::Hour { hour, primary, .. } = placement {
+                let clear = !*primary || hour_label_clear_of_now(*hour, now_y);
+                child.set_child_visible(hour_label_shown(*hour, top, height) && clear);
+            }
+        }
+    }
+
+    fn sync_now_pill(&self) {
+        let imp = self.imp();
+        let shown = imp.now_line(&imp.days.borrow()).is_some();
+        if let Some(pill) = imp.now_pill.get() {
+            if shown && let Some(text) = now_text(imp.now.get(), &chrono::Local) {
+                pill.set_label(&text);
+                pill.set_visible(true);
+            } else {
+                pill.set_visible(false);
+            }
+        }
+        self.sync_hour_labels();
+    }
+
     fn update_now(&self) {
         self.imp().now.set(chrono::Local::now().timestamp_millis());
+        self.sync_now_pill();
+        self.queue_resize();
         self.queue_draw();
     }
 
@@ -961,6 +1352,48 @@ impl TimeGrid {
             })
         });
         grid.add_controller(nudge_keys);
+
+        let gutter_click = gtk::GestureClick::builder()
+            .button(gdk::BUTTON_SECONDARY)
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
+        let weak = grid.downgrade();
+        gutter_click.connect_pressed(move |gesture, _, x, y| {
+            let Some(grid) = weak.upgrade() else { return };
+            if x >= 0.0 && x < f64::from(grid.gutter_width()) {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                if let Some(f) = grid.imp().gutter_menu.borrow().as_ref() {
+                    f(&grid, x, y);
+                }
+            }
+        });
+        grid.add_controller(gutter_click);
+
+        let slot_click = gtk::GestureClick::builder()
+            .button(gdk::BUTTON_SECONDARY)
+            .build();
+        let weak = grid.downgrade();
+        slot_click.connect_pressed(move |gesture, _, x, y| {
+            let Some(grid) = weak.upgrade() else { return };
+            if x < f64::from(grid.gutter_width()) || y < 0.0 {
+                return;
+            }
+            if grid
+                .pick(x, y, gtk::PickFlags::DEFAULT)
+                .is_some_and(|picked| {
+                    picked.upcast_ref::<gtk::Widget>() != grid.upcast_ref::<gtk::Widget>()
+                })
+            {
+                return;
+            }
+            grid.note_cursor(x, y);
+            let at = grid.time_at(grid.column_at(x), y);
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            if let Some(f) = grid.imp().slot_menu.borrow().as_ref() {
+                f(&grid, at, x, y);
+            }
+        });
+        grid.add_controller(slot_click);
         grid
     }
 
@@ -978,9 +1411,18 @@ impl TimeGrid {
         working_hours: mailrs_domain::calendar::hours::WorkingHours,
     ) {
         let imp = self.imp();
+        let same_days = imp.days.borrow().as_slice() == days;
+        // Only a refill that may move needs where the blocks were drawn.
+        let before = if same_days && crate::ui::animations_on() {
+            motion::drawn(self, &imp.blocks.borrow())
+        } else {
+            Vec::new()
+        };
         imp.days.replace(days.to_vec());
         imp.now.set(now);
         imp.working_hours.set(working_hours);
+        imp.out_of_office
+            .replace(layout::out_of_office_days(days, occurrences, zone));
 
         let bounds: Vec<(EpochMillis, EpochMillis)> = days
             .iter()
@@ -1035,8 +1477,10 @@ impl TimeGrid {
                 let bottom = layout::wall_offset(end, midnight, zone);
                 let named_day = (days.len() > 1).then_some(day);
                 let on_edit = edit_closure(self, o.clone());
-                let event_block =
-                    EventBlock::new(o, colour, name, compact, named_day, zone, on_edit);
+                let on_menu = menu_closure(self, o.clone());
+                let event_block = EventBlock::new(
+                    o, colour, name, compact, named_day, zone, on_edit, on_menu,
+                );
                 let next = starts
                     .iter()
                     .filter(|&&(lane, start)| lane == p.lane && start > top)
@@ -1100,14 +1544,22 @@ impl TimeGrid {
         }
 
         let removed = swap_cards(&mut imp.children.borrow_mut(), children);
-        for child in removed {
-            child.unparent();
-        }
+        imp.motion
+            .start(self.upcast_ref(), same_days, before, &blocks, removed);
         imp.blocks.replace(blocks);
         // A reload rebuilds every card, so a drag or a settle in flight
         // would otherwise hold a widget that just lost its parent.
         imp.settle.take();
-        if let Some(dragging) = imp.dragging.take()
+        // A drag across empty time holds no card, so it carries on over
+        // the same days, as its ghost below does.
+        let selecting = same_days
+            && imp
+                .dragging
+                .borrow()
+                .as_ref()
+                .is_some_and(|d| d.card.is_none());
+        if !selecting
+            && let Some(dragging) = imp.dragging.take()
             && let Some(f) = imp.carousel_interactive.borrow().as_ref()
             && dragging.card.is_some()
         {
@@ -1115,8 +1567,10 @@ impl TimeGrid {
         }
         // A refill silently dropped the ghost among the removed cards;
         // put it back in the same span, unless the span has left the
-        // days now shown.
-        if let Some((_, span)) = imp.ghost.borrow().clone() {
+        // days now shown. Read first: an `if let` keeps the borrow through
+        // its body, and `show_ghost` takes the ghost out of the same cell.
+        let ghost = imp.ghost.borrow().as_ref().map(|(_, span)| *span);
+        if let Some(span) = ghost {
             self.show_ghost(Some(span));
         }
         // The old cards are gone. A card being asked about comes back from
@@ -1124,6 +1578,8 @@ impl TimeGrid {
         // sync landing between two presses does not undo them.
         imp.nudged.take();
         self.carry_nudges();
+        self.refresh_secondary_hour_labels();
+        self.sync_now_pill();
         self.queue_resize();
     }
 
@@ -1149,7 +1605,16 @@ impl TimeGrid {
         }
         let (column, top, bottom) = self.imp().span_placement(start, end)?;
         let days = self.imp().days.borrow().len();
-        let (x, y, w, h) = rect(column, days, 0, 1, top, bottom, width as f32);
+        let (x, y, w, h) = rect_with_gutter(
+            column,
+            days,
+            0,
+            1,
+            top,
+            bottom,
+            width as f32,
+            self.gutter_width(),
+        );
         Some(gdk::Rectangle::new(
             x.round() as i32,
             y.round() as i32,
@@ -1213,14 +1678,18 @@ impl TimeGrid {
             return;
         }
         let imp = self.imp();
+        let gutter = imp.gutter_width();
+        if (x as f32) < gutter {
+            return;
+        }
         let days = imp.days.borrow();
         let width = self.width() as f32;
         let columns = days.len().max(1);
-        let column_width = (width - GUTTER) / columns as f32;
+        let column_width = (width - gutter) / columns as f32;
         if column_width <= 0.0 || days.is_empty() {
             return;
         }
-        let column = (((x as f32 - GUTTER) / column_width).floor() as i64)
+        let column = (((x as f32 - gutter) / column_width).floor() as i64)
             .clamp(0, days.len() as i64 - 1) as usize;
         let day = days[column];
         drop(days);
@@ -1242,6 +1711,20 @@ impl TimeGrid {
     /// editor over the popover a single click or Space opens.
     pub fn connect_event_edited(&self, f: impl Fn(&TimeGrid, &Occurrence) + 'static) {
         self.imp().edited.replace(Some(Box::new(f)));
+    }
+
+    /// Runs `f` when a card's context menu is requested via right-click,
+    /// touch long-press, Menu, or Shift+F10.
+    pub fn connect_event_menu(
+        &self,
+        f: impl Fn(&TimeGrid, &Occurrence, &gtk::Widget, Option<(f64, f64)>) + 'static,
+    ) {
+        self.imp().event_menu.replace(Some(Box::new(f)));
+    }
+
+    /// Runs `f` when the person right-clicks an empty time slot in the grid.
+    pub fn connect_slot_menu(&self, f: impl Fn(&TimeGrid, EpochMillis, f64, f64) + 'static) {
+        self.imp().slot_menu.replace(Some(Box::new(f)));
     }
 
     /// Runs `f` when a "+N" card is clicked, with the occurrences it hid
@@ -1287,11 +1770,7 @@ impl TimeGrid {
         self.imp().scroll_top.set(top);
         self.imp().view_height.set(height);
         self.queue_draw();
-        for (child, placement) in self.imp().children.borrow().iter() {
-            if let imp::Placement::Hour(hour) = placement {
-                child.set_child_visible(hour_label_shown(*hour, top, height));
-            }
-        }
+        self.sync_hour_labels();
     }
 
     /// The y an hour sits at, for the parent `gtk::ScrolledWindow` to
@@ -1349,7 +1828,8 @@ impl TimeGrid {
         let (x, y) = (f64::from(point.x()), f64::from(point.y()));
         let top = self.imp().scroll_top.get();
         let shown = top..top + self.imp().view_height.get();
-        let inside = x >= f64::from(GUTTER) && x < f64::from(self.width()) && shown.contains(&y);
+        let inside =
+            x >= f64::from(self.gutter_width()) && x < f64::from(self.width()) && shown.contains(&y);
         inside.then(|| self.time_at(self.column_at(x), y))
     }
 
@@ -1397,9 +1877,10 @@ impl TimeGrid {
     /// The day column under `x`, clamped to the days shown.
     fn column_at(&self, x: f64) -> usize {
         let days = self.imp().days.borrow().len().max(1);
-        let column_width = (f64::from(self.width() as f32) - f64::from(GUTTER)) / days as f64;
+        let gutter = f64::from(self.gutter_width());
+        let column_width = (f64::from(self.width() as f32) - gutter) / days as f64;
         let column = if column_width > 0.0 {
-            ((x - f64::from(GUTTER)) / column_width).floor()
+            ((x - gutter) / column_width).floor()
         } else {
             0.0
         };
@@ -1430,13 +1911,14 @@ impl TimeGrid {
     /// card belongs when nothing is holding it.
     fn placement_rect_of(&self, widget: &gtk::Widget) -> Option<graphene::Rect> {
         let width = self.width() as f32;
+        let gutter = self.gutter_width();
         self.imp()
             .children
             .borrow()
             .iter()
             .find(|(w, _)| w == widget)
             .map(|(_, placement)| {
-                let (x, y, w, h) = placement_pixels(*placement, width);
+                let (x, y, w, h) = placement_pixels(*placement, width, gutter);
                 graphene::Rect::new(x, y, w, h)
             })
     }
@@ -1511,7 +1993,7 @@ impl TimeGrid {
                 started: false,
                 over_strip: None,
             }));
-        } else if x >= f64::from(GUTTER)
+        } else if x >= f64::from(self.gutter_width())
             && y >= 0.0
             && imp.can_select.borrow().as_ref().is_some_and(|f| f())
         {
@@ -1615,7 +2097,16 @@ impl TimeGrid {
                 let top = layout::wall_offset(start, midnight, &chrono::Local);
                 let bottom = layout::wall_offset(end, midnight, &chrono::Local);
                 let width = self.width() as f32;
-                let (rx, ry, rw, rh) = rect(column, columns, lane, lanes, top, bottom, width);
+                let (rx, ry, rw, rh) = rect_with_gutter(
+                    column,
+                    columns,
+                    lane,
+                    lanes,
+                    top,
+                    bottom,
+                    width,
+                    self.gutter_width(),
+                );
                 let day_height = 24.0 * f64::from(HOUR);
                 let banded_y = drag::banded(f64::from(ry), f64::from(rh), day_height) as f32;
                 if let Some(state) = imp.dragging.borrow_mut().as_mut() {
@@ -1655,7 +2146,7 @@ impl TimeGrid {
     fn strip_column(&self, x: f64, y: f64) -> Option<usize> {
         let strip = self.imp().strip.upgrade()?;
         let point = self.compute_point(&strip, &graphene::Point::new(x as f32, y as f32))?;
-        let inside = point.x() >= GUTTER
+        let inside = point.x() >= strip.gutter_width()
             && point.x() < strip.width() as f32
             && (0.0..strip.height() as f32).contains(&point.y());
         inside.then(|| self.column_at(x))
@@ -1791,7 +2282,16 @@ impl TimeGrid {
         let top = layout::wall_offset(start, midnight, &chrono::Local);
         let bottom = layout::wall_offset(end, midnight, &chrono::Local);
         let width = self.width() as f32;
-        let (x, y, w, h) = rect(column, columns, lane, lanes, top, bottom, width);
+        let (x, y, w, h) = rect_with_gutter(
+            column,
+            columns,
+            lane,
+            lanes,
+            top,
+            bottom,
+            width,
+            self.gutter_width(),
+        );
         Some(graphene::Rect::new(x, y, w, h))
     }
 
@@ -2134,14 +2634,14 @@ fn draw_order<W: Clone + PartialEq>(children: &[W], raised: Option<&W>) -> Vec<W
 
 /// Puts `cards` in place of the cards among `children`, ahead of the
 /// hour labels, which stay as they are. Returns the cards it took out,
-/// for the caller to unparent.
+/// for the caller to unparent or let leave.
 fn swap_cards<W>(
     children: &mut Vec<(W, imp::Placement)>,
     cards: Vec<(W, imp::Placement)>,
 ) -> Vec<W> {
     let (hours, old): (Vec<_>, Vec<_>) = std::mem::take(children)
         .into_iter()
-        .partition(|(_, placement)| matches!(placement, imp::Placement::Hour(_)));
+        .partition(|(_, placement)| matches!(placement, imp::Placement::Hour { .. }));
     children.extend(cards);
     children.extend(hours);
     old.into_iter().map(|(widget, _)| widget).collect()
@@ -2150,6 +2650,10 @@ fn swap_cards<W>(
 fn connect_activated(grid: &TimeGrid, card: &gtk::Button, occurrence: Occurrence) {
     let weak = grid.downgrade();
     card.connect_clicked(move |button| {
+        // A leaving block: a press made before the refill still ends in a click.
+        if !button.can_target() {
+            return;
+        }
         let Some(grid) = weak.upgrade() else { return };
         if let Some(f) = grid.imp().activated.borrow().as_ref() {
             f(&grid, &occurrence, button.upcast_ref());
@@ -2165,6 +2669,16 @@ fn edit_closure(grid: &TimeGrid, occurrence: Occurrence) -> std::rc::Rc<dyn Fn()
         let Some(grid) = weak.upgrade() else { return };
         if let Some(f) = grid.imp().edited.borrow().as_ref() {
             f(&grid, &occurrence);
+        }
+    })
+}
+
+fn menu_closure(grid: &TimeGrid, occurrence: Occurrence) -> block::OnMenu {
+    let weak = grid.downgrade();
+    std::rc::Rc::new(move |anchor, point| {
+        let Some(grid) = weak.upgrade() else { return };
+        if let Some(f) = grid.imp().event_menu.borrow().as_ref() {
+            f(&grid, &occurrence, anchor, point);
         }
     })
 }
@@ -2280,7 +2794,71 @@ impl AllDayStrip {
             }
         });
         strip.add_controller(hover);
+
+        let gutter_click = gtk::GestureClick::builder()
+            .button(gdk::BUTTON_SECONDARY)
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
+        let weak = strip.downgrade();
+        gutter_click.connect_pressed(move |gesture, _, x, y| {
+            let Some(strip) = weak.upgrade() else { return };
+            if x >= 0.0 && x < f64::from(strip.gutter_width()) {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                if let Some(f) = strip.imp().gutter_menu.borrow().as_ref() {
+                    f(&strip, x, y);
+                }
+            }
+        });
+        strip.add_controller(gutter_click);
+
+        let slot_click = gtk::GestureClick::builder()
+            .button(gdk::BUTTON_SECONDARY)
+            .build();
+        let weak = strip.downgrade();
+        slot_click.connect_pressed(move |gesture, _, x, y| {
+            let Some(strip) = weak.upgrade() else { return };
+            if x < f64::from(strip.gutter_width()) {
+                return;
+            }
+            if pick_block(strip.upcast_ref(), &strip.imp().blocks.borrow(), x, y).is_some() {
+                return;
+            }
+            let column = strip.column_at(x);
+            let Some(&day) = strip.imp().dates.borrow().get(column) else {
+                return;
+            };
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            if let Some(f) = strip.imp().slot_menu.borrow().as_ref() {
+                f(&strip, day, x, y);
+            }
+        });
+        strip.add_controller(slot_click);
         strip
+    }
+
+    pub fn gutter_width(&self) -> f32 {
+        gutter_width(self.imp().secondary_count.get())
+    }
+
+    pub fn set_secondary_count(&self, count: usize) {
+        self.imp().secondary_count.set(count);
+        self.queue_resize();
+        self.queue_draw();
+    }
+
+    pub fn connect_gutter_menu(&self, f: impl Fn(&AllDayStrip, f64, f64) + 'static) {
+        self.imp().gutter_menu.replace(Some(Box::new(f)));
+    }
+
+    /// Opens an all-day draft for the date of the empty cell being activated.
+    pub fn connect_create(&self, f: impl Fn(NaiveDate) + 'static) {
+        self.imp().create.replace(Some(Box::new(f)));
+    }
+
+    pub fn set_can_create(&self, can_create: bool) {
+        for button in self.imp().day_buttons.borrow().iter() {
+            button.set_sensitive(can_create);
+        }
     }
 
     /// Runs `f` when a drag of a card ends somewhere new: moved or
@@ -2339,9 +2917,10 @@ impl AllDayStrip {
     /// The day column under `x`, clamped to the days shown.
     fn column_at(&self, x: f64) -> usize {
         let days = self.imp().days.get().max(1);
-        let column_width = (f64::from(self.width() as f32) - f64::from(GUTTER)) / days as f64;
+        let gutter = f64::from(self.gutter_width());
+        let column_width = (f64::from(self.width() as f32) - gutter) / days as f64;
         let column = if column_width > 0.0 {
-            ((x - f64::from(GUTTER)) / column_width).floor()
+            ((x - gutter) / column_width).floor()
         } else {
             0.0
         };
@@ -2535,10 +3114,53 @@ impl AllDayStrip {
         calendars: &HashMap<(AccountId, String), Calendar>,
     ) {
         let imp = self.imp();
-        for (child, _) in imp.children.borrow_mut().drain(..) {
-            child.unparent();
-        }
+        let same_days = imp.dates.borrow().as_slice() == days;
+        // Only a refill that may move needs where the blocks were drawn.
+        let before = if same_days && crate::ui::animations_on() {
+            motion::drawn(self, &imp.blocks.borrow())
+        } else {
+            Vec::new()
+        };
+        let removed: Vec<gtk::Widget> = imp
+            .children
+            .borrow_mut()
+            .drain(..)
+            .map(|(child, _)| child)
+            .collect();
+        imp.held_rows.set(imp.rows.get());
         imp.dates.replace(days.to_vec());
+        imp.out_of_office.replace(layout::out_of_office_days(
+            days,
+            occurrences,
+            &chrono::Local,
+        ));
+        if !same_days {
+            let mut buttons = imp.day_buttons.borrow_mut();
+            for button in buttons.drain(..) {
+                button.unparent();
+            }
+            for &day in days {
+                let name = fill(
+                    &gettext("New all-day event on {date}"),
+                    &[("date", &super::words::full_date_words(day))],
+                );
+                let button = gtk::Button::builder()
+                    .css_classes(["flat", "all-day-slot"])
+                    .tooltip_text(&name)
+                    .build();
+                crate::ui::name(&button, &name);
+                let weak = self.downgrade();
+                button.connect_clicked(move |_| {
+                    if let Some(strip) = weak.upgrade()
+                        && let Some(create) = strip.imp().create.borrow().as_ref()
+                    {
+                        create(day);
+                    }
+                });
+                button.set_parent(self);
+                buttons.push(button);
+            }
+        }
         imp.landed.take();
         if let Some((ghost, _)) = imp.ghost.take() {
             ghost.unparent();
@@ -2568,8 +3190,18 @@ impl AllDayStrip {
             let (colour, name) = calendar_of(o, calendars);
             let named_day = (days.len() > 1).then(|| days[start]);
             let on_edit = edit_closure_strip(self, o.clone());
-            let card =
-                EventBlock::new(o, colour, name, true, named_day, &chrono::Local, on_edit).widget;
+            let on_menu = menu_closure_strip(self, o.clone());
+            let card = EventBlock::new(
+                o,
+                colour,
+                name,
+                true,
+                named_day,
+                &chrono::Local,
+                on_edit,
+                on_menu,
+            )
+            .widget;
             connect_activated_strip(self, &card, o.clone());
             card.set_parent(self);
             blocks.push((block::key_of(o), o.clone(), card.clone().upcast()));
@@ -2595,6 +3227,8 @@ impl AllDayStrip {
         imp.days.set(days.len());
         imp.rows.set(rows);
         imp.children.replace(children);
+        imp.motion
+            .start(self.upcast_ref(), same_days, before, &blocks, removed);
         imp.blocks.replace(blocks);
         self.queue_resize();
     }
@@ -2637,6 +3271,19 @@ impl AllDayStrip {
         self.imp().edited.replace(Some(Box::new(f)));
     }
 
+    /// Runs `f` when a strip card's context menu is requested.
+    pub fn connect_event_menu(
+        &self,
+        f: impl Fn(&AllDayStrip, &Occurrence, &gtk::Widget, Option<(f64, f64)>) + 'static,
+    ) {
+        self.imp().event_menu.replace(Some(Box::new(f)));
+    }
+
+    /// Runs `f` when the person right-clicks an empty day in the all-day strip.
+    pub fn connect_slot_menu(&self, f: impl Fn(&AllDayStrip, NaiveDate, f64, f64) + 'static) {
+        self.imp().slot_menu.replace(Some(Box::new(f)));
+    }
+
     pub fn connect_more_clicked(
         &self,
         f: impl Fn(&AllDayStrip, &[Occurrence], &gtk::Widget) + 'static,
@@ -2648,6 +3295,10 @@ impl AllDayStrip {
 fn connect_activated_strip(strip: &AllDayStrip, card: &gtk::Button, occurrence: Occurrence) {
     let weak = strip.downgrade();
     card.connect_clicked(move |button| {
+        // A leaving block: a press made before the refill still ends in a click.
+        if !button.can_target() {
+            return;
+        }
         let Some(strip) = weak.upgrade() else { return };
         if let Some(f) = strip.imp().activated.borrow().as_ref() {
             f(&strip, &occurrence, button.upcast_ref());
@@ -2667,6 +3318,16 @@ fn edit_closure_strip(strip: &AllDayStrip, occurrence: Occurrence) -> std::rc::R
     })
 }
 
+fn menu_closure_strip(strip: &AllDayStrip, occurrence: Occurrence) -> block::OnMenu {
+    let weak = strip.downgrade();
+    std::rc::Rc::new(move |anchor, point| {
+        let Some(strip) = weak.upgrade() else { return };
+        if let Some(f) = strip.imp().event_menu.borrow().as_ref() {
+            f(&strip, &occurrence, anchor, point);
+        }
+    })
+}
+
 fn connect_more_clicked_strip(strip: &AllDayStrip, button: &gtk::Button, hidden: Vec<Occurrence>) {
     let weak = strip.downgrade();
     button.connect_clicked(move |button| {
@@ -2677,21 +3338,22 @@ fn connect_more_clicked_strip(strip: &AllDayStrip, button: &gtk::Button, hidden:
     });
 }
 
+/// Waits up to ten seconds for `ready`, looking every 50 ms.
+#[cfg(test)]
+async fn wait_for(ready: impl Fn() -> bool) -> bool {
+    for _ in 0..200 {
+        if ready() {
+            return true;
+        }
+        glib::timeout_future(std::time::Duration::from_millis(50)).await;
+    }
+    ready()
+}
+
 #[cfg(test)]
 pub(crate) async fn check_clock() {
     use glib::translate::ToGlibPtr;
     use std::rc::Rc;
-    use std::time::Duration;
-
-    async fn wait_for(ready: impl Fn() -> bool) -> bool {
-        for _ in 0..200 {
-            if ready() {
-                return true;
-            }
-            glib::timeout_future(Duration::from_millis(50)).await;
-        }
-        ready()
-    }
 
     let grid = TimeGrid::new();
     let now = chrono::Local::now();
@@ -2751,6 +3413,290 @@ pub(crate) async fn check_clock() {
         grid.imp().now_timer.borrow().is_none(),
         "closing stops the clock"
     );
+}
+
+/// A refill of the days already shown, as a sync brings while quick
+/// create's popover is open, draws its ghost card again in the same span.
+#[cfg(test)]
+pub(crate) fn check_ghost() {
+    let grid = TimeGrid::new();
+    let day = chrono::Local::now().date_naive();
+    let noon = day
+        .and_hms_opt(12, 0, 0)
+        .and_then(|t| t.and_local_timezone(chrono::Local).earliest())
+        .expect("noon exists today")
+        .timestamp_millis();
+    let show = || {
+        grid.show(
+            &[day],
+            &[],
+            &HashMap::new(),
+            noon,
+            &chrono::Local,
+            Default::default(),
+        )
+    };
+    show();
+    let span = (noon, noon + 1_800_000);
+    grid.show_ghost(Some(span));
+    show();
+    let imp = grid.imp();
+    {
+        let ghost = imp.ghost.borrow();
+        let (widget, kept) = ghost.as_ref().expect("the refill keeps the ghost");
+        assert_eq!(*kept, span, "the ghost keeps its span");
+        assert_eq!(
+            widget.parent().as_ref(),
+            Some(grid.upcast_ref::<gtk::Widget>()),
+            "the ghost is drawn in the grid"
+        );
+        assert!(
+            imp.children.borrow().iter().any(|(w, _)| w == widget),
+            "the grid lays the ghost out"
+        );
+    }
+
+    // A drag across empty time that a refill lands in still opens quick
+    // create for its span, rather than leaving its ghost behind.
+    let picked = std::rc::Rc::new(Cell::new(None));
+    let seen = std::rc::Rc::clone(&picked);
+    grid.set_can_select(|| true);
+    grid.connect_selected(move |start, end| seen.set(Some((start, end))));
+    let (x, hour) = (f64::from(grid.gutter_width()) + 1.0, f64::from(HOUR));
+    grid.begin(x, 12.0 * hour);
+    assert!(grid.update(0.0, hour, 8.0), "the drag starts");
+    show();
+    grid.update(0.0, hour, 8.0);
+    grid.end(0.0, hour);
+    assert_eq!(
+        picked.get(),
+        Some((noon, noon + 3_600_000)),
+        "the release opens quick create for the hour dragged"
+    );
+}
+
+/// Block motion in a grid beside an extra time zone and in the all-day
+/// row above it: what fades, what goes at once and where a moved block
+/// lands.
+#[cfg(test)]
+pub(crate) async fn check_motion() {
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use mailrs_domain::calendar::Event;
+
+    let settings = gtk::Settings::default().expect("the checks have a display");
+    let animated = settings.is_gtk_enable_animations();
+    settings.set_gtk_enable_animations(true);
+    // A display asking for reduced motion keeps every block still.
+    let animating = crate::ui::animations_on();
+    let day = chrono::Local::now().date_naive();
+    let hour = |h: u32| {
+        day.and_hms_opt(h, 0, 0)
+            .and_then(|t| t.and_local_timezone(chrono::Local).earliest())
+            .expect("the hour exists today")
+            .timestamp_millis()
+    };
+    let event = |id: &str, start: EpochMillis, end: EpochMillis, all_day: bool| Occurrence {
+        account_id: 1,
+        event: Arc::new(Event {
+            id: id.into(),
+            calendar: "c".into(),
+            title: id.into(),
+            start,
+            end,
+            all_day,
+            ..Default::default()
+        }),
+        start,
+        end,
+    };
+    let (a, b) = (
+        event("a", hour(9), hour(10), false),
+        event("b", hour(13), hour(14), false),
+    );
+    let grid = TimeGrid::new();
+    grid.set_secondary_zones(&[chrono_tz::Asia::Tokyo]);
+    let strip = AllDayStrip::new();
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    page.append(&strip);
+    page.append(
+        &gtk::ScrolledWindow::builder()
+            .child(&grid)
+            .vexpand(true)
+            .build(),
+    );
+    let window = gtk::Window::builder()
+        .default_width(600)
+        .default_height(600)
+        .child(&page)
+        .build();
+    let show = |shown: &[Occurrence]| {
+        grid.show(
+            &[day],
+            shown,
+            &HashMap::new(),
+            hour(8),
+            &chrono::Local,
+            Default::default(),
+        )
+    };
+    let card = |id: &str| find_block(&grid.imp().blocks.borrow(), &(1, "c".into(), id.into()));
+    let laid_out = |id: &str| card(id).is_some_and(|w| w.width() > 0);
+    let idle = || grid.imp().motion.idle();
+    let on_slot = |widget: &gtk::Widget| {
+        widget
+            .compute_bounds(&grid)
+            .zip(grid.placement_rect_of(widget))
+            .is_some_and(|(drawn, slot)| {
+                (drawn.x() - slot.x()).abs() <= 0.5
+                    && (drawn.y() - slot.y()).abs() <= 0.5
+                    && (drawn.width() - slot.width()).abs() <= 0.5
+            })
+    };
+
+    show(&[a.clone(), b.clone()]);
+    assert!(idle(), "a first draw moves nothing");
+    window.present();
+    assert!(
+        wait_for(|| laid_out("b")).await,
+        "the cards reach the screen"
+    );
+    show(&[a.clone(), b.clone()]);
+    assert!(idle(), "a refill that changed nothing moves nothing");
+    assert!(
+        wait_for(|| laid_out("a") && laid_out("b")).await,
+        "the new cards reach the screen"
+    );
+    for (_, _, widget) in grid.imp().blocks.borrow().iter() {
+        assert!(
+            on_slot(widget),
+            "with nothing moving a card sits on its slot: {:?} against {:?}",
+            widget.compute_bounds(&grid),
+            grid.placement_rect_of(widget)
+        );
+    }
+
+    let held = card("a").expect("a is drawn");
+    assert!(held.grab_focus(), "a block takes the focus");
+    show(std::slice::from_ref(&b));
+    assert!(
+        held.parent().is_none(),
+        "a block with the focus goes at once"
+    );
+    show(&[a.clone(), b.clone()]);
+    assert!(wait_for(idle).await, "the block brought back lands");
+
+    // A keyboard delete has already moved the focus on when the refill
+    // comes, as `focus_past` does.
+    let activated = Rc::new(Cell::new(0));
+    let seen = Rc::clone(&activated);
+    grid.connect_event_activated(move |_, _, _| seen.set(seen.get() + 1));
+    assert!(card("b").expect("b is drawn").grab_focus());
+    let deleted = card("a").expect("a is drawn");
+    show(std::slice::from_ref(&b));
+    assert!(card("a").is_none(), "a deleted event has no block to find");
+    assert!(
+        !grid
+            .imp()
+            .children
+            .borrow()
+            .iter()
+            .any(|(w, _)| *w == deleted),
+        "Tab never reaches a deleted block"
+    );
+    if animating {
+        assert!(
+            deleted.parent().as_ref() == Some(grid.upcast_ref::<gtk::Widget>()),
+            "a deleted block stays to fade"
+        );
+        assert!(
+            !deleted.can_target() && !deleted.can_focus(),
+            "a leaving block takes no pointer or focus"
+        );
+        let button = |w: &gtk::Widget| w.clone().downcast::<gtk::Button>().expect("a button");
+        button(&deleted).emit_clicked();
+        assert_eq!(
+            activated.get(),
+            0,
+            "a press made before the refill opens nothing"
+        );
+        button(&card("b").expect("b is drawn")).emit_clicked();
+        assert_eq!(activated.get(), 1, "a block that stays still opens");
+    }
+
+    show(&[a.clone(), b.clone()]);
+    assert!(
+        deleted.parent().is_none(),
+        "Undo inside the fade leaves one copy"
+    );
+    assert!(wait_for(idle).await, "the block brought back lands");
+    assert_eq!(
+        card("a").expect("a is back").opacity(),
+        1.0,
+        "the block brought back shows in full"
+    );
+
+    let moved = event("b", hour(15), hour(16), false);
+    show(&[a.clone(), moved.clone()]);
+    assert_eq!(!idle(), animating, "a moved block glides");
+    let landing = card("b").expect("b is drawn");
+    assert!(
+        wait_for(|| idle() && on_slot(&landing)).await,
+        "a moved block lands on its slot"
+    );
+    let slot = grid.placement_rect_of(&landing).expect("b has a slot");
+    let target = grid
+        .card_target_rect(&landing, 0, moved.start, moved.end)
+        .expect("b's day is shown");
+    assert!(
+        (target.x() - slot.x()).abs() < 0.5,
+        "a dropped card settles in its own column beside an extra time zone: {target:?} against {slot:?}"
+    );
+
+    let midnight = day
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight")
+        .and_utc()
+        .timestamp_millis();
+    let whole_day = |id: &str| event(id, midnight, midnight + 86_400_000, true);
+    strip.show(&[day], &[whole_day("w1"), whole_day("w2")], &HashMap::new());
+    let top = |id: &str| {
+        find_block(&strip.imp().blocks.borrow(), &(1, "c".into(), id.into()))
+            .and_then(|w| w.compute_bounds(&strip))
+            .filter(|r| r.width() > 0.0)
+            .map(|r| r.y())
+    };
+    assert!(
+        wait_for(|| top("w1").is_some() && top("w2").is_some()).await,
+        "the all-day cards reach the screen"
+    );
+    let kept = if top("w1") < top("w2") { "w1" } else { "w2" };
+    let height = || strip.measure(gtk::Orientation::Vertical, -1).0;
+    let two_rows = height();
+    strip.show(&[day], &[whole_day(kept)], &HashMap::new());
+    if animating {
+        assert_eq!(
+            height(),
+            two_rows,
+            "the strip keeps the room of a card still leaving"
+        );
+    }
+    assert!(
+        wait_for(|| strip.imp().motion.idle() && height() < two_rows).await,
+        "the strip gives the room back once the card has gone"
+    );
+
+    settings.set_gtk_enable_animations(false);
+    assert!(card("b").expect("b is drawn").grab_focus());
+    let deleted = card("a").expect("a is drawn");
+    show(std::slice::from_ref(&moved));
+    assert!(
+        deleted.parent().is_none() && idle(),
+        "with animations off a deleted block goes at once"
+    );
+    settings.set_gtk_enable_animations(animated);
+    window.close();
 }
 
 #[cfg(test)]
@@ -2942,6 +3888,13 @@ mod tests {
         assert_eq!(now_column(now, &days, &lisbon), Some((1, 0.5)));
     }
 
+    #[test]
+    fn the_now_line_is_absent_when_today_is_outside_the_visible_dates() {
+        let now = at(&chrono::Utc, 2026, 9, 25, 12, 0);
+        assert_eq!(now_column(now, &[d(2026, 9, 24)], &chrono::Utc), None);
+        assert_eq!(now_column(now, &[d(2026, 9, 26)], &chrono::Utc), None);
+    }
+
     fn card(column: usize) -> imp::Placement {
         imp::Placement::Card {
             column,
@@ -2956,11 +3909,32 @@ mod tests {
 
     #[test]
     fn a_new_show_replaces_the_cards_and_keeps_the_hour_labels() {
-        let mut children = vec![("old", card(0)), ("08:00", imp::Placement::Hour(8))];
+        let mut children = vec![
+            ("old", card(0)),
+            (
+                "08:00",
+                imp::Placement::Hour {
+                    column: 0,
+                    hour: 8,
+                    primary: true,
+                },
+            ),
+        ];
         let removed = swap_cards(&mut children, vec![("new", card(1))]);
         assert_eq!(removed, vec!["old"]);
         let names: Vec<&str> = children.iter().map(|(name, _)| *name).collect();
         assert_eq!(names, vec!["new", "08:00"]);
+    }
+
+    #[test]
+    fn gutter_width_and_rects_expand_uniformly_with_secondary_time_zones() {
+        assert_eq!(gutter_width(0), 60.0);
+        let gutter = gutter_width(2);
+        assert_eq!(gutter, 236.0);
+        let (x, _, w, _) = rect_with_gutter(1, 7, 0, 1, 9.0, 10.0, gutter + 700.0, gutter);
+        assert_eq!((x, w), (339.0, 94.0));
+        let (ax, _, aw, _) = all_day_rect_with_gutter(1, 3, 0, 7, gutter + 700.0, gutter);
+        assert_eq!((ax, aw), (339.0, 194.0));
     }
 
     #[test]
@@ -3042,5 +4016,16 @@ mod tests {
     fn more_events_take_the_plural_they_need() {
         assert_eq!(more_label(1), "1 more event");
         assert_eq!(more_label(3), "3 more events");
+    }
+
+    #[test]
+    fn hour_label_yields_when_current_time_pill_is_nearby() {
+        let ten_oclock = 10.0 * HOUR;
+        assert!(!hour_label_clear_of_now(10, Some(ten_oclock + 6.0)));
+        assert!(!hour_label_clear_of_now(10, Some(ten_oclock + 16.0)));
+        assert!(!hour_label_clear_of_now(10, Some(ten_oclock - 10.0)));
+        assert!(hour_label_clear_of_now(10, Some(ten_oclock + 25.0)));
+        assert!(hour_label_clear_of_now(9, Some(ten_oclock + 6.0)));
+        assert!(hour_label_clear_of_now(10, None));
     }
 }

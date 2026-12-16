@@ -1,0 +1,48 @@
+Source: mailbox
+Section: mail
+Priority: optional
+Maintainer: NorviTech <apt@globalentry.systems>
+# Rust comes from the toolchain Cargo.toml's rust-version names, which
+# scripts/ci-deps.sh installs, so it is not listed here.
+Build-Depends:
+ appstream,
+ debhelper-compat (= 13),
+ desktop-file-utils,
+ gettext,
+ libadwaita-1-dev,
+ libglib2.0-dev-bin,
+ libgtk-4-dev,
+ libwebkitgtk-6.0-dev,
+ pkgconf,
+ python3,
+Standards-Version: 4.7.2
+Homepage: https://norvitech.com/mailbox/
+Vcs-Browser: https://github.com/spencernorton/mailbox
+Vcs-Git: https://github.com/spencernorton/mailbox.git
+Rules-Requires-Root: no
+
+Package: mailbox
+Architecture: amd64
+Depends:
+ gnome-online-accounts,
+ gnome-online-accounts-gtk,
+ gpgv,
+ ${misc:Depends},
+ ${shlibs:Depends},
+Recommends:
+ gnome-shell-extension-appindicator,
+ gnupg,
+ gpgsm,
+ norvi-archive-keyring,
+Conflicts:
+ penguin-mail,
+Replaces:
+ penguin-mail,
+Description: mail and calendar for Ubuntu
+ Mailbox reads, sorts and sends mail for Microsoft 365, Outlook.com and
+ Gmail, and any IMAP, POP3 or JMAP account, with their calendars and
+ contacts. It keeps every account in sync from the system tray, finds the
+ best times for a meeting from everyone's free time, and signs and encrypts
+ with OpenPGP or S/MIME.
+ .
+ Mailbox is NorviTech's build of Penguin Mail, and updates with APT.

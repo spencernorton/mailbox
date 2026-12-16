@@ -166,16 +166,18 @@ impl MainWindow {
 
     /// Refreshes counts, the list when it shows one of the mailboxes that
     /// read what is waiting, and a queued message on screen, which may have
-    /// gone out or failed again.
-    pub(super) fn scheduled_changed(self: &Rc<Self>) {
+    /// gone out or failed again. Answers whether it listed the list again.
+    pub(super) fn scheduled_changed(self: &Rc<Self>) -> bool {
         self.refresh_counts();
         self.refresh_open_thread();
-        if matches!(
+        let listed = matches!(
             self.shown(),
             Mailbox::Scheduled | Mailbox::Outbox | Mailbox::Reminders
-        ) {
+        );
+        if listed {
             self.listing.reload();
         }
+        listed
     }
 
     /// Stops scheduled sends. Each message ends up in the server's Drafts;

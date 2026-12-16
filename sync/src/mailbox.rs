@@ -4,7 +4,7 @@
 //! from a Gmail search, that categories narrow an inbox, and how Follow Up,
 //! Remind Me, Send Later, and the Outbox build their rows.
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,11 +17,12 @@ use mailrs_domain::{
     Role, SmartMailbox, Target, ThreadSummary,
 };
 use mailrs_store::threads::ThreadFilter;
-use mailrs_store::{Db, flags, follow_ups, messages, outbox, reminders, threads};
+use mailrs_store::{Db, flags, follow_ups, messages, outbox, plugins, reminders, threads};
 
-use crate::{Accounts, MailBackend, MovedFrom, SearchQuery, SyncError};
+use crate::{Accounts, MailBackend, MovedFrom, RemoteRef, SearchQuery, SyncError};
 
 mod browse;
+mod search;
 mod smart_counts;
 
 /// Rows in one page of a stored mailbox.
@@ -32,6 +33,23 @@ const REMOTE_LIMIT: usize = 100;
 
 /// Rows a Gmail search brings back for what the user typed.
 const SEARCH_LIMIT: usize = 50;
+
+/// The private mail search cutoff for an additional BGE Small result.
+/// How many calendar events a search's words may bring mail around, and
+/// how much of that mail each brings by people, by place and by meaning.
+const OCCASIONS: usize = 4;
+const OCCASION_HITS: usize = 12;
+/// How long before a calendar event mail about it tends to arrive, and how
+/// long after: bookings come weeks ahead, receipts and photos soon after.
+const OCCASION_LEAD: EpochMillis = 45 * 24 * 60 * 60 * 1000;
+const OCCASION_TAIL: EpochMillis = 7 * 24 * 60 * 60 * 1000;
+/// The people at an event write about many things, so their mail counts
+/// only close to it.
+const PEOPLE_LEAD: EpochMillis = 10 * 24 * 60 * 60 * 1000;
+const PEOPLE_TAIL: EpochMillis = 3 * 24 * 60 * 60 * 1000;
+/// How many messages that only the evidence found, and the store no
+/// longer holds, one search fetches from each account's server.
+const FETCHED_EVIDENCE: usize = 15;
 
 /// Rows of a Gmail search whose metadata is fetched at once. Gmail charges
 /// 5 units a message for it, so a folder pays for the screenful it shows
@@ -131,6 +149,22 @@ impl Standard {
     }
 }
 
+/// A unified virtual sidebar folder contributed by a built-in or external plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PluginMailbox {
+    pub plugin_id: String,
+    pub folder_id: String,
+    pub name: String,
+    pub icon: String,
+    /// Optional case-insensitive per-account server folder/label name whose
+    /// contents across all accounts are unified into this folder.
+    pub linked_folder: Option<String>,
+    pub empty_title: String,
+    pub empty_description: String,
+    /// Whether mail dropped on the sidebar row goes to the plugin.
+    pub accepts_drop: bool,
+}
+
 /// What the thread list shows.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Mailbox {
@@ -179,6 +213,8 @@ pub enum Mailbox {
         account_id: Option<AccountId>,
         folder: Folder,
     },
+    /// A unified cross-account folder contributed by a plugin.
+    Plugin(PluginMailbox),
 }
 
 impl Mailbox {
@@ -196,6 +232,7 @@ impl Mailbox {
             Mailbox::Flag(color) => fill(&gettext("{color} Flag"), &[("color", &color.name())]),
             Mailbox::Vips { name, .. } => name.clone(),
             Mailbox::Smart(smart) => smart.name.clone(),
+            Mailbox::Plugin(plugin) => plugin.name.clone(),
         }
     }
 
@@ -209,7 +246,8 @@ impl Mailbox {
             | Mailbox::FollowUp
             | Mailbox::Flag(_)
             | Mailbox::Vips { .. }
-            | Mailbox::Smart(_) => None,
+            | Mailbox::Smart(_)
+            | Mailbox::Plugin(_) => None,
             Mailbox::Standard { account_id, .. }
             | Mailbox::Label { account_id, .. }
             | Mailbox::Set { account_id, .. } => Some(*account_id),
@@ -221,9 +259,12 @@ impl Mailbox {
     /// account takes it out of: a folder, or a role mailbox such as the
     /// Inbox or the Trash, in its account or in every account; the Remind
     /// Me list names the Archive, where Remind Me put its mail. Mail
-    /// listed by a mark, a search, a smart mailbox or what waits to go out
-    /// sits anywhere, and so does Archive and All Mail's, which list what
-    /// lies outside some roles; those name no place.
+    /// listed by a mark, a search, a smart mailbox's conditions or what
+    /// waits to go out sits anywhere, and so does Archive and All Mail's,
+    /// which list what lies outside some roles; those name no place. A
+    /// smart folder's mail sits in each account's folder of its name,
+    /// which only the account's folder list knows, so this names none and
+    /// the caller names those folders.
     pub fn moved_from(&self) -> MovedFrom {
         let place = |set: MailSet| match set {
             MailSet::Role(_) | MailSet::Mailbox(_) => Some(set),
@@ -256,7 +297,8 @@ impl Mailbox {
             | Mailbox::FollowUp
             | Mailbox::Flag(_)
             | Mailbox::Vips { .. }
-            | Mailbox::Smart(_) => (None, None),
+            | Mailbox::Smart(_)
+            | Mailbox::Plugin(_) => (None, None),
         };
         match (account_id, set) {
             (_, None) => MovedFrom::nowhere(),
@@ -299,24 +341,26 @@ impl Mailbox {
     }
 
     /// Whether the rows come from a Gmail search rather than the store.
+    /// A smart folder lists from the store.
     pub fn is_remote(&self) -> bool {
-        matches!(
-            self,
-            Mailbox::Search { .. } | Mailbox::Folder { .. } | Mailbox::Smart(_)
-        )
+        match self {
+            Mailbox::Search { .. } | Mailbox::Folder { .. } => true,
+            Mailbox::Smart(smart) => smart.lists_folder().is_none(),
+            _ => false,
+        }
     }
 
     /// What an empty list says: a title, an icon, and for a list that
     /// fills through something the person does, a line saying what.
     pub fn empty(&self) -> Empty {
-        let empty = |title: String, icon| Empty {
+        let empty = |title: String, icon: &'static str| Empty {
             title,
-            icon,
+            icon: Cow::Borrowed(icon),
             description: String::new(),
         };
-        let with = |title: String, icon, description: String| Empty {
+        let with = |title: String, icon: &'static str, description: String| Empty {
             title,
-            icon,
+            icon: Cow::Borrowed(icon),
             description,
         };
         match self {
@@ -363,6 +407,13 @@ impl Mailbox {
                     Folder::AllMail => empty(gettext("No Mail"), icon),
                 };
             }
+            Mailbox::Plugin(plugin) => {
+                return Empty {
+                    title: plugin.empty_title.clone(),
+                    icon: Cow::Owned(plugin.icon.clone()),
+                    description: plugin.empty_description.clone(),
+                };
+            }
         }
         match self.standard() {
             Some(Standard::Inbox) => empty(gettext("Inbox Zero"), "penguin-mail-inbox-symbolic"),
@@ -401,13 +452,14 @@ impl Mailbox {
             Mailbox::Vips { emails, .. } => {
                 Some(ThreadFilter::everything().from_senders(emails.clone()))
             }
+            Mailbox::Smart(smart) => smart.lists_folder().map(ThreadFilter::named),
             Mailbox::Search { .. }
             | Mailbox::Folder { .. }
             | Mailbox::Scheduled
             | Mailbox::Outbox
             | Mailbox::Reminders
             | Mailbox::FollowUp
-            | Mailbox::Smart(_) => None,
+            | Mailbox::Plugin(_) => None,
         }
     }
 }
@@ -441,7 +493,7 @@ pub fn folder_icon(folder: Folder) -> &'static str {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Empty {
     pub title: String,
-    pub icon: &'static str,
+    pub icon: Cow<'static, str>,
     /// The line under the title, empty for none.
     pub description: String,
 }
@@ -450,7 +502,7 @@ impl Default for Empty {
     fn default() -> Self {
         Empty {
             title: gettext("No Mail"),
-            icon: "penguin-mail-inbox-symbolic",
+            icon: Cow::Borrowed("penguin-mail-inbox-symbolic"),
             description: String::new(),
         }
     }
@@ -523,7 +575,7 @@ impl View {
             Empty {
                 title: gettext("No Matching Mail"),
                 description: gettext("Change the filters or load more messages if available."),
-                icon: "system-search-symbolic",
+                icon: Cow::Borrowed("system-search-symbolic"),
             }
         } else {
             mailbox.empty()
@@ -698,6 +750,9 @@ impl Stop {
 struct Reading<'a> {
     from: usize,
     stop: &'a Stop,
+    rank_for: Option<&'a str>,
+    /// What the search index says about `rank_for`, which ranks the rows.
+    evidence: Option<&'a search::Evidence>,
 }
 
 /// What a count reads.
@@ -729,6 +784,9 @@ impl Drop for UnreadCounts {
 pub struct Mailboxes<A: Accounts> {
     accounts: Arc<A>,
     db: Db,
+    /// The embedder for search by meaning, when the app provides one.
+    /// `None` (the default) keeps search keyword-only.
+    embedder: Mutex<Option<Arc<dyn crate::embed::Embedder>>>,
     /// The last Gmail search, kept so a folder that reloads a second later
     /// costs nothing.
     remote: Mutex<Option<RemoteListing>>,
@@ -744,6 +802,7 @@ impl<A: Accounts> Mailboxes<A> {
         Mailboxes {
             accounts,
             db,
+            embedder: Mutex::new(None),
             remote: Mutex::new(None),
             browsed: Mutex::new(browse::Browser::default()),
             unread: Arc::new(Mutex::new(HashMap::new())),
@@ -756,7 +815,21 @@ impl<A: Accounts> Mailboxes<A> {
     /// A caller's own listing cursors over the same accounts and store.
     /// A first page from the assistant must not reset a window's next page.
     pub fn reader(&self) -> Self {
-        Self::new(Arc::clone(&self.accounts), self.db.clone())
+        let reader = Self::new(Arc::clone(&self.accounts), self.db.clone());
+        reader.set_embedder(
+            self.embedder
+                .lock()
+                .expect("embedder poisoned")
+                .clone(),
+        );
+        reader
+    }
+
+    /// Provides (or withdraws) the embedder for search by meaning. The
+    /// app calls this when the person turns the search on or off; listings
+    /// already shown are not rebuilt.
+    pub fn set_embedder(&self, embedder: Option<Arc<dyn crate::embed::Embedder>>) {
+        *self.embedder.lock().expect("embedder poisoned") = embedder;
     }
 
     /// Throws away the kept Gmail search, so the next listing asks Gmail
@@ -888,7 +961,237 @@ impl<A: Accounts> Mailboxes<A> {
             .await
     }
 
-    /// The stored mail a search typed as `query` finds, newest first, in
+    /// What the search index says about a typed search over `accounts`:
+    /// where its words fall, which mail is close in meaning, and which mail
+    /// sits around the calendar events the words name, by the people at
+    /// the event, the words of its place and title, and meaning. Mail the
+    /// evidence names that the listing may lack is read from the store, or
+    /// fetched from the server when only the index still holds it. Nothing
+    /// here fails a search: a part that cannot answer adds nothing.
+    async fn evidence(&self, text: &str, accounts: &[AccountId], fetch: bool) -> search::Evidence {
+        let mut evidence = search::Evidence::default();
+        let terms = mailrs_store::search::terms(text);
+        if terms.is_empty() || accounts.is_empty() {
+            return evidence;
+        }
+        let vector = self.query_vector(text).await;
+        let wanted = accounts.to_vec();
+        let floor = search::meaning_floor(text);
+        let read = self
+            .db
+            .read(move |c| {
+                use mailrs_store::search as index;
+                // The mail lookups take the words corrected once here,
+                // rather than each looking for the nearest word to a slip
+                // again. Events keep the words as typed: the correction
+                // knows only the mail's words, and a place such as "Kapaa"
+                // that only the calendar holds is no slip.
+                let mail_terms = index::corrected(c, &terms)?;
+                let mut words: Vec<(AccountId, index::Hit)> = Vec::new();
+                let mut meaning: Vec<(AccountId, String, f32)> = Vec::new();
+                let mut near: Vec<(AccountId, String, f64)> = Vec::new();
+                let occasions: Vec<index::Occasion> = index::occasions(c, &terms, OCCASIONS * 4)?
+                    .into_iter()
+                    .filter(|o| wanted.contains(&o.account_id))
+                    .take(OCCASIONS)
+                    .collect();
+                for &account_id in &wanted {
+                    words.extend(
+                        index::lexical(c, account_id, &mail_terms, None, SEARCH_LIMIT)?
+                            .into_iter()
+                            .map(|hit| (account_id, hit)),
+                    );
+                    if let Some(vector) = &vector {
+                        for (id, score) in mailrs_store::embeddings::nearest(
+                            c, account_id, vector, floor, SEARCH_LIMIT,
+                        )? {
+                            meaning.push((account_id, id, score));
+                        }
+                    }
+                    for occasion in &occasions {
+                        let span = (
+                            occasion.starts_at - OCCASION_LEAD,
+                            occasion.ends_at + OCCASION_TAIL,
+                        );
+                        // Closer to the event counts for more.
+                        let near_by = |date: EpochMillis| {
+                            let gap = if date < occasion.starts_at {
+                                occasion.starts_at - date
+                            } else {
+                                (date - occasion.ends_at).max(0)
+                            };
+                            1.0 - (gap as f64 / OCCASION_LEAD as f64).min(1.0) * 0.5
+                        };
+                        let place: Vec<String> = index::terms(&format!("{} {}", occasion.place, occasion.title))
+                            .into_iter()
+                            .filter(|t| !terms.contains(t) && !mail_terms.contains(t) && t.chars().count() > 2)
+                            .collect();
+                        let mut add = |hits: Vec<index::Hit>, weight: f64| {
+                            for hit in hits {
+                                near.push((account_id, hit.message_id, weight * near_by(hit.date)));
+                            }
+                        };
+                        let close = (
+                            occasion.starts_at - PEOPLE_LEAD,
+                            occasion.ends_at + PEOPLE_TAIL,
+                        );
+                        add(index::by_people(c, account_id, &occasion.people, Some(close), OCCASION_HITS)?, 0.6);
+                        add(index::lexical(c, account_id, &place, Some(span), OCCASION_HITS)?, 0.9);
+                        add(index::lexical(c, account_id, &mail_terms, Some(span), OCCASION_HITS)?, 1.0);
+                        if let Some(vector) = &vector {
+                            for (id, score) in mailrs_store::embeddings::nearest_within(
+                                c, account_id, vector, search::OCCASION_FLOOR, OCCASION_HITS, Some(span),
+                            )? {
+                                near.push((account_id, id, 0.8 * f64::from(score)));
+                            }
+                        }
+                    }
+                }
+                Ok((words, meaning, near))
+            })
+            .await;
+        let Ok((words, mut meaning, mut near)) = read else {
+            return evidence;
+        };
+        // Words rank by BM25 within each account; across accounts, by score.
+        let mut words = words;
+        words.sort_by(|a, b| b.1.score.total_cmp(&a.1.score).then(b.1.date.cmp(&a.1.date)));
+        for (rank, (account_id, hit)) in words.iter().enumerate() {
+            evidence.words.entry((*account_id, hit.message_id.clone())).or_insert(rank);
+        }
+        meaning.sort_by(|a, b| b.2.total_cmp(&a.2));
+        for (rank, (account_id, id, _)) in meaning.iter().enumerate() {
+            evidence.meaning.entry((*account_id, id.clone())).or_insert(rank);
+        }
+        near.sort_by(|a, b| b.2.total_cmp(&a.2));
+        for (rank, (account_id, id, _)) in near.iter().enumerate() {
+            evidence.occasion.entry((*account_id, id.clone())).or_insert(rank);
+        }
+        // Everything the evidence names joins the hits, read from the
+        // store; the listing drops what it already holds. Word matches only
+        // the index holds reach the listing through the server's search, so
+        // only mail found by meaning or by an event is fetched for that.
+        let mut extra: HashMap<AccountId, Vec<String>> = HashMap::new();
+        let stored_words = words
+            .iter()
+            .filter(|(_, hit)| hit.stored)
+            .map(|(account_id, hit)| (*account_id, hit.message_id.clone()));
+        let named = evidence
+            .meaning
+            .keys()
+            .chain(evidence.occasion.keys())
+            .cloned();
+        for (account_id, id) in stored_words.chain(named) {
+            let ids = extra.entry(account_id).or_default();
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        for (account_id, ids) in extra {
+            let account = account_id;
+            let wanted = ids.clone();
+            let stored = self
+                .db
+                .read(move |c| mailrs_store::messages::by_ids(c, account, &wanted))
+                .await
+                .unwrap_or_default();
+            let held: HashSet<String> = stored.iter().map(|m| m.id.clone()).collect();
+            evidence.found.extend(
+                stored
+                    .into_iter()
+                    .filter(|m| !m.in_role(Role::Junk) && !m.in_role(Role::Trash)),
+            );
+            if !fetch {
+                continue;
+            }
+            // The best of those only the index still holds, from the server.
+            let mut missing: Vec<(usize, String)> = ids
+                .into_iter()
+                .filter(|id| !held.contains(id))
+                .filter(|id| {
+                    let key = (account_id, id.clone());
+                    evidence.meaning.contains_key(&key) || evidence.occasion.contains_key(&key)
+                })
+                .map(|id| {
+                    let key = (account_id, id.clone());
+                    let rank = evidence
+                        .meaning
+                        .get(&key)
+                        .into_iter()
+                        .chain(evidence.occasion.get(&key))
+                        .min()
+                        .copied()
+                        .unwrap_or(usize::MAX);
+                    (rank, id)
+                })
+                .collect();
+            missing.sort();
+            missing.truncate(FETCHED_EVIDENCE);
+            if missing.is_empty() {
+                continue;
+            }
+            let ids: Vec<String> = missing.into_iter().map(|(_, id)| id).collect();
+            let Some(sync) = self.accounts.account(account_id) else {
+                continue;
+            };
+            let threads = {
+                let wanted = ids.clone();
+                self.db
+                    .read(move |c| mailrs_store::search::threads_of(c, account_id, &wanted))
+                    .await
+                    .unwrap_or_default()
+            };
+            let refs: Vec<RemoteRef> = threads
+                .into_iter()
+                .map(|(id, thread_id)| RemoteRef { id, thread_id })
+                .collect();
+            match sync.metadata_of(&refs).await {
+                Ok(metas) => {
+                    let came: HashSet<&str> = metas.iter().map(|m| m.id.as_str()).collect();
+                    let gone: Vec<String> = ids.iter().filter(|id| !came.contains(id.as_str())).cloned().collect();
+                    if !gone.is_empty() {
+                        // The server no longer has them: the index lets go.
+                        let _ = self
+                            .db
+                            .write(move |c| mailrs_store::search::forget(c, account_id, &gone))
+                            .await;
+                    }
+                    evidence.found.extend(metas);
+                }
+                Err(err) => {
+                    tracing::debug!(account = account_id, %err, "could not fetch mail only the search index holds");
+                }
+            }
+        }
+        evidence
+    }
+
+    /// The embedding of a search's words, or `None` when search by
+    /// meaning does not join it: no embedder, words that are no phrase or
+    /// word to embed, or a person's name the address book knows, which a
+    /// person match answers better.
+    async fn query_vector(&self, text: &str) -> Option<Vec<f32>> {
+        if !search::asks_for_meaning(text) {
+            return None;
+        }
+        let embedder = self.embedder.lock().expect("embedder poisoned").clone()?;
+        let query = text.trim().to_string();
+        let lower = query.to_lowercase();
+        if self
+            .db
+            .read(move |c| mailrs_store::contacts::knows_name(c, &lower))
+            .await
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        match tokio::task::spawn_blocking(move || embedder.embed_query(&query)).await {
+            Ok(Ok(vector)) => vector,
+            _ => None,
+        }
+    }
+
+    /// The stored mail a search typed as `query` finds, in
     /// the accounts in scope or only in `only`. It asks no server, so the
     /// window can show it while the person is still typing and the
     /// servers' answer is on its way.
@@ -904,6 +1207,8 @@ impl<A: Accounts> Mailboxes<A> {
             account_id: only,
         };
         let accounts: Vec<AccountId> = scope.searched(only).iter().map(|a| a.id).collect();
+        let limit = view.limit.unwrap_or(SEARCH_LIMIT);
+        let in_scope = accounts.clone();
         let (text, now) = (query.to_string(), Local::now());
         let hits = self
             .db
@@ -918,17 +1223,21 @@ impl<A: Accounts> Mailboxes<A> {
                         mailrs_domain::query::parse(&text),
                         &names,
                     );
-                    let matched =
-                        mailrs_store::query::matching(c, account_id, &tree, &now, SEARCH_LIMIT)?;
+                    let matched = mailrs_store::query::matching(c, account_id, &tree, &now, limit)?;
                     let ids: Vec<String> = matched.into_iter().map(|m| m.message_id).collect();
                     hits.extend(mailrs_store::messages::by_ids(c, account_id, &ids)?);
                 }
                 Ok(hits)
             })
             .await?;
-        let mut rows = summarize_search(hits, view.threading);
+        let rank_for = mailrs_domain::query::is_free_text(query).then_some(query);
+        let evidence = match rank_for {
+            Some(text) => Some(self.evidence(text, &in_scope, false).await),
+            None => None,
+        };
+        let mut rows = search::ranked_rows(hits, view.threading, rank_for, evidence.as_ref());
         rows.retain(|row| view.filter.matches(row));
-        rows.truncate(SEARCH_LIMIT);
+        rows.truncate(limit);
         Ok(Listing {
             title: mailbox.title(),
             subtitle: query.to_string(),
@@ -1044,15 +1353,35 @@ impl<A: Accounts> Mailboxes<A> {
                     scope,
                     view,
                     base,
-                    Reading { from, stop },
+                    Reading {
+                        from,
+                        stop,
+                        rank_for: None,
+                        evidence: None,
+                    },
                 )
                 .await
             }
             Mailbox::Search { query, account_id } => {
                 let limit = view.limit.unwrap_or(SEARCH_LIMIT);
-                let found = self
+                let rank_for = mailrs_domain::query::is_free_text(query).then_some(query.as_str());
+                if limit == 0 || (rank_for.is_some() && from > 0) {
+                    return Ok(Listing {
+                        subtitle: query.clone(),
+                        ..base
+                    });
+                }
+                let evidence = match rank_for {
+                    Some(text) => {
+                        let accounts: Vec<AccountId> =
+                            scope.searched(*account_id).iter().map(|a| a.id).collect();
+                        Some(self.evidence(text, &accounts, true).await)
+                    }
+                    None => None,
+                };
+                let mut found = self
                     .remote(
-                        &SearchQuery::Native(query.clone()),
+                        &search::for_provider(query),
                         *account_id,
                         scope,
                         &View {
@@ -1060,15 +1389,36 @@ impl<A: Accounts> Mailboxes<A> {
                             ..view.clone()
                         },
                         base,
-                        Reading { from, stop },
+                        Reading {
+                            from,
+                            stop,
+                            rank_for,
+                            evidence: evidence.as_ref(),
+                        },
                     )
                     .await?;
-                Ok(Listing {
-                    subtitle: query.clone(),
-                    ..found
-                })
+                // Free text ranks the whole bounded set at once, the
+                // evidence's own mail included, so result counts never
+                // shift an offset.
+                if from == 0 && !stop.stopped() {
+                    if found.rows.is_empty() {
+                        found.rows = self
+                            .stored_search(query, *account_id, scope, view)
+                            .await?
+                            .rows;
+                    }
+                    if rank_for.is_some() {
+                        if view.filter.active() {
+                            found.rows.retain(|row| view.filter.matches(row));
+                        }
+                        found.rows.truncate(limit);
+                    }
+                }
+                found.subtitle = query.clone();
+                Ok(found)
             }
-            Mailbox::Smart(smart) => {
+            // shortcut: a smart folder lists downloaded mail, so Gmail and IMAP mail older than the sync window is missing; list paged accounts through remote_queries if people miss it.
+            Mailbox::Smart(smart) if smart.lists_folder().is_none() => {
                 let Some(_) = smart.query() else {
                     return Ok(Listing {
                         notices: vec![gettext("This smart mailbox has no conditions")],
@@ -1084,15 +1434,112 @@ impl<A: Accounts> Mailboxes<A> {
                             .map(|query| (account, SearchQuery::Tree(query)))
                     })
                     .unzip();
-                self.remote_queries(queries, targets, view, base, Reading { from, stop })
-                    .await
+                self.remote_queries(
+                    queries,
+                    targets,
+                    view,
+                    base,
+                    Reading {
+                        from,
+                        stop,
+                        rank_for: None,
+                        evidence: None,
+                    },
+                )
+                .await
             }
             Mailbox::Scheduled => self.scheduled(view, base, from).await,
             Mailbox::Outbox => self.outbox(view, base, from).await,
             Mailbox::Reminders => self.reminders(view, base, from).await,
             Mailbox::FollowUp => self.follow_ups(view, base, from).await,
+            Mailbox::Plugin(plugin) => self.plugin_folder(plugin, view, base, from).await,
             _ => self.stored(mailbox, view, base, held.last).await,
         }
+    }
+
+    /// One page of a plugin folder: the conversations it tracks, finished
+    /// ones too, merged with every account's folder or label of the linked
+    /// name. Scope is not consulted: it only leaves out accounts without
+    /// mail, which hold no conversations.
+    async fn plugin_folder(
+        &self,
+        plugin: &PluginMailbox,
+        view: &View,
+        base: Listing,
+        from: usize,
+    ) -> Result<Listing, SyncError> {
+        let plugin_id = plugin.plugin_id.clone();
+        let folder_id = plugin.folder_id.clone();
+        let linked = plugin.linked_folder.clone();
+        let limit = view.limit.unwrap_or(PAGE);
+        // Both sources sort as a thread list does, so the first `end` rows
+        // of each hold the first `end` rows of the merge, one past the page.
+        // shortcut: each page re-reads the rows before it; switch to the keyset paging stored() uses past a few thousand rows.
+        let end = from.saturating_add(limit).saturating_add(1) as i64;
+        let (rows, total, open) = self
+            .db
+            .read(move |c| {
+                let mut by_key: HashMap<(AccountId, String), ThreadSummary> = HashMap::new();
+                if let Some(name) = linked.as_deref() {
+                    for row in threads::list_threads(c, &ThreadFilter::named(name), 0, end)? {
+                        by_key.insert((row.account_id, row.id.clone()), row);
+                    }
+                }
+                for item in plugins::list_items(c, &plugin_id, &folder_id, end)? {
+                    let Some(mut row) = threads::get_thread(c, item.account_id, &item.thread_id)?
+                    else {
+                        continue;
+                    };
+                    if !item.summary.is_empty() {
+                        row.snippet = if row.snippet.is_empty() {
+                            item.summary.clone()
+                        } else {
+                            format!("{} · {}", item.summary, row.snippet)
+                        };
+                    }
+                    by_key.insert((row.account_id, row.id.clone()), row);
+                }
+                let mut rows: Vec<ThreadSummary> = by_key.into_values().collect();
+                rows.sort_by(|a, b| {
+                    b.last_message_at
+                        .cmp(&a.last_message_at)
+                        .then_with(|| a.account_id.cmp(&b.account_id))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                // The header counts what the folder lists, finished items
+                // too; the unread figure counts what the badge does. Each
+                // reads every item, and a later page's header is not shown,
+                // so only the first page counts, as stored() does.
+                let linked = linked.as_deref();
+                let (total, open) = match from {
+                    0 => (
+                        plugins::count_folder(c, &plugin_id, &folder_id, linked, false)?,
+                        plugins::count_folder(c, &plugin_id, &folder_id, linked, true)?,
+                    ),
+                    _ => (0, 0),
+                };
+                Ok((rows, total, open))
+            })
+            .await?;
+        let more = rows.len() > from.saturating_add(limit);
+        let page: Vec<ThreadSummary> = rows.into_iter().skip(from).take(limit).collect();
+        let subtitle = if total > 0 {
+            fill_plural(
+                "{count} item",
+                "{count} items",
+                total as usize,
+                &[("count", &total.to_string())],
+            )
+        } else {
+            String::new()
+        };
+        Ok(Listing {
+            rows: page,
+            unread: open,
+            subtitle,
+            more,
+            ..base
+        })
     }
 
     /// Wakes the window when a background account count is ready or expires.
@@ -1377,6 +1824,13 @@ impl<A: Accounts> Mailboxes<A> {
                         }
                         Mailbox::Flag(color) => flagged.get(color).copied().unwrap_or(0),
                         Mailbox::Vips { emails, .. } => from_vips.unread(emails),
+                        Mailbox::Plugin(plugin) => plugins::count_folder(
+                            c,
+                            &plugin.plugin_id,
+                            &plugin.folder_id,
+                            plugin.linked_folder.as_deref(),
+                            true,
+                        )?,
                         _ => continue,
                     };
                     mailboxes.insert(mailbox, count);
@@ -1545,11 +1999,11 @@ impl<A: Accounts> Mailboxes<A> {
         scope: &Scope,
         view: &View,
         base: Listing,
-        Reading { from, stop }: Reading<'_>,
+        reading: Reading<'_>,
     ) -> Result<Listing, SyncError> {
         let targets = scope.searched(only);
         let queries = vec![query.clone(); targets.len()];
-        self.remote_queries(queries, targets, view, base, Reading { from, stop })
+        self.remote_queries(queries, targets, view, base, reading)
             .await
     }
 
@@ -1559,7 +2013,12 @@ impl<A: Accounts> Mailboxes<A> {
         targets: Vec<&Account>,
         view: &View,
         base: Listing,
-        Reading { from, stop }: Reading<'_>,
+        Reading {
+            from,
+            stop,
+            rank_for,
+            evidence,
+        }: Reading<'_>,
     ) -> Result<Listing, SyncError> {
         if targets.is_empty() {
             return Ok(base);
@@ -1592,12 +2051,19 @@ impl<A: Accounts> Mailboxes<A> {
         // Grouping messages into conversations can leave a page with fewer
         // rows than it fetched messages, so keep asking until the page the
         // reader wants has rows in it or Gmail has no more ids.
-        let mut wanted = (from + REMOTE_PAGE).min(limit);
-        let mut rows = Self::rows(&listing, view, limit);
-        while rows.len() <= from && !listing.complete(wanted) && !stop.stopped() {
+        let mut wanted = if rank_for.is_some() {
+            limit
+        } else {
+            (from + REMOTE_PAGE).min(limit)
+        };
+        let mut rows = Self::rows(&listing, view, limit, rank_for, evidence);
+        while (rows.len() <= from || rank_for.is_some())
+            && !listing.complete(wanted)
+            && !stop.stopped()
+        {
             self.fetch_page(&mut listing, &targets, limit, wanted, stop)
                 .await;
-            rows = Self::rows(&listing, view, limit);
+            rows = Self::rows(&listing, view, limit, rank_for, evidence);
             wanted = (wanted + REMOTE_PAGE).min(limit);
             if wanted >= limit && listing.complete(wanted) {
                 break;
@@ -1637,6 +2103,7 @@ impl<A: Accounts> Mailboxes<A> {
                 let sync = self.accounts.account(account.id);
                 async move {
                     let Some(sync) = sync else {
+                        page.listed = true;
                         return Ok((page, false));
                     };
                     let mut store_only = false;
@@ -1695,14 +2162,22 @@ impl<A: Accounts> Mailboxes<A> {
 
     /// The rows of a kept search, merged across its accounts and newest
     /// first.
-    fn rows(listing: &RemoteListing, view: &View, limit: usize) -> Vec<ThreadSummary> {
+    fn rows(
+        listing: &RemoteListing,
+        view: &View,
+        limit: usize,
+        rank_for: Option<&str>,
+        evidence: Option<&search::Evidence>,
+    ) -> Vec<ThreadSummary> {
         let hits: Vec<MessageMeta> = listing
             .pages
             .iter()
             .flat_map(|p| p.metas.iter().cloned())
             .collect();
-        let mut rows = summarize_search(hits, view.threading);
-        rows.truncate(limit);
+        let mut rows = search::ranked_rows(hits, view.threading, rank_for, evidence);
+        if rank_for.is_none() {
+            rows.truncate(limit);
+        }
         rows
     }
 

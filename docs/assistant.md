@@ -506,7 +506,14 @@ installed (`sudo apt install bubblewrap`). Inside the sandbox, the command:
 - cannot see your home folder, so it has no access to your mail, your
   keys, your settings or any of your files;
 - cannot reach the internet unless you turn on **Allow Network** for that
-  skill;
+  skill. With it, the command also reaches your local network and services
+  on this computer's TCP and UDP ports, can listen for connections, and can
+  read the names of this computer's sockets and connections under
+  `/proc/net`. It still cannot open a Unix socket or make a Unix socket
+  pair other than a stream or seqpacket one, so it cannot connect to the
+  display, a session bus or another program's Unix socket. Allow Network
+  works only on x86-64 and 64-bit ARM processors; on any other, a command
+  allowed the network does not run;
 - is stopped after 60 seconds, and the assistant reads at most 1 MB of
   what it prints.
 

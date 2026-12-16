@@ -1,12 +1,61 @@
 # Changelog
 
-Each release of Penguin Mail, newest first. GitHub shows the same text on
-the [releases page](https://github.com/c9dev/penguin-mail/releases).
+Each release of Mailbox, newest first, and before it the releases of
+Penguin Mail it carries on from. GitHub shows the same text on the
+[releases page](https://github.com/spencernorton/mailbox/releases).
 
-## Unreleased
+## 1.1.0 — 2026-12-16
+
+The first release of Mailbox, NorviTech's build of Penguin Mail 1.0.12.
+
+### New
+
+- Quick create, the popover a drag across empty time or N opens, sets up a whole event in three tabs. Details holds the date and times, all day, the repeat, the place, the account's own Teams or Meet call and notes. People adds guests and says, from their calendars on Microsoft 365, who is free, busy or tentative then, and offers the next time that suits everyone. Options holds Show As, the reminder, the time zone, Private, the color or category, and Attach File. More Details opens the event's own window on everything set there.
+- Events open in a window of their own beside the main window instead of a sheet over it, in two columns: the title, time, repeat, place, guests, notes and files on the left, and the calendar, Scheduling, reminders and every option on the right, one column when the window is narrow. On Microsoft 365, Scheduling draws the event's day for you and each guest from their calendars. Editing an event that already has a window brings that window forward.
+- Best times, under Scheduling, recommends the five best times for the meeting over the next two weeks: times everyone whose calendar answered is free, in your working hours (Preferences) and in each guest's own working hours and time zone. It prefers the day and time you picked, sooner days, times on the hour and away from lunch, and says when someone is only tentative. Use moves the event there.
+- Right-clicking a calendar event in Day, Week, Month, All-Day or Agenda view opens an Outlook-style context menu with Edit, Add Attendees, Respond (Accept, Tentative, Decline, Respond with Note and Propose New Time), Show As (Free, Tentative, Busy, Out of Office), Categorize or Color, Private, Duplicate, Email Attendees or Email Organizer, Forward, Copy Details, Join or Copy Meeting Link, and Delete or Cancel Meeting. The event popover header adds a More Options button for the same menu, and right-clicking an empty time slot or day cell offers New Event, Quick Add, New All-Day Event, Go to Today, Open Day View and Time Options.
+- The event editor replaces the Busy switch with a Show As picker (Free, Tentative, Busy and Out of Office on Microsoft 365 accounts), maps Microsoft 365 color categories to Outlook master categories on create and edit, adds a Delete or Remove button in its header bar, and supports Ctrl+E to edit and Ctrl+D to duplicate the focused event.
+- Company emails automatically populate sender pictures in the message list, open conversation headers, and contact cards using BIMI records and website icons cached locally by domain. Saved contact photos take precedence, personal mailbox domains keep initials, and Preferences → Appearance adds an Automatic Company Logos toggle.
+- The message list shows circular contact photos, company logos, or initials beside each sender. Preferences → Appearance offers a 34 px portrait column and a 24 px inline layout.
+- In the dark style, newsletters and other mail with its own colors now show in dark colors too. Text stays readable, links stay blue and brand colors keep their hue. Right-click a message and choose Show Original Colors to see it as the sender designed it, or set Dark Mail in Preferences → Appearance to keep every message on white.
+- Search ranks by relevance instead of date. It weighs where the words fall (subject, sender, recipients and the message text), what the mail means, and your calendar: searching for a trip finds the bookings, boarding passes and receipts from around the event, even when they never use the word you typed.
+- Search finds single words by meaning too, so "Hawaii" also finds the Honolulu flight check-in.
+- Search covers your whole Microsoft 365 mailbox, not only the last 30 days: older mail is indexed in the background, once, and a message's text stays searchable after its body is cleared from the cache.
+
+### Improved
+
+- Mailbox is now a package of its own, `mailbox`, published in NorviTech's APT repository. It replaces `penguin-mail` and keeps your accounts, mail and settings, and on its first start it moves the login item, the mail handler, a launcher of your own and the dock's launcher to its new ID, `com.norvitech.Mailbox`. The `mailbox` command starts it; `penguin-mail` still works.
+- Senders whose website your network's DNS filter blocks, such as Discord when AdGuard blocks it, now get their company logo from the public icon services instead of showing initials. Mailbox still never contacts the blocked site, and logos it gave up on before are looked up again once.
+- Search finds the words anywhere in recent Microsoft 365 mail you have not opened yet, not only in its first lines. The text is read in the background once.
+- Searching in the plural or the past tense finds the other forms too: "receipts" finds "receipt", "flights" finds "flight", and "cancelled" finds "canceled".
+- Searching for a name written with a hyphen or an apostrophe, such as T-Mobile, U-Haul or Lowe's, finds that name instead of every message that says "mobile" or "haul".
+- A search with a typo, such as "fidelty" or "reciept", finds the word your mail holds instead of nothing.
 
 ### Fixed
 
+- Sending mail over SMTP now uses lettre 0.11.26, which fixes command and header injection through line breaks, STARTTLS reply injection, and replies or names that could exhaust memory or stop the send. URL and JSON parsing take their own fixes for deeply nested input.
+- Quick create's Options tab is no wider than its other tabs, and an Outlook mailbox with many categories picks one from a list, each with a dot in its color, instead of a long row of swatches.
+- Double-clicking a calendar event in Day, Week, All-Day, Month or Agenda view reliably opens the event editor instead of stopping at the detail popover.
+- Company logos in sender pictures keep their lettering inside the circle and blend flat icon backgrounds into its edge.
+
+- Searching for a name or address puts matching senders and recipients first. Search operators keep their exact meaning.
+- Relaunching Mailbox from the desktop completes the launch notification when the window opens.
+- Calendars that share the default calendar's name show which one is the default and which is secondary.
+- On Gmail, archiving, muting or setting a reminder on a conversation in the Trash or Spam now takes it out of the Trash or Spam too. Before, it only disappeared from the list and stayed there, hidden, until Gmail deleted it.
+- A skill's scripts allowed the internet can no longer reach your desktop's display.
+- Undoing a calendar change with Ctrl+Z no longer closes the app, and closes the change's Undo notice too.
+- The calendar no longer closes when new events arrive while you are creating an event in the Day or Week view, dragging across empty time, or answering whether to move an event dropped from the all-day row. A drag across empty time carries on through new events arriving and opens quick create when you let go.
+- Event notes with a link or more than one line no longer show HTML tags to guests on Outlook, Microsoft 365, CalDAV and Fastmail calendars.
+- The event popover and editor no longer cut an address or a placeholder in angle brackets, such as `<TBD>`, out of notes written in another app, or garble a link with `&region=` in it.
+- Editing a new event before it reaches Google keeps the Google Meet call you asked for.
+- Mail a plugin moves into an account's folder leaves Gmail's Trash and Spam, and the label it was moved from, as mail you drop on that folder does, and Ctrl+Z takes the move back in every account while its notice shows.
+- A conversation Auto-Unsubscribe was still handling when the app quit no longer says Unsubscribing… for good: it shows as failed and can be dropped again.
+- A plugin folder keeps its rows, such as Auto-Unsubscribe's Unsubscribed, while the plugin itself archives or moves the mail. A row leaves, at once, only when you delete, archive or mark as spam its conversation in that folder, or move it into a folder or back to the Inbox. Doing so in another list while the folder is on screen, or to one message of a longer conversation, keeps it, and so does a label you add on Gmail.
+- Archive, Mute and Remind Me keep a conversation's row in Flagged, Muted, a flag colour, VIPs and Remind Me, which go on listing it. One you archive from Sent, a label or a smart folder on an account that files with labels, such as Gmail, comes back to that list once the server has the archive, and a list you open while mail is on its way shows that mail as soon as it gets there.
+- An unsubscribe page that stops responding no longer leaves Auto-Unsubscribe waiting or keeps a processor busy until you quit: it is left for you to open, or fails if it stopped after its button was pressed.
+- A plugin installed under another folder name starts turned off, with none of the settings saved for a plugin that had its id, once that plugin's switch or settings have changed in this version.
+- Plugin scripts get every setting their manifest declares, with its default when you left it alone.
+- With extra time zones shown, a dropped event settles straight into its slot instead of jumping sideways at the end.
 - Closing Customize Mailboxes releases its folder lists.
 - Smart mailboxes combining Gmail folders over IMAP include selected Trash and Junk messages and keep the newest matches when results are limited.
 - Renaming or moving IMAP folders preserves their Favorites, visibility and custom order, including nested folders.
@@ -18,10 +67,18 @@ the [releases page](https://github.com/c9dev/penguin-mail/releases).
 
 ### New
 
+- Reorder the calendar's additional time zone columns with the arrows in Time Options.
+- Click an empty spot in the Day or Week view's all-day row to open an all-day event for that date.
+- Calendar time zone columns show city names and UTC offsets. Give a reference time zone your own city label in Time Options.
+- Events show Join for Zoom, Microsoft Teams, Webex, GoTo Meeting, Jitsi Meet and Whereby links in their location or notes, as well as Google Meet, in the agenda, the event popover, reminders and mail invitations.
+- The event editor's Meeting row adds Google Meet on Google accounts, Microsoft Teams on Microsoft 365 accounts, or your personal meeting link from Preferences → Plugins → Meeting Links.
+- Plugins can offer meeting links with `[[meeting_providers]]` in `plugin.toml`.
+- Smart mailboxes can show one folder from every account, such as Newsletters. With no other conditions and All Accounts chosen, mail you drop on one moves into that folder in its own account, and mail you drag out of one leaves that folder.
+- On NorviTech OS, Penguin Mail runs under its own name, dev.norvi.PenguinMail, keeps the choices an upstream copy made, and updates through APT.
+- On NorviTech OS, Search by Meaning is on by default for searches written in natural language. The on-device model downloads once. The switch is in Reading preferences.
+- Right-click a contact in Compose or Search to copy their email address, including addresses found in older mail. Select a contact in Search to find mail in both directions.
 - Notifications can show a message preview with a choice of length, and macOS can show the subject in bold, when enabled in Preferences.
-
 - Smart mailboxes can hide unread counts, count downloaded messages, or count matching messages on supported servers in the background.
-
 - Choose which mailboxes and accounts appear in the sidebar, reorder them, and name mailboxes in Favorites.
 - Smart mailboxes can combine any chosen folders, such as Inbox and Sent from one account.
 - Paste an HTML signature, such as one with a table, a logo and colored lines, into Preferences: messages go out with it as designed, and its pictures travel inside the message.
@@ -32,18 +89,37 @@ the [releases page](https://github.com/c9dev/penguin-mail/releases).
 
 ### Improved
 
+- In Mailbox, an accent rail and a soft tint make unread messages easier to spot in the list.
+- Mailbox puts All Inboxes under Mailboxes and shows Favorites when there are favorites to display. Use a Mailboxes row's menu to move or hide it.
+- Time zone rows and columns glide into their new positions when reordered in the calendar.
+- The current-time line crosses the time zone rulers and today's column in Day and Week.
+- Calendar events show availability on their leading edge. Full out-of-office days have a flat tint in Day, Week and Month.
+- Restore hidden calendars from their account's settings in Preferences.
+- The event editor no longer offers Google Meet on Outlook.com, CalDAV and JMAP accounts, where it never added a link, once the account has started.
+- With GTK 4.22 or later, conversations you archive, delete or move leave the message list smoothly: the rows below glide up into their place while the one that left fades away. The last rows of the list, and more than a dozen at once, still go at once. The motion follows the desktop's animation and reduced motion settings.
+- Calendar events fade out when deleted, fade in when created or brought back with Undo, and glide to their new place when moved, resized or changed elsewhere, in the Day, Week and Month views. With animations turned off or reduced motion asked for, they change at once as before, as do more than eight coming or going at once, and a delete or create in a Month view showing "N more".
+- The message list no longer wakes the app four times a second to look for missing previews while nothing changes.
+- On NorviTech OS, Mailbox has a new blue wave icon and a white envelope outline in the top bar.
+- Microsoft 365 and Outlook.com accounts now pick up new mail much faster: 5-second open-window Inbox checks, 15-second tray checks (down from 15 minutes), 15-second folder-count probes for Exchange-rule-filed folders, single-call `$batch` multi-folder deltas, persistent followed custom folders across restarts, warm HTTP/2 pooling, and window-focus wake.
+- Added an extensible Plugin framework (Preferences → Plugins) supporting built-in plugins and external `plugin.toml` extensions, shipping with a unified cross-account **Auto-Unsubscribe** drop folder in the main sidebar. Plugin scripts run in a sandbox without your home folder, mail or keys, and reach the network (the internet, your local network and this computer's own services) only when the plugin asked to as you turned it on and only on x86-64 and 64-bit ARM processors, never your desktop's display; they need bubblewrap, so they do not run in the Flatpak, the snap or on macOS. Plugin menu items work in conversations opened in their own window too.
+- On NorviTech OS, the mailbox sidebar fills its pane and turns to glass when unfocused, the message list stays glass, and search stays in its header at every window width.
+- Remote images load by default on a new setup; existing image preferences stay in use.
+- On NorviTech OS, the app is called Mailbox: in the launcher, the first-run window, every sentence and the page the browser shows after sign-in.
+- On NorviTech OS, the window and the sidebar take the desktop's glass, so the blurred desktop shows through behind them while the reading pane stays solid.
 - Paste clipboard images into a draft with Paste or Cmd/Ctrl+V, and open attached files from their rows before sending.
-
 - Deleting a conversation from a smart mailbox asks before also moving matching sent messages to Trash, with a separate remember choice for each smart mailbox.
-
 - Customize Mailboxes separates sections into tabs and places available mailboxes beside editable, draggable Favorites.
-
 - On IMAP accounts, the messages of a conversation opened for the first time load faster.
 - An IMAP account counts unread mail only in the folders it shows, which takes far fewer trips to a server with hundreds of folders.
 - An account with hundreds of folders uses far less memory: on one with 800 folders, about 230 MB less.
 
 ### Fixed
 
+- On Microsoft 365 accounts, a purged or quarantined message whose immutable ID returns Exchange `ErrorAccessDenied` ("The store ID provided isn't an ID of an item") no longer stalls non-Inbox folder delta sync, and a failed slow-poll lookup retries all folders on the next poll.
+- On NorviTech OS, moving the window keeps the sidebar's solid or glass appearance stable, and conversation actions blend into the header without gray pills.
+- On NorviTech OS, the mailbox sidebar uses one theme color from its header to its bottom, and both column dividers use the same thin line.
+- Tab chooses the highlighted recipient suggestion instead of keeping a partial address.
+- Restarting the app returns to the last mailbox when it is still available.
 - On IMAP accounts, a check for new mail no longer skips a message for good when the app was also reading or changing mail on that account at the time, which left the Inbox badge counting unread mail the list did not show.
 - A picture a signature or Markdown body names by an address, such as a logo, now shows while you write and goes out with the message instead of vanishing.
 - Encrypting to someone whose key you do not have fails at once instead of waiting up to half a minute while gpg looks for a key online.

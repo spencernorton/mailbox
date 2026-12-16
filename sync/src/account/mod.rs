@@ -1,12 +1,14 @@
 //! Sync for one account: window loading, history replay, thread and body
 //! fetches, and triage. Each file adds methods to `AccountSync`.
 
+mod embed;
 mod fetch;
 mod held;
 mod history;
 mod labels;
 mod listed;
 mod muted;
+mod older;
 mod outbox;
 mod prefetch;
 mod receipts;
@@ -17,6 +19,7 @@ mod threads;
 mod trash;
 mod unread_inbox;
 mod window;
+mod words;
 mod writes;
 
 pub(crate) use outbox::message_id_header;
@@ -106,6 +109,11 @@ pub struct AccountSync {
     /// Set once this run has listed the account's mailboxes; see
     /// `list_mailboxes_once`.
     mailboxes_listed: std::sync::atomic::AtomicBool,
+    /// Stored messages whose text this run has already asked the server
+    /// for; see `recent_words_step`.
+    words_tried: Mutex<HashSet<String>>,
+    /// Set once the server said it cannot hand over messages' text.
+    words_unsupported: std::sync::atomic::AtomicBool,
 }
 
 /// How long a finished history replay speaks for the whole mailbox. The
@@ -140,6 +148,8 @@ impl AccountSync {
             mail_changes: tokio::sync::watch::Sender::new(0),
             window_followed: std::sync::atomic::AtomicBool::new(false),
             mailboxes_listed: std::sync::atomic::AtomicBool::new(false),
+            words_tried: Mutex::default(),
+            words_unsupported: std::sync::atomic::AtomicBool::new(false),
         }
     }
 

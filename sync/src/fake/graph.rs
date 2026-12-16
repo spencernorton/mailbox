@@ -119,6 +119,11 @@ pub struct GraphState {
     pub mail_log: Vec<Logged>,
     /// The ids of each metadata fetch, one entry a call.
     pub meta_fetches: Vec<Vec<String>>,
+    /// The ids of each request for messages' plain text.
+    pub text_fetches: Vec<Vec<String>>,
+    /// Messages whose plain text Graph answers with this status of their
+    /// own: a 400 refuses that message, a 503 is the server's trouble.
+    pub refused_texts: BTreeMap<String, u16>,
     /// The most messages one listing page holds, below what was asked, as
     /// Graph may answer a short page with a next link.
     pub listing_page: Option<usize>,
@@ -130,6 +135,14 @@ pub struct GraphState {
     pub sent: Vec<Vec<u8>>,
     pub uploads: HashMap<String, Upload>,
     pub calendars: Vec<GraphCalendar>,
+    /// What `getSchedule` answers for each address, by address in lower
+    /// case; an address not here answers that it is not found.
+    pub schedules: BTreeMap<String, Vec<mailrs_graph::ScheduleItem>>,
+    /// The working week `getSchedule` gives each address it answers for,
+    /// by address in lower case.
+    pub working_hours: BTreeMap<String, mailrs_graph::GraphWorkingHours>,
+    /// The addresses of each `getSchedule` call.
+    pub schedule_calls: Vec<Vec<String>>,
     /// Event id to its calendar and the event.
     pub events: BTreeMap<String, (String, GraphEvent)>,
     pub event_log: Vec<Logged>,
@@ -160,6 +173,8 @@ pub struct GraphState {
     pub seq: u64,
     pub next_id: u64,
     pub refused: HashMap<Area, GraphError>,
+    /// One-shot error returned by the next `messages()` batch lookup.
+    pub fail_next_messages: Option<GraphError>,
     pub granted: Option<Granted>,
 }
 
@@ -453,12 +468,34 @@ impl GraphApi for FakeGraph {
         page
     }
 
+    async fn message_deltas(
+        &self,
+        queries: &[mailrs_graph::DeltaQuery],
+    ) -> Answer<Vec<Answer<DeltaPage<Message>>>> {
+        let mut answers = Vec::with_capacity(queries.len());
+        for query in queries {
+            answers.push(
+                self.message_delta(
+                    &query.folder,
+                    query.link.as_deref(),
+                    query.received_since.as_deref(),
+                )
+                .await,
+            );
+        }
+        Ok(answers)
+    }
+
     async fn list_messages(&self, listing: &Listing, next: Option<&str>) -> Answer<Page<Message>> {
         self.with(|s| mail::list_messages(s, listing, next))
     }
 
     async fn messages(&self, ids: &[String]) -> Answer<Vec<Answer<Message>>> {
         self.with(|s| mail::messages(s, ids))
+    }
+
+    async fn texts(&self, ids: &[String]) -> Answer<Vec<Answer<String>>> {
+        self.with(|s| mail::texts(s, ids))
     }
 
     async fn raw(&self, id: &str, limit: usize) -> Answer<Vec<u8>> {
@@ -576,6 +613,15 @@ impl GraphApi for FakeGraph {
 
     async fn respond(&self, id: &str, response: Response, comment: Option<&str>) -> Answer<()> {
         self.with(|s| calendar::respond(s, id, response, comment))
+    }
+
+    async fn schedules(
+        &self,
+        addresses: &[String],
+        start: &str,
+        end: &str,
+    ) -> Answer<Vec<mailrs_graph::ScheduleInformation>> {
+        self.with(|s| calendar::schedules(s, addresses, start, end))
     }
 
     async fn calendar_view_of(

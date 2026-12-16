@@ -368,6 +368,15 @@ pub struct Found {
     pub located: HashMap<String, Location>,
 }
 
+/// One page of the mail older than the sync window, for the search index:
+/// each message's metadata and its words, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OlderMail {
+    pub mail: Vec<(MessageMeta, String)>,
+    /// The cursor for the next page; `None` after the last.
+    pub next: Option<String>,
+}
+
 /// One page of the sync window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Backfill {
@@ -746,8 +755,11 @@ impl AccountServices {
             out_of_office: features.out_of_office,
             focus_time: features.focus_time,
             declines: features.declines,
+            own_calls: features.own_calls,
+            free_busy: features.free_busy,
             masked_email: self.mail.masked_email(),
             label_colors: caps.labels && self.mail.label_colors(),
+            shared_mailbox: self.mail.is_shared_mailbox(),
         }
     }
 }
@@ -781,6 +793,11 @@ struct CalendarFeatures {
     /// the message that goes with each refusal. Graph's `showAs` keeps
     /// neither.
     declines: bool,
+    /// The call service the server makes a link with when an event asks.
+    own_calls: Option<OwnCalls>,
+    /// The server says when other people are free: Graph's
+    /// `getSchedule`. The other adapters have no such call.
+    free_busy: bool,
 }
 
 impl CalendarFeatures {
@@ -794,6 +811,8 @@ impl CalendarFeatures {
         out_of_office: false,
         focus_time: false,
         declines: false,
+        own_calls: None,
+        free_busy: false,
     };
     const MICROSOFT: CalendarFeatures = CalendarFeatures {
         event_files: false,
@@ -805,6 +824,8 @@ impl CalendarFeatures {
         out_of_office: true,
         focus_time: false,
         declines: false,
+        own_calls: None,
+        free_busy: true,
     };
     /// A personal Google account. [`CalendarFeatures::google`] adds what
     /// a Workspace one keeps.
@@ -818,6 +839,8 @@ impl CalendarFeatures {
         out_of_office: false,
         focus_time: false,
         declines: false,
+        own_calls: Some(OwnCalls::Meet),
+        free_busy: false,
     };
     /// JMAP Calendars: an event moves by its `calendarIds`, and a change
     /// can go without mailing anyone (`sendSchedulingMessages`). No files,
@@ -832,6 +855,8 @@ impl CalendarFeatures {
         out_of_office: false,
         focus_time: false,
         declines: false,
+        own_calls: None,
+        free_busy: false,
     };
 
     /// CalDAV keeps no files, moves an event by copying its resource, which
@@ -847,6 +872,8 @@ impl CalendarFeatures {
         out_of_office: false,
         focus_time: false,
         declines: false,
+        own_calls: None,
+        free_busy: false,
     };
 
     /// Google's calendar: a Workspace account keeps out of office and
@@ -860,6 +887,15 @@ impl CalendarFeatures {
         }
     }
 
+    /// Microsoft's calendar: an organization's Microsoft 365 makes Teams
+    /// calls, a personal Outlook.com account makes none.
+    fn microsoft(work: bool) -> CalendarFeatures {
+        CalendarFeatures {
+            own_calls: work.then_some(OwnCalls::Teams),
+            ..CalendarFeatures::MICROSOFT
+        }
+    }
+
     /// The match has no wildcard, so an adapter added to `AnyCalendar`
     /// has to say what it can do.
     fn of(calendar: Option<&AnyCalendar>) -> CalendarFeatures {
@@ -868,7 +904,7 @@ impl CalendarFeatures {
             Some(AnyCalendar::Google(google)) => CalendarFeatures::google(google.workspace()),
             // Graph holds no files for an event and keeps each event in
             // its calendar, but it lists, makes and changes calendars.
-            Some(AnyCalendar::Microsoft(_)) => CalendarFeatures::MICROSOFT,
+            Some(AnyCalendar::Microsoft(m)) => CalendarFeatures::microsoft(m.settings().work()),
             Some(AnyCalendar::Dav(_)) => CalendarFeatures::CALDAV,
             Some(AnyCalendar::Jmap(_)) => CalendarFeatures::JMAP,
         }
@@ -926,6 +962,14 @@ impl Withheld {
     }
 }
 
+/// The call service an account's own server makes a link with when an
+/// event asks (`Event::meet_request`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnCalls {
+    Meet,
+    Teams,
+}
+
 /// What one account can do, read once from its services: the mail
 /// capabilities the window shows or hides something for, and which of the
 /// optional services it has. The window and the assistant read this, not
@@ -980,10 +1024,18 @@ pub struct Offers {
     /// Out of office and focus time keep which meetings they decline and
     /// a message, so the editor offers both.
     pub declines: bool,
+    /// Meet on Google, Teams on Microsoft 365, none elsewhere.
+    pub own_calls: Option<OwnCalls>,
+    /// The server says when other people are free, so the event window
+    /// shows its Scheduling group.
+    pub free_busy: bool,
     /// The account makes masked addresses on its server, as Fastmail does.
     pub masked_email: bool,
     /// A label can take a colour. Gmail over IMAP keeps none.
     pub label_colors: bool,
+    /// A delegated Microsoft shared mailbox: mail only, carrying no calendar,
+    /// contacts, rules or automatic reply of its own.
+    pub shared_mailbox: bool,
 }
 
 impl Offers {
@@ -1013,8 +1065,14 @@ impl Offers {
         out_of_office: false,
         focus_time: false,
         declines: false,
+        // shortcut: a Microsoft 365 account that has not started yet shows Google Meet and gets Teams on save, carry OwnCalls in the queued request when people hit it.
+        own_calls: Some(OwnCalls::Meet),
+        // An account still starting asks nobody's calendar until it says
+        // its server answers.
+        free_busy: false,
         masked_email: false,
         label_colors: true,
+        shared_mailbox: false,
     };
 
     /// What the account lacks, in the order Preferences lists it.
@@ -1314,6 +1372,30 @@ pub trait MailBackend: Send + Sync + 'static {
         query: &SearchQuery,
         limit: usize,
     ) -> impl Future<Output = Result<Vec<RemoteRef>, BackendError>> + Send;
+
+    /// One page of the account's mail older than the last `days` days,
+    /// outside the Trash and the Junk, with each message's words, for the
+    /// search index. `Unsupported` where the server has no cheap way to
+    /// hand over words in pages, which leaves old mail to its own search.
+    fn older_mail(
+        &self,
+        _days: i64,
+        _cursor: Option<&str>,
+    ) -> impl Future<Output = Result<OlderMail, BackendError>> + Send {
+        async { Err(BackendError::Unsupported) }
+    }
+
+    /// Each message's body as plain text, for the search index, as
+    /// `(id, text)` for the messages the server still holds. `Unsupported`
+    /// where the server has no cheap way to hand over text for many
+    /// messages at once, which leaves a message's words to its preview
+    /// until its body is fetched.
+    fn texts_of(
+        &self,
+        _ids: &[String],
+    ) -> impl Future<Output = Result<Vec<(String, String)>, BackendError>> + Send {
+        async { Err(BackendError::Unsupported) }
+    }
 
     /// One page of an explicit server mailbox, outside the sync window.
     /// The cursor belongs only to this mailbox and becomes `StateLost`
@@ -1652,6 +1734,19 @@ pub trait CalendarService: Send + Sync + 'static {
         calendar: &str,
         edit: &model::list::ListEdit,
     ) -> impl Future<Output = Result<Option<model::Calendar>, BackendError>> + Send;
+
+    /// What each of `addresses`' calendars says about their time from
+    /// `from` to `to`, for the help with picking a time when the person
+    /// invites them, in the order asked. `Unsupported` where the provider
+    /// shares no one else's free/busy.
+    fn schedules(
+        &self,
+        _addresses: &[String],
+        _from: EpochMillis,
+        _to: EpochMillis,
+    ) -> impl Future<Output = Result<Vec<model::Schedule>, BackendError>> + Send {
+        async { Err(BackendError::Unsupported) }
+    }
 }
 
 /// The account's address book.

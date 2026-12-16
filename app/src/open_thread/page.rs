@@ -33,7 +33,7 @@ use mailrs_domain::{AccountId, MessageBody, MessageMeta};
 use super::{OpenThread, inline};
 use crate::quoted;
 use crate::render::{self, BodyState, Face, Head, MessageView, Receipt, Sanitized, TAIL, Theme};
-use crate::sanitize::sanitize_html;
+use crate::sanitize::Cleaning;
 use crate::translation::{Body, Prose};
 
 /// A message body after cleaning, with the body and the version of its
@@ -59,6 +59,9 @@ pub struct Cleaned {
     paints: bool,
     /// The quoted history at its end, which the page folds away.
     history: Option<Range<usize>>,
+    /// The copy adapted for a dark page, made only for a body that paints
+    /// its own colours: one that does not takes the page's colours anyway.
+    dark: Option<Adapted>,
     /// Cleaning this body failed. The copy stands for that, so the same
     /// body is not cleaned again, and the page falls back to its text.
     failed: bool,
@@ -75,6 +78,7 @@ impl Cleaned {
             remote: false,
             paints: false,
             history: None,
+            dark: None,
             failed: true,
         }
     }
@@ -85,6 +89,14 @@ impl Cleaned {
     }
 }
 
+/// A body's cleaned HTML with its colours moved for a dark page
+/// ([`crate::mail_colors`]), and where its quoted history lies in it.
+#[derive(Debug, Clone)]
+struct Adapted {
+    html: String,
+    history: Option<Range<usize>>,
+}
+
 /// Where the next cleaned copy's stamp comes from. Copies are made on
 /// worker threads.
 static STAMPS: AtomicU64 = AtomicU64::new(1);
@@ -92,16 +104,26 @@ static STAMPS: AtomicU64 = AtomicU64::new(1);
 /// Cleans `source`, pointing each picture it names by `cid:` at an
 /// address that starts with `pictures`. Slow on a long message.
 fn clean(source: &str, pictures: &str, of: Option<Arc<MessageBody>>, version: u32) -> Cleaned {
-    let html = sanitize_html(source, Some(pictures));
+    let cleaning = Cleaning::new(source, Some(pictures));
+    let html = cleaning.light();
     let lower = html.to_ascii_lowercase();
+    let paints = paints_itself(&lower);
+    let dark = paints.then(|| {
+        let html = cleaning.dark();
+        Adapted {
+            history: quoted::history_in_html(&html),
+            html,
+        }
+    });
     Cleaned {
         of,
         version,
         stamp: STAMPS.fetch_add(1, Ordering::Relaxed),
         remote: loads_remote(&lower),
-        paints: paints_itself(&lower),
+        paints,
         history: quoted::history_in_html(&html),
         html,
+        dark,
         failed: false,
     }
 }
@@ -343,6 +365,7 @@ impl OpenThread {
     /// inputs changed, which may be none. The answer assumes the caller
     /// puts it on screen.
     pub fn page(&mut self, theme: &Theme) -> Page {
+        self.adapting = theme.adapts_mail();
         let mut drawn = std::mem::take(&mut self.drawn);
         let head = HeadInputs {
             subject: self.subject.clone(),
@@ -508,7 +531,7 @@ impl OpenThread {
                         .and_then(|id| self.thumbnails.get(id))
                         .hash(&mut hasher);
                 }
-                let stamp = cleaned.map(|copy| copy.stamp);
+                let stamp = cleaned.map(|copy| (copy.stamp, self.adapts(&meta.id, copy)));
                 (Shows::Body(Arc::clone(body), stamp), hasher.finish())
             }
         };
@@ -584,10 +607,19 @@ impl OpenThread {
             body,
             expanded: self.expanded.contains(&meta.id),
             thumbnails: &self.thumbnails,
-            sanitized: cleaned.map(|cleaned| Sanitized {
-                html: &cleaned.html,
-                paints: cleaned.paints,
-                history: cleaned.history.clone(),
+            sanitized: cleaned.map(|cleaned| match cleaned.dark.as_ref() {
+                Some(dark) if self.adapts(&meta.id, cleaned) => Sanitized {
+                    html: &dark.html,
+                    paints: true,
+                    adapted: true,
+                    history: dark.history.clone(),
+                },
+                _ => Sanitized {
+                    html: &cleaned.html,
+                    paints: cleaned.paints,
+                    adapted: false,
+                    history: cleaned.history.clone(),
+                },
             }),
             event_slot: self.invitation_at.as_deref() == Some(meta.id.as_str()),
             receipt: self.receipt_view(meta),
@@ -609,6 +641,30 @@ impl OpenThread {
             None => Prose::read(Body::Text(body.text.as_deref().unwrap_or(""))),
         };
         Some((meta.id.clone(), prose))
+    }
+
+    /// Whether the page draws this message's copy adapted for the dark:
+    /// the page adapts mail, the body has such a copy, and the reader has
+    /// not asked for this message's own colours.
+    fn adapts(&self, id: &str, copy: &Cleaned) -> bool {
+        self.adapting && copy.dark.is_some() && !self.original_colors.contains(id)
+    }
+
+    /// Whether the message is drawn adapted for the dark, or `None` when
+    /// there is nothing to switch: the page is light, the reader turned
+    /// adapting off, or the body takes the page's colours anyway. The
+    /// message's menu offers the other way to see it.
+    pub fn adapted_colors(&self, id: &str) -> Option<bool> {
+        let copy = self.cleaned_of(id).filter(|copy| !copy.failed)?;
+        (self.adapting && copy.dark.is_some()).then(|| !self.original_colors.contains(id))
+    }
+
+    /// Shows the message in the colours its sender chose, or adapted for
+    /// the dark again. The next [`Self::page`] patches its article.
+    pub fn toggle_original_colors(&mut self, id: &str) {
+        if !self.original_colors.remove(id) {
+            self.original_colors.insert(id.to_string());
+        }
     }
 
     /// Whether a body the page drew loads anything from the web.
@@ -753,8 +809,9 @@ enum Shows {
     Loading,
     Failed(String),
     Unreadable,
-    /// A body and the stamp of the cleaned copy drawn for it.
-    Body(Arc<MessageBody>, Option<u64>),
+    /// A body, the stamp of the cleaned copy drawn for it, and whether
+    /// the page draws that copy adapted for the dark.
+    Body(Arc<MessageBody>, Option<(u64, bool)>),
 }
 
 impl PartialEq for Shows {
@@ -821,6 +878,7 @@ mod tests {
             summarize: false,
             colors: None,
             font: String::new(),
+            adapt_mail: true,
         }
     }
 
@@ -1019,6 +1077,51 @@ mod tests {
                 .zip(&dark.articles)
                 .all(|(a, b)| Rc::ptr_eq(&a.html, &b.html))
         );
+    }
+
+    fn dark() -> Theme {
+        Theme {
+            dark: true,
+            ..theme()
+        }
+    }
+
+    /// On a dark page a newsletter's own colours move for the dark paper,
+    /// and the reader can see one message as its sender drew it.
+    #[test]
+    fn a_dark_page_adapts_colourful_mail_and_one_message_can_keep_its_own() {
+        let mut open = thread("<table bgcolor=\"#ffffff\"><tr><td style=\"color:#222\">Sale</td></tr></table>");
+        let page = whole(open.page(&dark()));
+        assert!(page.contains("body html adapted"), "{page}");
+        assert!(!page.contains("bgcolor=\"#ffffff\""), "{page}");
+        assert!(page.contains(crate::mail_colors::paper()), "{page}");
+        assert_eq!(open.adapted_colors("m1"), Some(true));
+        open.toggle_original_colors("m1");
+        assert_eq!(open.adapted_colors("m1"), Some(false));
+        let Page::Patch(patch) = open.page(&dark()) else {
+            panic!("one message changing its colours patches its article");
+        };
+        assert_eq!(patch.len(), 1);
+        assert!(patch[0].html.contains("bgcolor=\"#ffffff\""), "{:?}", patch[0]);
+        assert!(!patch[0].html.contains("adapted"), "{:?}", patch[0]);
+        // A light page, or the preference off, leaves nothing to switch.
+        open.page(&theme());
+        assert_eq!(open.adapted_colors("m1"), None);
+        open.page(&Theme {
+            adapt_mail: false,
+            ..dark()
+        });
+        assert_eq!(open.adapted_colors("m1"), None);
+    }
+
+    /// Mail that names no colours takes the page's own and has no
+    /// adapted copy to switch to.
+    #[test]
+    fn plain_mail_has_nothing_to_adapt() {
+        let mut open = thread("<p>Monday works.</p>");
+        let page = whole(open.page(&dark()));
+        assert!(page.contains("body html plain"), "{page}");
+        assert_eq!(open.adapted_colors("m1"), None);
     }
 
     #[test]
@@ -1432,6 +1535,7 @@ mod measure {
             summarize: false,
             colors: None,
             font: String::new(),
+            adapt_mail: true,
         };
         let mut open = long_thread();
         let first = Instant::now();

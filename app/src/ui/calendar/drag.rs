@@ -149,6 +149,82 @@ pub fn opens_editor(n_press: i32) -> bool {
     n_press == 2
 }
 
+/// Tracks consecutive primary clicks on an event widget so double-clicking
+/// opens the editor reliably even when GTK's own `GtkButton` or `ListView`
+/// click gesture claims the first press and resets a capture-phase
+/// `GestureClick`'s `n_press` counter back to `1`.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct DoubleClick {
+    state: TapState,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+enum TapState {
+    #[default]
+    Idle,
+    First {
+        at: i64,
+        x: f64,
+        y: f64,
+    },
+    Fired {
+        at: i64,
+    },
+}
+
+impl DoubleClick {
+    /// Clears any remembered click, as when a recycled list row binds a
+    /// different occurrence.
+    pub fn reset(&mut self) {
+        self.state = TapState::Idle;
+    }
+
+    /// Records a primary press at monotonic timestamp `at_ms` and widget
+    /// coordinates `(x, y)` and returns `true` when it completes a double
+    /// click within `max_time_ms` and `max_distance` pixels. A third press
+    /// inside the same window returns `false`.
+    pub fn press(
+        &mut self,
+        n_press: i32,
+        at_ms: i64,
+        x: f64,
+        y: f64,
+        max_time_ms: i64,
+        max_distance: f64,
+    ) -> bool {
+        if n_press >= 3 {
+            self.state = TapState::Fired { at: at_ms };
+            return false;
+        }
+        if opens_editor(n_press) {
+            self.state = TapState::Fired { at: at_ms };
+            return true;
+        }
+        match self.state {
+            TapState::First {
+                at,
+                x: prev_x,
+                y: prev_y,
+            } if at_ms >= at
+                && at_ms - at <= max_time_ms
+                && (x - prev_x).abs() <= max_distance
+                && (y - prev_y).abs() <= max_distance =>
+            {
+                self.state = TapState::Fired { at: at_ms };
+                true
+            }
+            TapState::Fired { at } if at_ms >= at && at_ms - at <= max_time_ms => {
+                self.state = TapState::Fired { at: at_ms };
+                false
+            }
+            _ => {
+                self.state = TapState::First { at: at_ms, x, y };
+                false
+            }
+        }
+    }
+}
+
 /// Half an hour long.
 const HALF_HOUR: EpochMillis = 30 * 60_000;
 
@@ -609,6 +685,49 @@ mod tests {
         );
         assert!(opens_editor(2));
         assert!(!opens_editor(3), "a third press opens nothing more");
+    }
+
+    #[test]
+    fn consecutive_fast_presses_trigger_double_click_even_when_n_press_resets() {
+        let mut dc = DoubleClick::default();
+        assert!(!dc.press(1, 1_000, 20.0, 12.0, 400, 5.0));
+        assert!(
+            dc.press(1, 1_180, 22.0, 14.0, 400, 5.0),
+            "second press within time and distance triggers even with n_press == 1"
+        );
+        assert!(
+            !dc.press(1, 1_320, 22.0, 14.0, 400, 5.0),
+            "triple click inside the same window does not re-trigger"
+        );
+        // After the double-click window passes, a fresh pair works again.
+        assert!(!dc.press(1, 2_000, 22.0, 14.0, 400, 5.0));
+        assert!(dc.press(1, 2_150, 22.0, 14.0, 400, 5.0));
+    }
+
+    #[test]
+    fn slow_or_distant_presses_do_not_trigger_double_click() {
+        let mut dc = DoubleClick::default();
+        assert!(!dc.press(1, 1_000, 20.0, 12.0, 400, 5.0));
+        assert!(
+            !dc.press(1, 1_450, 20.0, 12.0, 400, 5.0),
+            "past double-click time starts a new first press"
+        );
+        assert!(
+            !dc.press(1, 1_550, 30.0, 12.0, 400, 5.0),
+            "past double-click distance starts a new first press"
+        );
+        assert!(
+            dc.press(1, 1_650, 31.0, 13.0, 400, 5.0),
+            "a follow-up near that press completes a double click"
+        );
+    }
+
+    #[test]
+    fn double_click_reset_drops_pending_first_press() {
+        let mut dc = DoubleClick::default();
+        assert!(!dc.press(1, 1_000, 10.0, 10.0, 400, 5.0));
+        dc.reset();
+        assert!(!dc.press(1, 1_100, 10.0, 10.0, 400, 5.0));
     }
 
     #[test]

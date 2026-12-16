@@ -1,0 +1,18 @@
+Mailbox
+Copyright (c) 2026 Spencer Norton
+Licensed under the GNU General Public License v3.0 or later (LICENSE).
+
+This product is a fork and continuation of Penguin Mail:
+  Upstream: https://github.com/c9dev/penguin-mail
+  Baseline commit: 0369777 (2026-11-16)
+  Original authors: the Penguin Mail contributors
+  Licence: GNU General Public License v3.0 or later
+
+Third-party components and licences:
+
+1. ksni (vendored under vendor/ksni)
+   Source: https://github.com/iovxw/ksni
+   Licence: The Unlicense
+
+2. The Rust crates listed in Cargo.lock, under their own licences
+   (MIT, Apache-2.0, BSD or similar; deny.toml lists the accepted ones).

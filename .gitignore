@@ -29,3 +29,14 @@ CLAUDE.local.md
 packaging/flatpak/local-signin-test.yml
 # scripts/package-debian.sh
 dist-debian/
+# The Debian package, built with dpkg-buildpackage from debian/
+dist-norvi/
+
+# What dpkg-buildpackage leaves in debian/.
+/debian/.debhelper/
+/debian/mailbox/
+/debian/files
+/debian/*.substvars
+/debian/*.debhelper
+/debian/*.debhelper.log
+/debian/debhelper-build-stamp

@@ -79,6 +79,31 @@ impl SidebarLayout {
             by_default
         }
     }
+
+    /// Moves among `rows` while retaining the slots of hidden mailboxes
+    /// and of folders whose plugin is currently unavailable.
+    pub fn move_mailbox(
+        &mut self,
+        key: &str,
+        step: isize,
+        known: &[String],
+        mut rows: Vec<String>,
+    ) -> bool {
+        let Some(from) = rows.iter().position(|row| row == key) else {
+            return false;
+        };
+        let Some(to) = from.checked_add_signed(step).filter(|&to| to < rows.len()) else {
+            return false;
+        };
+        for key in known {
+            if !self.mailboxes.contains(key) {
+                self.mailboxes.push(key.clone());
+            }
+        }
+        rows.swap(from, to);
+        self.mailboxes = reorder_siblings(std::mem::take(&mut self.mailboxes), &rows);
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +134,36 @@ pub(crate) fn reorder_siblings(mut ids: Vec<String>, siblings: &[String]) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_visible_mailboxes_leaves_hidden_and_unavailable_slots_in_place() {
+        let keys = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let mut layout = SidebarLayout {
+            mailboxes: keys(&["all:inbox", "plugin:offline:folder", "all:drafts"]),
+            hidden: keys(&["all:drafts"]),
+            ..SidebarLayout::default()
+        };
+        let known = keys(&["all:inbox", "all:drafts", "all:sent", "all:Archive"]);
+        let visible = keys(&["all:inbox", "all:sent", "all:Archive"]);
+        assert!(!layout.move_mailbox("all:inbox", -1, &known, visible.clone()));
+        assert!(layout.move_mailbox("all:inbox", 1, &known, visible));
+        assert_eq!(
+            layout.mailboxes,
+            [
+                "all:sent",
+                "plugin:offline:folder",
+                "all:drafts",
+                "all:inbox",
+                "all:Archive"
+            ]
+        );
+        assert!(!layout.visible("all:drafts", true));
+    }
 
     #[test]
     fn renamed_descendants_keep_favorites_visibility_and_sibling_order() {

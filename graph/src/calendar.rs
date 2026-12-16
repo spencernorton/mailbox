@@ -10,6 +10,62 @@ use crate::mail::with_query;
 use crate::model::{DateTimeZone, EmailAddress, ItemBody, Recipient, Removed, default_if_null};
 
 const UTC: &str = "outlook.timezone=\"UTC\"";
+
+/// The most addresses one `getSchedule` call asks about.
+pub const SCHEDULES_PER_CALL: usize = 20;
+
+/// One person's answer from `getSchedule`: the items on their calendar
+/// over the span, or the error that says why there are none.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ScheduleInformation {
+    pub schedule_id: String,
+    pub schedule_items: Vec<ScheduleItem>,
+    pub error: Option<FreeBusyError>,
+    /// The days and hours the person works, from their mailbox settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub working_hours: Option<GraphWorkingHours>,
+}
+
+/// When someone works, as `getSchedule` says: the weekdays in lower
+/// case (`monday`), the stretch of each as `HH:MM:SS.fffffff`, and the
+/// zone those times are in, by its Windows name (`Pacific Standard
+/// Time`), an IANA name, or `Customized Time Zone`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GraphWorkingHours {
+    pub days_of_week: Vec<String>,
+    pub start_time: String,
+    pub end_time: String,
+    pub time_zone: Option<GraphTimeZone>,
+}
+
+/// A zone by name. A custom zone carries offsets too, which nothing here
+/// reads.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GraphTimeZone {
+    pub name: String,
+}
+
+/// A stretch of someone's calendar: `status` is `free`, `tentative`,
+/// `busy`, `oof`, `workingElsewhere` or `unknown`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ScheduleItem {
+    pub status: String,
+    pub start: DateTimeZone,
+    pub end: DateTimeZone,
+}
+
+/// Why `getSchedule` gave no items for someone, such as an address
+/// outside the organization.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FreeBusyError {
+    pub message: String,
+    pub response_code: String,
+}
 const PAGE_PREFER: &str = "odata.maxpagesize=50";
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -148,6 +204,10 @@ pub struct GraphEvent {
     /// On a series master, the occurrences taken out of it, as Graph names
     /// them: `OID.<master id>.<YYYY-MM-DD>`.
     pub cancelled_occurrences: Vec<String>,
+    /// Outlook category display names assigned to the event; colours live on
+    /// `/me/outlook/masterCategories`.
+    #[serde(deserialize_with = "default_if_null")]
+    pub categories: Vec<String>,
     #[serde(rename = "@removed")]
     pub removed: Option<Removed>,
 }
@@ -390,6 +450,32 @@ impl Graph {
             &[UTC],
         )
         .await
+    }
+
+    /// The free/busy of each of `addresses` from `start` to `end`, both
+    /// local times in UTC (`2026-12-15T00:00:00`), as `getSchedule`
+    /// answers it, at most [`SCHEDULES_PER_CALL`] a call.
+    pub async fn schedules(
+        &self,
+        addresses: &[String],
+        start: &str,
+        end: &str,
+    ) -> Result<Vec<ScheduleInformation>, GraphError> {
+        let body = json!({
+            "schedules": addresses,
+            "startTime": { "dateTime": start, "timeZone": "UTC" },
+            "endTime": { "dateTime": end, "timeZone": "UTC" },
+            "availabilityViewInterval": 15,
+        });
+        let page: Option<Page<ScheduleInformation>> = self
+            .send(
+                Method::Post,
+                "me/calendar/getSchedule",
+                Some(&body),
+                &[("Prefer", UTC)],
+            )
+            .await?;
+        Ok(page.map(|p| p.value).unwrap_or_default())
     }
 
     /// A calendar named `name`, in the Outlook color nearest `hex`.

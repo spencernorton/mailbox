@@ -56,10 +56,11 @@ pub fn stylesheet(colours: &[String]) -> String {
         let _ = write!(
             css,
             ".{class} {{ --cal-colour: #{hex}; }}\n\
+             .app-dark .{class} {{ --cal-colour: oklab(from #{hex} max(l, 0.58) a b); }}\n\
              .event-block.{class}:not(.unanswered) {{ background-color: color-mix(in srgb, #{hex} 14%, var(--view-bg-color)); }}\n\
              .event-block.{class}:not(.unanswered):hover {{ background-color: color-mix(in srgb, #{hex} 22%, var(--view-bg-color)); }}\n\
-             .app-dark .event-block.{class}:not(.unanswered) {{ background-color: color-mix(in srgb, #{hex} 24%, var(--view-bg-color)); }}\n\
-             .app-dark .event-block.{class}:not(.unanswered):hover {{ background-color: color-mix(in srgb, #{hex} 32%, var(--view-bg-color)); }}\n"
+             .app-dark .event-block.{class}:not(.unanswered) {{ background-color: color-mix(in srgb, var(--cal-colour) 24%, var(--view-bg-color)); }}\n\
+             .app-dark .event-block.{class}:not(.unanswered):hover {{ background-color: color-mix(in srgb, var(--cal-colour) 32%, var(--view-bg-color)); }}\n"
         );
     }
     css
@@ -104,11 +105,18 @@ mod tests {
     }
 
     #[test]
+    fn dark_mode_lifts_low_lightness_category_colours() {
+        let css = stylesheet(&["#004e8c".into()]);
+        assert!(css.contains(".app-dark .cal-004e8c { --cal-colour: oklab(from #004e8c max(l, 0.58) a b); }"));
+        assert!(css.contains("color-mix(in srgb, var(--cal-colour) 24%, var(--view-bg-color))"));
+    }
+
+    #[test]
     fn the_same_colour_twice_writes_one_rule_set() {
-        let css = stylesheet(&["#3584e4".into(), "#3584E4".into()]);
+        let once = stylesheet(&["#3584e4".into()]);
+        let twice = stylesheet(&["#3584e4".into(), "#3584E4".into()]);
         assert_eq!(
-            css.matches("--cal-colour").count(),
-            1,
+            twice, once,
             "one colour is one rule set, however many events share it"
         );
     }

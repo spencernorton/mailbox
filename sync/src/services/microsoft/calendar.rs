@@ -48,10 +48,11 @@ const MONTH: i64 = 30 * DAY;
 /// cannot grow it without bound.
 const MOST_SERIES: usize = 500;
 /// The shape of the sync token this build writes. Builds before 1 stored
-/// exceptions without the start they replace; a token of an older shape
-/// answers `StateLost`, so the copy reads the calendar whole once and
-/// rewrites each exception.
-const TOKEN_SHAPE: u32 = 1;
+/// exceptions without the start they replace, and builds before 2 left
+/// Outlook category colours off events. Builds before 3 read tentative
+/// availability as confirmed. Older tokens answer `StateLost`, so the
+/// copy reads the calendar whole once and refreshes every event row.
+const TOKEN_SHAPE: u32 = 3;
 
 /// Where a read of the calendar stands, kept in the sync token and the
 /// page token. Nothing outside this file reads either.
@@ -77,6 +78,86 @@ fn millis(at: &DateTimeZone) -> Option<i64> {
     let zone = zones::zone_named(&at.time_zone).unwrap_or(chrono_tz::UTC);
     let instant = zone.from_local_datetime(&naive).earliest()?;
     Some(instant.with_timezone(&Utc).timestamp_millis())
+}
+
+/// An instant as `getSchedule` takes one: a local time in UTC, with no
+/// offset of its own.
+fn utc_local(at: EpochMillis) -> String {
+    DateTime::<Utc>::from_timestamp_millis(at)
+        .unwrap_or_default()
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string()
+}
+
+/// The taken stretches of one `getSchedule` answer, or `None` when the
+/// server would not say, as for an address outside the organization.
+/// Free time, and working elsewhere, which leaves the person available,
+/// are not taken.
+fn busy_of(answer: &mailrs_graph::ScheduleInformation) -> Option<Vec<model::BusySpan>> {
+    if answer.error.is_some() {
+        return None;
+    }
+    Some(
+        answer
+            .schedule_items
+            .iter()
+            .filter_map(|item| {
+                let kind = match item.status.as_str() {
+                    "tentative" => model::BusyKind::Tentative,
+                    "busy" => model::BusyKind::Busy,
+                    "oof" => model::BusyKind::Away,
+                    _ => return None,
+                };
+                Some(model::BusySpan {
+                    start: millis(&item.start)?,
+                    end: millis(&item.end)?,
+                    kind,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Someone's working week from `getSchedule`, or `None` when it names
+/// no day, no readable stretch, or a zone without an IANA name, such as
+/// a customized one. An end at or before the start, as `00:00:00`, runs
+/// to midnight.
+fn hours_of(working: &mailrs_graph::GraphWorkingHours) -> Option<model::TheirHours> {
+    const DAYS: [&str; 7] = [
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    ];
+    let mut days = [false; 7];
+    for day in &working.days_of_week {
+        let at = DAYS.iter().position(|d| d.eq_ignore_ascii_case(day.trim()))?;
+        days[at] = true;
+    }
+    if !days.contains(&true) {
+        return None;
+    }
+    let minutes = |text: &str| -> Option<u16> {
+        let mut parts = text.trim().split(':');
+        let hour: u16 = parts.next()?.parse().ok()?;
+        let minute: u16 = parts.next()?.parse().ok()?;
+        (hour < 24 && minute < 60).then_some(hour * 60 + minute)
+    };
+    let start = minutes(&working.start_time)?;
+    let end = minutes(&working.end_time)?;
+    let end = if end <= start { 24 * 60 } else { end };
+    let zone = zones::zone_named(&working.time_zone.as_ref()?.name)?;
+    Some(model::TheirHours {
+        hours: model::hours::WorkingHours {
+            start_minutes: start,
+            end_minutes: end,
+            days,
+        },
+        zone: zone.name().to_string(),
+    })
 }
 
 fn iso(at: i64) -> String {
@@ -173,12 +254,50 @@ fn color_of(calendar: &GraphCalendar) -> String {
         .to_string()
 }
 
-fn calendar_of(c: &GraphCalendar) -> model::Calendar {
+/// Display name for a Graph calendar. Shared calendars from another mailbox
+/// often arrive named "Calendar", colliding with the account's own primary
+/// calendar; disambiguate those with the calendar's owner.
+fn calendar_name(c: &GraphCalendar, me: &str) -> String {
+    let name = c.name.trim();
+    if c.is_default_calendar {
+        return name.to_string();
+    }
+    let Some(owner) = &c.owner else {
+        return name.to_string();
+    };
+    let owner_addr = owner.address.as_deref().map(str::trim).unwrap_or("");
+    let owner_name = owner.name.as_deref().map(str::trim).unwrap_or("");
+    if owner_addr.is_empty() || owner_addr.eq_ignore_ascii_case(me) {
+        return name.to_string();
+    }
+    let label = if !owner_name.is_empty() {
+        owner_name
+    } else {
+        owner_addr
+    };
+    if name.is_empty() || name.eq_ignore_ascii_case("calendar") {
+        label.to_string()
+    } else if name.to_lowercase().contains(&label.to_lowercase()) {
+        name.to_string()
+    } else {
+        format!("{name} ({label})")
+    }
+}
+
+fn owner_matches(c: &GraphCalendar, me: &str) -> bool {
+    c.owner
+        .as_ref()
+        .and_then(|owner| owner.address.as_deref())
+        .map(str::trim)
+        .is_some_and(|addr| !addr.is_empty() && addr.eq_ignore_ascii_case(me))
+}
+
+fn calendar_of(c: &GraphCalendar, me: &str) -> model::Calendar {
     model::Calendar {
         id: c.id.clone(),
-        name: c.name.clone(),
+        name: calendar_name(c, me),
         color: color_of(c),
-        access: match (c.can_edit, c.is_default_calendar) {
+        access: match (c.can_edit, c.is_default_calendar || owner_matches(c, me)) {
             (true, true) => Access::Owner,
             (true, false) => Access::Writer,
             _ => Access::Reader,
@@ -333,12 +452,12 @@ impl<G: GraphApi> Microsoft<G> {
                 .map(|l| l.display_name.clone())
                 .unwrap_or_default(),
             description: description_of(e),
-            color: None,
+            color: self.category_color(&e.categories),
             busy: e.show_as.as_deref() != Some("free"),
-            status: if e.is_cancelled {
-                Status::Cancelled
-            } else {
-                Status::Confirmed
+            status: match (e.is_cancelled, e.show_as.as_deref()) {
+                (true, _) => Status::Cancelled,
+                (false, Some("tentative")) => Status::Tentative,
+                _ => Status::Confirmed,
             },
             private: matches!(e.sensitivity.as_deref(), Some("private" | "confidential")),
             guests: e
@@ -414,17 +533,24 @@ impl<G: GraphApi> Microsoft<G> {
             .filter(|g| !g.organizer && !g.me && !g.email.eq_ignore_ascii_case(&me))
             .map(|g| json!({ "emailAddress": { "address": g.email, "name": g.name }, "type": "required" }))
             .collect();
+        // Notes typed here are HTML once they hold a link or a second line;
+        // sent as text, guests would read the tags.
+        let kind = match mailrs_mime::notes::is_typed_html(&event.description) {
+            true => "html",
+            false => "text",
+        };
         let mut body = json!({
             "subject": event.title,
-            "body": { "contentType": "text", "content": event.description },
+            "body": { "contentType": kind, "content": event.description },
             "start": { "dateTime": local(event.start), "timeZone": name },
             "end": { "dateTime": local(event.end), "timeZone": name },
             "isAllDay": event.all_day,
             "location": { "displayName": event.place },
-            "showAs": match (&event.kind, event.busy) {
-                (Kind::OutOfOffice(_), true) => "oof",
-                (_, true) => "busy",
-                (_, false) => "free",
+            "showAs": match (event.busy, &event.kind, event.status) {
+                (false, _, _) => "free",
+                (true, Kind::OutOfOffice(_), _) => "oof",
+                (true, _, Status::Tentative) => "tentative",
+                _ => "busy",
             },
             "sensitivity": if event.private { "private" } else { "normal" },
             "attendees": attendees,
@@ -453,10 +579,73 @@ impl<G: GraphApi> Microsoft<G> {
                 None => {}
             }
         }
+        // Teams makes the link and appends its join block to the body.
+        // Graph cannot undo it.
+        // shortcut: a tenant with Teams scheduling off saves the event without a link (put_event logs a warning), read the calendar's allowedOnlineMeetingProviders when people hit it.
+        if event.meet_request.is_some() && self.settings().work() {
+            body["isOnlineMeeting"] = json!(true);
+            body["onlineMeetingProvider"] = json!("teamsForBusiness");
+        }
         if create {
             body["transactionId"] = json!(event.id);
+            if let Some(name) = event
+                .color
+                .as_deref()
+                .and_then(|hex| self.category_name_for_color(hex))
+            {
+                body["categories"] = json!([name]);
+            }
         }
         Ok(body)
+    }
+
+    /// Writes `"categories"` into an update PATCH only when the event's
+    /// chosen colour changed relative to what Graph currently holds, so
+    /// unrelated edits preserve multi-category assignments.
+    fn apply_categories(&self, body: &mut Value, event: &model::Event, current: &GraphEvent) {
+        let Some(map) = body.as_object_mut() else {
+            return;
+        };
+        let held = self.category_color(&current.categories);
+        let same = match (event.color.as_deref(), held.as_deref()) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        match event.color.as_deref() {
+            None => {
+                map.insert("categories".into(), json!([]));
+            }
+            Some(hex) => {
+                if let Some(name) = self.category_name_for_color(hex) {
+                    map.insert("categories".into(), json!([name]));
+                }
+            }
+        }
+    }
+
+    /// Attendee-only PATCH body for an event someone else organizes: only
+    /// personal availability (`showAs`), reminders, and Outlook category.
+    fn own_body_of(&self, event: &model::Event, current: &GraphEvent) -> Value {
+        let mut body = json!({
+            "showAs": match (event.busy, &event.kind, event.status) {
+                (false, _, _) => "free",
+                (true, Kind::OutOfOffice(_), _) => "oof",
+                (true, _, Status::Tentative) => "tentative",
+                _ => "busy",
+            },
+        });
+        if let Some(reminders) = &event.reminders {
+            body["isReminderOn"] = json!(!reminders.is_empty());
+            if let Some(first) = reminders.first() {
+                body["reminderMinutesBeforeStart"] = json!(first.minutes);
+            }
+        }
+        self.apply_categories(&mut body, event, current);
+        body
     }
 
     /// The event with iCalendar UID `uid` and the calendar that holds it,
@@ -495,6 +684,27 @@ impl<G: GraphApi> Microsoft<G> {
 
     fn service(&self, err: GraphError) -> BackendError {
         self.service_error(Service::Calendar, err)
+    }
+
+    /// Reads the mailbox's Outlook master categories so calendar events carry
+    /// their category colours. A missing or refused settings scope leaves the
+    /// calendar working with each calendar's own colour.
+    async fn refresh_category_colors(&self) {
+        match self.graph().categories().await {
+            Ok(categories) => self.remember_category_colors(&categories),
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "could not read Outlook master categories for calendar colours"
+                );
+            }
+        }
+    }
+
+    async fn ensure_category_colors(&self) {
+        if !self.known().categories_loaded {
+            self.refresh_category_colors().await;
+        }
     }
 
     /// Graph's instance of series `series` that started at `original`.
@@ -550,6 +760,7 @@ impl<G: GraphApi> Microsoft<G> {
             .calendar_view_delta(calendar, link, &start, &end)
             .await
             .map_err(|e| self.service(e))?;
+        self.ensure_category_colors().await;
         let (mut events, mut removed) = (Vec::new(), Vec::new());
         let mut masters: BTreeSet<String> = BTreeSet::new();
         let mut exceptions = Vec::new();
@@ -684,7 +895,26 @@ impl<G: GraphApi> CalendarService for Microsoft<G> {
             .calendars()
             .await
             .map_err(|e| self.service(e))?;
-        Ok(all.iter().map(calendar_of).collect())
+        self.refresh_category_colors().await;
+        let me = self.settings().address.clone();
+        let calendars: Vec<model::Calendar> = all
+            .iter()
+            .map(|c| {
+                let cal = calendar_of(c, &me);
+                tracing::debug!(
+                    id_tail = &c.id[c.id.len().saturating_sub(12)..],
+                    raw_name = %c.name,
+                    shown_name = %cal.name,
+                    is_default = c.is_default_calendar,
+                    can_edit = c.can_edit,
+                    owner_matches_me = owner_matches(c, &me),
+                    access = ?cal.access,
+                    "listed Microsoft calendar"
+                );
+                cal
+            })
+            .collect();
+        Ok(calendars)
     }
 
     async fn event_changes(
@@ -709,6 +939,7 @@ impl<G: GraphApi> CalendarService for Microsoft<G> {
             .calendar_view_of(calendar, &iso(from), &iso(to), page)
             .await
             .map_err(|e| self.service(e))?;
+        self.ensure_category_colors().await;
         // The view lists occurrences, not their master, so each shows as
         // an event of its own rather than as a change to a series the
         // copy has not read.
@@ -739,23 +970,31 @@ impl<G: GraphApi> CalendarService for Microsoft<G> {
         _notify: model::Notify,
     ) -> Result<model::Event, BackendError> {
         let calendar = event.calendar.as_str();
-        let mut body = self.body_of(event, create)?;
+        self.ensure_category_colors().await;
         let written = if create {
+            let body = self.body_of(event, true)?;
             self.graph().create_event(calendar, &body).await
         } else if let Some((series, original)) = model::split_occurrence_id(&event.id) {
             // An occurrence no row holds yet: Graph has its own id for the
             // instance, and an instance takes no recurrence or version of
             // the series.
             let instance = self.instance_of(series, original).await?;
-            if let Some(map) = body.as_object_mut() {
-                map.remove("recurrence");
-            }
             let current = self
                 .graph()
                 .event(&instance.id)
                 .await
                 .map_err(|e| self.service(e))?;
-            trim_edit(&mut body, event, &current, &self.settings().address);
+            let body = if event.limited() {
+                self.own_body_of(event, &current)
+            } else {
+                let mut body = self.body_of(event, false)?;
+                if let Some(map) = body.as_object_mut() {
+                    map.remove("recurrence");
+                }
+                trim_edit(&mut body, event, &current, &self.settings().address);
+                self.apply_categories(&mut body, event, &current);
+                body
+            };
             self.graph().update_event(&instance.id, &body, None).await
         } else {
             let current = self
@@ -763,10 +1002,28 @@ impl<G: GraphApi> CalendarService for Microsoft<G> {
                 .event(&event.id)
                 .await
                 .map_err(|e| self.service(e))?;
-            trim_edit(&mut body, event, &current, &self.settings().address);
+            let body = if event.limited() {
+                self.own_body_of(event, &current)
+            } else {
+                let mut body = self.body_of(event, false)?;
+                trim_edit(&mut body, event, &current, &self.settings().address);
+                self.apply_categories(&mut body, event, &current);
+                body
+            };
             self.graph().update_event(&event.id, &body, etag).await
         };
-        Ok(self.event_of(&written.map_err(|e| self.service(e))?, calendar))
+        let written = written.map_err(|e| self.service(e))?;
+        if event.meet_request.is_some()
+            && self.settings().work()
+            && written
+                .online_meeting
+                .as_ref()
+                .and_then(|m| m.join_url.as_ref())
+                .is_none()
+        {
+            tracing::warn!("Graph made no Teams link for the event");
+        }
+        Ok(self.event_of(&written, calendar))
     }
 
     async fn remove_event(
@@ -799,6 +1056,7 @@ impl<G: GraphApi> CalendarService for Microsoft<G> {
     /// repeat for an event that repeats, leaves the series alone, rather
     /// than turning it into one event at that occurrence's time.
     async fn import_event(&self, event: &model::Event) -> Result<model::Event, BackendError> {
+        self.ensure_category_colors().await;
         let Some((calendar, known)) = self.known_by_uid(&event.calendar, &event.uid).await? else {
             let quiet = model::Event {
                 guests: Vec::new(),
@@ -874,7 +1132,40 @@ impl<G: GraphApi> CalendarService for Microsoft<G> {
             .event(&target)
             .await
             .map_err(|e| self.service(e))?;
+        self.ensure_category_colors().await;
         Ok(self.event_of(&held, calendar))
+    }
+
+    async fn schedules(
+        &self,
+        addresses: &[String],
+        from: EpochMillis,
+        to: EpochMillis,
+    ) -> Result<Vec<model::Schedule>, BackendError> {
+        let (start, end) = (utc_local(from), utc_local(to));
+        let mut out = Vec::with_capacity(addresses.len());
+        for chunk in addresses.chunks(mailrs_graph::SCHEDULES_PER_CALL) {
+            let answers = self
+                .graph()
+                .schedules(chunk, &start, &end)
+                .await
+                .map_err(|e| self.service(e))?;
+            for address in chunk {
+                // Graph answers in the order asked, but says whose each is.
+                let answer = answers
+                    .iter()
+                    .find(|a| a.schedule_id.eq_ignore_ascii_case(address));
+                out.push(model::Schedule {
+                    email: address.clone(),
+                    busy: answer.and_then(busy_of),
+                    working: answer
+                        .filter(|a| a.error.is_none())
+                        .and_then(|a| a.working_hours.as_ref())
+                        .and_then(hours_of),
+                });
+            }
+        }
+        Ok(out)
     }
 
     async fn edit_list(
@@ -924,7 +1215,8 @@ impl<G: GraphApi> CalendarService for Microsoft<G> {
                 return Err(refused(gettext("Outlook has no other calendars to add.")));
             }
         };
-        Ok(Some(calendar_of(&made.map_err(|e| self.service(e))?)))
+        let me = self.settings().address.clone();
+        Ok(Some(calendar_of(&made.map_err(|e| self.service(e))?, &me)))
     }
 }
 
@@ -933,5 +1225,52 @@ fn response_of(answer: Answer) -> Response {
         Answer::Yes => Response::Accept,
         Answer::No => Response::Decline,
         Answer::Maybe => Response::Tentative,
+    }
+}
+
+#[cfg(test)]
+mod hours_tests {
+    use super::*;
+
+    fn working(days: &[&str], start: &str, end: &str, zone: &str) -> mailrs_graph::GraphWorkingHours {
+        mailrs_graph::GraphWorkingHours {
+            days_of_week: days.iter().map(|d| d.to_string()).collect(),
+            start_time: start.into(),
+            end_time: end.into(),
+            time_zone: Some(mailrs_graph::GraphTimeZone { name: zone.into() }),
+        }
+    }
+
+    #[test]
+    fn a_working_week_reads_its_days_hours_and_zone() {
+        let read = hours_of(&working(
+            &["Monday", "tuesday"],
+            "09:15:00.0000000",
+            "17:45:00.0000000",
+            "W. Europe Standard Time",
+        ))
+        .unwrap();
+        assert_eq!(read.hours.days, [true, true, false, false, false, false, false]);
+        assert_eq!((read.hours.start_minutes, read.hours.end_minutes), (555, 1065));
+        assert!(read.zone.starts_with("Europe/"), "{}", read.zone);
+    }
+
+    #[test]
+    fn an_end_at_midnight_runs_to_the_end_of_the_day() {
+        let read = hours_of(&working(&["friday"], "22:00:00", "00:00:00", "UTC")).unwrap();
+        assert_eq!(read.hours.end_minutes, 24 * 60);
+    }
+
+    #[test]
+    fn what_cannot_be_read_says_nothing_rather_than_guessing() {
+        assert_eq!(hours_of(&working(&["funday"], "09:00:00", "17:00:00", "UTC")), None);
+        assert_eq!(hours_of(&working(&[], "09:00:00", "17:00:00", "UTC")), None);
+        assert_eq!(
+            hours_of(&working(&["monday"], "09:00:00", "17:00:00", "Customized Time Zone")),
+            None
+        );
+        let mut zoneless = working(&["monday"], "09:00:00", "17:00:00", "UTC");
+        zoneless.time_zone = None;
+        assert_eq!(hours_of(&zoneless), None);
     }
 }

@@ -982,3 +982,30 @@ fn a_file_with_no_uid_cannot_be_added_twice_safely() {
     let text = ticket(None).replace("UID:ticket-4471@rail.example\r\n", "");
     assert!(read(&text).unwrap().to_event("primary", "UTC").is_none());
 }
+
+#[test]
+fn an_invitation_keeps_its_call_link_into_the_calendar() {
+    let google = google_invite().replace(
+        "STATUS:CONFIRMED",
+        "X-GOOGLE-CONFERENCE:https://meet.google.com/abc-defg-hij\r\nSTATUS:CONFIRMED",
+    );
+    let outlook = outlook_invite().replace(
+        "STATUS:CONFIRMED",
+        "X-MICROSOFT-SKYPETEAMSMEETINGURL:https://teams.microsoft.com/l/meetup-join/19%3am\r\nSTATUS:CONFIRMED",
+    );
+    let both = google.replace(
+        "STATUS:CONFIRMED",
+        "CONFERENCE;VALUE=URI;FEATURE=VIDEO:https://meet.example.org/room\r\nSTATUS:CONFIRMED",
+    );
+    for (text, link) in [
+        (google, "https://meet.google.com/abc-defg-hij"),
+        (outlook, "https://teams.microsoft.com/l/meetup-join/19%3am"),
+        (both, "https://meet.example.org/room"),
+    ] {
+        let invitation = read(&text).expect("the part holds an event");
+        assert_eq!(invitation.conference.as_deref(), Some(link));
+        let event = invitation.to_event("primary", "UTC").expect("an event");
+        assert_eq!(event.conference.as_deref(), Some(link));
+    }
+    assert_eq!(read(&google_invite()).unwrap().conference, None);
+}

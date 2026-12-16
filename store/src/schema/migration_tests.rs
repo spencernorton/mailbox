@@ -1467,3 +1467,114 @@ fn an_old_store_reads_every_account_as_holding_no_online_accounts_id() {
     let sign_in = crate::accounts::gmail_sign_in(&conn, id).unwrap();
     assert_eq!(sign_in.goa_id(), None);
 }
+
+#[test]
+fn norvi_and_upstream_v69_stores_both_converge_at_v70() {
+    // 1. Existing Norvi v69 store (has embeddings, lacks accounts.all_folders)
+    let mut norvi = Connection::open_in_memory().unwrap();
+    configure(&norvi).unwrap();
+    migrate(&mut norvi, &MIGRATIONS[..69]).unwrap();
+    assert_eq!(schema_version(&norvi).unwrap(), 69);
+    migrate(&mut norvi, &MIGRATIONS[..70]).unwrap();
+    assert_eq!(schema_version(&norvi).unwrap(), 70);
+    assert!(super::has_column(&norvi, "accounts", "all_folders").unwrap());
+    let has_embeddings: bool = norvi
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'embeddings')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(has_embeddings);
+
+    // 2. Existing upstream v69 store (has accounts.all_folders, lacks embeddings)
+    let mut upstream = Connection::open_in_memory().unwrap();
+    configure(&upstream).unwrap();
+    migrate(&mut upstream, &MIGRATIONS[..68]).unwrap();
+    upstream
+        .execute_batch(
+            "ALTER TABLE accounts ADD COLUMN all_folders INTEGER NOT NULL DEFAULT 0; PRAGMA user_version = 69;",
+        )
+        .unwrap();
+    assert_eq!(schema_version(&upstream).unwrap(), 69);
+    migrate(&mut upstream, &MIGRATIONS[..70]).unwrap();
+    assert_eq!(schema_version(&upstream).unwrap(), 70);
+    assert!(super::has_column(&upstream, "accounts", "all_folders").unwrap());
+    let has_embeddings: bool = upstream
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'embeddings')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(has_embeddings);
+}
+
+#[test]
+fn migration_71_creates_plugin_tables() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    configure(&conn).unwrap();
+    migrate(&mut conn, &MIGRATIONS[..70]).unwrap();
+    assert_eq!(schema_version(&conn).unwrap(), 70);
+    migrate(&mut conn, MIGRATIONS).unwrap();
+    assert_eq!(schema_version(&conn).unwrap(), MIGRATIONS.len() as i64);
+    for table in ["plugin_items", "plugin_kv"] {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                [table],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(exists, "{table} should exist after migration 71");
+    }
+}
+
+/// The search index takes in the mail, bodies and vectors a store already
+/// holds, and the vectors' old table goes.
+#[test]
+fn migration_72_indexes_stored_mail_and_moves_its_vectors() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    configure(&conn).unwrap();
+    migrate(&mut conn, &MIGRATIONS[..71]).unwrap();
+    conn.execute_batch(
+        "INSERT INTO accounts (id, email, added_at) VALUES (1, 'me@example.com', 0);
+         INSERT INTO messages (account_id, id, thread_id, from_name, from_addr, to_addrs, cc_addrs, subject, date, snippet, size, has_attachments, sync_gen)
+             VALUES (1, 'm1', 't1', 'Ann', 'ann@aloha.example', '[]', '[]', 'Plans', 5, 'preview words', 0, 0, 1),
+                    (1, 'm2', 't2', NULL, 'bo@example.com', '[]', '[]', 'Other', 6, 'kept preview', 0, 0, 1),
+                    (1, 'm3', 't3', NULL, 'cy@example.com', '[]', '[]', 'Html', 7, '', 0, 0, 1);
+         INSERT INTO bodies (account_id, message_id, html, size, fetched_at, accessed_at)
+             VALUES (1, 'm1', '<p>Snorkel at <b>Hanauma</b></p>', 0, 0, 0),
+                    (1, 'm3', '<p>Words the old step never read</p>', 0, 0, 0);
+         INSERT INTO embeddings (account_id, message_id, passage, vector)
+             VALUES (1, 'm1', 0, x'00'), (1, 'm1', 1, x'01'), (1, 'm2', 0, x'02'), (1, 'm3', 0, x'03');",
+    )
+    .unwrap();
+    migrate(&mut conn, MIGRATIONS).unwrap();
+    assert_eq!(schema_version(&conn).unwrap(), MIGRATIONS.len() as i64);
+    let found = |words: &str| -> Vec<String> {
+        conn.prepare("SELECT d.message_id FROM search_text JOIN search_docs d ON d.doc = search_text.rowid WHERE search_text MATCH ?1 ORDER BY d.message_id")
+            .unwrap()
+            .query_map([words], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .unwrap()
+    };
+    assert_eq!(found("hanauma"), ["m1"]);
+    assert_eq!(found("aloha"), ["m1"]);
+    assert_eq!(found("kept"), ["m2"], "a message with no body is indexed by its preview");
+    let vectors: i64 = conn
+        .query_row("SELECT count(*) FROM search_vectors", [], |r| r.get(0))
+        .unwrap();
+    // m3 was embedded from its head alone though its body was here, so it
+    // waits to be embedded again; m2 has no body and keeps its one.
+    assert_eq!(vectors, 3);
+    let old: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'embeddings')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!old);
+}

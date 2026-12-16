@@ -12,7 +12,7 @@ use chrono::{Datelike, Days, NaiveDate};
 use gtk::{gdk, gio, glib};
 use mailrs_domain::calendar::Calendar;
 use mailrs_domain::calendar::list;
-use mailrs_domain::translate::{date_locale, fill, fill_plural, gettext};
+use mailrs_domain::translate::{date_locale, fill, gettext};
 use mailrs_domain::{Account, AccountId, AccountState, EpochMillis, Provider};
 use mailrs_store::services::Miss;
 use mailrs_sync::{Missing, Offers, Waiting, Withheld};
@@ -91,6 +91,7 @@ pub fn sidebar_accounts(
 ) -> Vec<SidebarAccount> {
     accounts
         .iter()
+        .filter(|(_, offers, _, _)| !offers.shared_mailbox)
         .map(|(account, offers, withheld, calendars)| {
             let reach = if crate::offered::calendar_link(account, *offers).shows_connect() {
                 CalendarReach::NotConnected
@@ -144,7 +145,7 @@ pub fn take_off_the_list(
 
 /// Whether an account keeps its heading in the list: not once every
 /// calendar it has is off the list, since the heading would stand over
-/// nothing. Hidden Calendars still brings them back. A calendar account
+/// nothing. Account settings still let the person restore it. A calendar account
 /// keeps its heading all the same: Sign In Again and Remove Account are
 /// nowhere else.
 pub fn shows_heading(account: &SidebarAccount) -> bool {
@@ -210,11 +211,6 @@ pub fn adding_accounts(rows: &[SidebarAccount]) -> Vec<(AccountId, String)> {
         })
         .map(|row| (row.id, row.address.clone()))
         .collect()
-}
-
-/// How many calendars every account together took off the list.
-pub fn hidden_count(rows: &[SidebarAccount]) -> usize {
-    rows.iter().map(|row| row.hidden.len()).sum()
 }
 
 /// The first and last day the grid shows, for the mini month's band: a
@@ -664,6 +660,11 @@ impl CalendarSidebar {
             }
         }
         content.append(&mini);
+        let divider = gtk::Separator::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .css_classes(["calendar-sidebar-divider"])
+            .build();
+        content.append(&divider);
 
         // Offline, or the account's last calendar sync failed: a small
         // row right under the mini month, hidden while all is well. It
@@ -986,12 +987,12 @@ impl CalendarSidebar {
             match &account.reach {
                 CalendarReach::Calendars(calendars) => {
                     for calendar in calendars {
-                        body.append(&self.calendar_row(account, calendar));
+                        body.append(&self.calendar_row(account, calendars, calendar));
                     }
                 }
                 CalendarReach::PrimaryOnly(calendars) => {
                     for calendar in calendars {
-                        body.append(&self.calendar_row(account, calendar));
+                        body.append(&self.calendar_row(account, calendars, calendar));
                     }
                     body.append(&self.grant_row(
                         account.id,
@@ -1047,17 +1048,12 @@ impl CalendarSidebar {
             self.calendar_list.append(&revealer);
         }
         let adding = adding_accounts(accounts);
-        // A hairline closes the accounts' lists, so Add Calendar and
-        // Hidden Calendars read as acting on the whole list rather than
-        // on the last account, whose note can sit right above them.
-        if !adding.is_empty() || hidden_count(accounts) > 0 {
+        if !adding.is_empty() {
             self.calendar_list.append(
                 &gtk::Separator::builder()
                     .css_classes(["calendar-list-end"])
                     .build(),
             );
-        }
-        if !adding.is_empty() {
             let adding: Vec<(AccountId, String, bool)> = adding
                 .into_iter()
                 .map(|(id, address)| {
@@ -1066,9 +1062,6 @@ impl CalendarSidebar {
                 })
                 .collect();
             self.calendar_list.append(&add_menu(&adding));
-        }
-        if hidden_count(accounts) > 0 {
-            self.calendar_list.append(&hidden_menu(accounts));
         }
     }
 
@@ -1144,8 +1137,14 @@ impl CalendarSidebar {
         button
     }
 
-    fn calendar_row(&self, account: &SidebarAccount, calendar: &Calendar) -> gtk::Box {
+    fn calendar_row(
+        &self,
+        account: &SidebarAccount,
+        calendars: &[Calendar],
+        calendar: &Calendar,
+    ) -> gtk::Box {
         let (account_id, address) = (account.id, account.address.as_str());
+        let name = calendar_row_name(calendar, calendars);
         let row = gtk::Box::builder()
             .spacing(8)
             .css_classes(["calendar-row"])
@@ -1158,16 +1157,17 @@ impl CalendarSidebar {
         // account address tells them apart.
         crate::ui::describe(
             &check,
-            &calendar.name,
+            &name,
             &calendar_detail(address, calendar.access.can_write()),
         );
         let label = gtk::Label::builder()
-            .label(&calendar.name)
+            .label(&name)
             .css_classes(["calendar-name"])
             .hexpand(true)
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .single_line_mode(true)
+            .tooltip_text(&name)
             .build();
         row.append(&check);
         row.append(&label);
@@ -1191,10 +1191,7 @@ impl CalendarSidebar {
             .build();
         crate::ui::name(
             &options,
-            &fill(
-                &gettext("Options for {calendar}"),
-                &[("calendar", &calendar.name)],
-            ),
+            &fill(&gettext("Options for {calendar}"), &[("calendar", &name)]),
         );
         crate::ui::name_menu_items_of(&options);
         row.append(&options);
@@ -1333,27 +1330,24 @@ fn chevron_icon(folded: bool) -> &'static str {
     }
 }
 
-/// The `calendars` actions the row menus and the Hidden Calendars menu
-/// name, each taking the account and the calendar's id.
+/// The `calendars` actions the row menus name.
 fn list_actions(on_change: &Rc<OnChange>) -> gio::SimpleActionGroup {
     let actions = gio::SimpleActionGroup::new();
-    for (name, listed) in [("hide", false), ("unhide", true)] {
-        let action = gio::SimpleAction::new(
-            name,
-            Some(glib::VariantTy::new("(xs)").expect("a valid type")),
-        );
-        let on_change = Rc::clone(on_change);
-        action.connect_activate(move |_, target| {
-            if let Some((account, calendar)) = target.and_then(|t| t.get::<(AccountId, String)>()) {
-                on_change(ListChange::Listed {
-                    account,
-                    calendar,
-                    listed,
-                });
-            }
-        });
-        actions.add_action(&action);
-    }
+    let hide = gio::SimpleAction::new(
+        "hide",
+        Some(glib::VariantTy::new("(xs)").expect("a valid type")),
+    );
+    let change = Rc::clone(on_change);
+    hide.connect_activate(move |_, target| {
+        if let Some((account, calendar)) = target.and_then(|t| t.get::<(AccountId, String)>()) {
+            change(ListChange::Listed {
+                account,
+                calendar,
+                listed: false,
+            });
+        }
+    });
+    actions.add_action(&hide);
     let color = gio::SimpleAction::new(
         "color",
         Some(glib::VariantTy::new("(xss)").expect("a valid type")),
@@ -1409,6 +1403,21 @@ fn list_actions(on_change: &Rc<OnChange>) -> gio::SimpleActionGroup {
 /// What a screen reader hears after a calendar's name: its account's
 /// address, and for one the account only reads, that it does. One string
 /// with the address in it, so a translator can place it.
+fn calendar_row_name(calendar: &Calendar, listed: &[Calendar]) -> String {
+    let shares_default_name = listed
+        .iter()
+        .any(|other| other.primary != calendar.primary && other.name == calendar.name);
+    if !shares_default_name {
+        return calendar.name.clone();
+    }
+    let template = if calendar.primary {
+        gettext("{calendar} (default)")
+    } else {
+        gettext("{calendar} (secondary)")
+    };
+    fill(&template, &[("calendar", &calendar.name)])
+}
+
 pub fn calendar_detail(address: &str, writable: bool) -> String {
     match writable {
         true => address.to_string(),
@@ -1532,65 +1541,6 @@ fn calendar_menu(
     menu
 }
 
-/// "Hidden Calendars" at the foot of the list, while any calendar is off
-/// it: a menu that puts each one back, under its account's address when
-/// more than one account has hidden some.
-fn hidden_menu(accounts: &[SidebarAccount]) -> gtk::MenuButton {
-    let menu = gio::Menu::new();
-    let hiding: Vec<&SidebarAccount> = accounts.iter().filter(|a| !a.hidden.is_empty()).collect();
-    for account in &hiding {
-        let section = gio::Menu::new();
-        for calendar in &account.hidden {
-            let item = gio::MenuItem::new(
-                Some(&fill(
-                    &gettext("Show {calendar}"),
-                    &[("calendar", &calendar.name)],
-                )),
-                None,
-            );
-            item.set_action_and_target_value(
-                Some("calendars.unhide"),
-                Some(&(account.id, calendar.id.as_str()).to_variant()),
-            );
-            section.append_item(&item);
-        }
-        let heading = (hiding.len() > 1).then_some(account.address.as_str());
-        menu.append_section(heading, &section);
-    }
-    let count = hidden_count(accounts);
-    let content = gtk::Box::builder().spacing(6).build();
-    content.append(
-        &gtk::Label::builder()
-            .label(gettext("Hidden Calendars"))
-            .css_classes(["calendar-name"])
-            .build(),
-    );
-    content.append(
-        &gtk::Label::builder()
-            .label(count.to_string())
-            .css_classes(["hidden-count"])
-            .build(),
-    );
-    let button = gtk::MenuButton::builder()
-        .child(&content)
-        .menu_model(&menu)
-        .css_classes(["flat", "hidden-calendars"])
-        .halign(gtk::Align::Start)
-        .margin_top(12)
-        .build();
-    crate::ui::name(
-        &button,
-        &fill_plural(
-            "{count} hidden calendar",
-            "{count} hidden calendars",
-            count,
-            &[("count", &count.to_string())],
-        ),
-    );
-    crate::ui::name_menu_items_of(&button);
-    button
-}
-
 fn dim_line(text: &str) -> gtk::Label {
     gtk::Label::builder()
         .label(text)
@@ -1608,6 +1558,29 @@ mod tests {
     use mailrs_domain::{AccountState, Provider};
 
     use super::*;
+
+    #[test]
+    fn a_second_calendar_with_the_default_name_keeps_its_own_row() {
+        let primary = Calendar {
+            id: "default-id".into(),
+            name: "Calendar".into(),
+            primary: true,
+            ..Calendar::default()
+        };
+        let secondary = Calendar {
+            id: "secondary-id".into(),
+            primary: false,
+            shown: false,
+            ..primary.clone()
+        };
+        let listed = [primary, secondary];
+        assert_eq!(calendar_row_name(&listed[0], &listed), "Calendar (default)");
+        assert_eq!(
+            calendar_row_name(&listed[1], &listed),
+            "Calendar (secondary)"
+        );
+        assert_eq!(calendar_row_name(&listed[0], &listed[..1]), "Calendar");
+    }
 
     fn account(id: AccountId, email: &str) -> Account {
         Account {
@@ -1909,7 +1882,8 @@ mod tests {
             (2, HashSet::from(["b".to_string()])),
         ]);
         let rows = take_off_the_list(rows, &unlisted);
-        assert_eq!(hidden_count(&rows), 2);
+        assert_eq!(rows[0].hidden[0].id, "a");
+        assert_eq!(rows[1].hidden[0].id, "b");
     }
 
     #[test]
@@ -1928,11 +1902,7 @@ mod tests {
             &HashMap::from([(1, HashSet::from(["primary".to_string()]))]),
         );
         assert!(!shows_heading(&rows[0]));
-        assert_eq!(
-            hidden_count(&rows),
-            1,
-            "Hidden Calendars still brings it back"
-        );
+        assert_eq!(rows[0].hidden[0].id, "primary");
     }
 
     #[test]
@@ -1954,7 +1924,7 @@ mod tests {
             rows,
             &HashMap::from([(4, HashSet::from(["family".to_string()]))]),
         );
-        assert_eq!(hidden_count(&rows), 1);
+        assert_eq!(rows[0].hidden[0].id, "family");
         assert!(
             shows_heading(&rows[0]),
             "Sign In Again and Remove Account are nowhere else"
@@ -2362,6 +2332,60 @@ mod tests {
             ),
         ];
         assert_eq!(waiting_accounts(&accounts), vec![1]);
+    }
+
+    #[test]
+    fn delegated_microsoft_shared_mailboxes_are_omitted_from_the_calendar_sidebar() {
+        let primary = Account {
+            id: 1,
+            email: "you@example.com".into(),
+            state: AccountState::Ok,
+            provider: Provider::Microsoft,
+            provider_name: Some("Microsoft 365".into()),
+        };
+        let shared_accounts = Account {
+            id: 2,
+            email: "accounts@example.org".into(),
+            state: AccountState::Ok,
+            provider: Provider::Microsoft,
+            provider_name: Some("Microsoft 365".into()),
+        };
+        let refused_org = Account {
+            id: 3,
+            email: "locked@corp.example".into(),
+            state: AccountState::Ok,
+            provider: Provider::Microsoft,
+            provider_name: Some("Microsoft 365".into()),
+        };
+        let shared_offers = Offers {
+            calendar: false,
+            contacts: false,
+            rules: false,
+            auto_reply: false,
+            shared_mailbox: true,
+            ..Offers::EVERYTHING
+        };
+        let refused_offers = Offers {
+            calendar: false,
+            shared_mailbox: false,
+            ..Offers::EVERYTHING
+        };
+        let rows = sidebar_accounts(
+            &[
+                (
+                    primary,
+                    Offers::EVERYTHING,
+                    Withheld::NONE,
+                    vec![calendar("primary")],
+                ),
+                (shared_accounts, shared_offers, Withheld::NONE, Vec::new()),
+                (refused_org, refused_offers, Withheld::NONE, Vec::new()),
+            ],
+            |_| None,
+        );
+        let addresses: Vec<&str> = rows.iter().map(|r| r.address.as_str()).collect();
+        assert_eq!(addresses, vec!["you@example.com", "locked@corp.example"]);
+        assert!(matches!(rows[1].reach, CalendarReach::NotOffered(_)));
     }
 }
 

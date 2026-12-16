@@ -6,10 +6,11 @@ use adw::prelude::*;
 use chrono::Local;
 use gtk::gdk;
 use gtk::subclass::prelude::*;
-use gtk::{glib, pango};
+use gtk::{glib, graphene, pango};
 use mailrs_domain::{FlagColor, ThreadSummary};
 
 use crate::format::{PALETTE, account_color_index, relative_date};
+use crate::settings::AvatarLayout;
 use mailrs_domain::translate::{fill, gettext};
 
 mod imp {
@@ -18,6 +19,7 @@ mod imp {
     #[derive(Default)]
     pub struct ThreadRow {
         pub avatar: OnceCell<adw::Avatar>,
+        pub sender_line: OnceCell<gtk::Box>,
         pub account: OnceCell<gtk::Box>,
         pub vip: OnceCell<gtk::Image>,
         /// The sender's name, and after it the address (ruling R4), so a
@@ -47,9 +49,14 @@ mod imp {
         /// Opens the row's menu: at a point for a click, over the whole
         /// row for a key.
         pub menu: RefCell<Option<super::OpenMenu>>,
+        /// Deletes the row's thread; the button shows on hover.
+        pub delete: OnceCell<gtk::Button>,
+        pub on_delete: RefCell<Option<Rc<dyn Fn()>>>,
         /// The list item that holds the row, so the list can ask which
         /// position the focused row shows.
         pub item: glib::WeakRef<gtk::ListItem>,
+        /// Rows that just left, drawn in the space closing above this one.
+        pub ghost: RefCell<Option<super::Ghost>>,
     }
 
     #[glib::object_subclass]
@@ -64,21 +71,27 @@ mod imp {
             self.parent_constructed();
             let row = self.obj();
             row.set_orientation(gtk::Orientation::Horizontal);
-            // The dot, the avatar and the text sit at exact offsets from
-            // the mockup (22, 52, 80 px), each carried on its own CSS
-            // margin, so the row sets no spacing of its own.
+            // The indicator, avatar, and text get their spacing from CSS.
+            // Keeping the indicator in the layout for read rows lets the
+            // sender and subject stay aligned when the read state changes.
             row.set_spacing(0);
             row.add_css_class("thread-row");
             // A box says nothing out loud whatever name it is given, so
             // the row takes the role its place in the list calls for.
             row.set_accessible_role(gtk::AccessibleRole::ListItem);
 
-            let dot = gtk::Box::builder()
-                .valign(gtk::Align::Start)
-                .css_classes(["unread-dot"])
+            let indicator = gtk::Box::builder()
+                .valign(if cfg!(feature = "packaging-norvi") {
+                    gtk::Align::Fill
+                } else {
+                    gtk::Align::Start
+                })
+                .css_classes(["unread-indicator"])
                 .build();
             let avatar = adw::Avatar::builder()
                 .size(34)
+                .overflow(gtk::Overflow::Hidden)
+                .accessible_role(gtk::AccessibleRole::Presentation)
                 .show_initials(true)
                 .valign(gtk::Align::Start)
                 .visible(false)
@@ -144,6 +157,13 @@ mod imp {
                     .build(),
             );
             held.append(&gtk::Label::new(Some(&gettext("On the server"))));
+            let date_slot = gtk::Box::builder()
+                .spacing(6)
+                .valign(gtk::Align::Center)
+                .css_classes(["date-slot"])
+                .build();
+            date_slot.append(&date);
+            date_slot.append(&held);
             for widget in [
                 account.upcast_ref::<gtk::Widget>(),
                 vip.upcast_ref(),
@@ -151,11 +171,31 @@ mod imp {
                 clip.upcast_ref(),
                 mute.upcast_ref(),
                 star.upcast_ref(),
-                date.upcast_ref(),
-                held.upcast_ref(),
+                date_slot.upcast_ref(),
             ] {
                 top.append(widget);
             }
+
+            let delete = gtk::Button::builder()
+                .icon_name("user-trash-symbolic")
+                .tooltip_text(gettext("Delete"))
+                .halign(gtk::Align::End)
+                .valign(gtk::Align::Center)
+                .css_classes(["flat", "row-delete"])
+                .build();
+            crate::ui::name(&delete, &gettext("Delete"));
+            let weak = row.downgrade();
+            delete.connect_clicked(move |_| {
+                let Some(row) = weak.upgrade() else { return };
+                // Deleting takes this row out of the list, and GTK may bind
+                // its widget to another row before the call returns.
+                let delete = row.imp().on_delete.borrow().clone();
+                if let Some(delete) = delete {
+                    delete();
+                }
+            });
+            let top_overlay = gtk::Overlay::builder().child(&top).build();
+            top_overlay.add_overlay(&delete);
 
             let middle = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             let subject = text_label("subject");
@@ -183,15 +223,16 @@ mod imp {
             note.set_lines(2);
             note.set_visible(false);
 
-            content.append(&top);
+            content.append(&top_overlay);
             content.append(&middle);
             content.append(&snippet);
             content.append(&note);
-            row.append(&dot);
+            row.append(&indicator);
             row.append(&avatar);
             row.append(&content);
 
             let _ = self.avatar.set(avatar);
+            let _ = self.sender_line.set(top);
             let _ = self.account.set(account);
             let _ = self.vip.set(vip);
             let _ = self.from.set(from);
@@ -206,10 +247,49 @@ mod imp {
             let _ = self.snippet.set(snippet);
             let _ = self.held.set(held);
             let _ = self.note.set(note);
+            let _ = self.delete.set(delete);
         }
     }
 
-    impl WidgetImpl for ThreadRow {}
+    impl WidgetImpl for ThreadRow {
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            // Rows that just left draw in the space closing above this one
+            // (thread_list/motion.rs). Pictures, not widgets: nothing for a
+            // screen reader. They are pictures of whole tiles, so they draw
+            // in the tile's space, which starts left of the row's padding.
+            if let Some(ghost) = self.ghost.borrow().as_ref()
+                && let Some(tile) = self.obj().parent()
+                && let Some(origin) = tile.compute_point(&*self.obj(), &graphene::Point::zero())
+            {
+                snapshot.save();
+                snapshot.translate(&origin);
+                snapshot.push_clip(&graphene::Rect::new(
+                    0.0,
+                    -ghost.gap,
+                    tile.width() as f32,
+                    ghost.gap,
+                ));
+                snapshot.push_opacity(f64::from(ghost.opacity));
+                for piece in ghost.pieces.iter() {
+                    snapshot.save();
+                    snapshot.translate(&graphene::Point::new(
+                        piece.at.x(),
+                        piece.at.y() - ghost.gap,
+                    ));
+                    piece.image.snapshot(
+                        snapshot,
+                        f64::from(piece.at.width()),
+                        f64::from(piece.at.height()),
+                    );
+                    snapshot.restore();
+                }
+                snapshot.pop();
+                snapshot.pop();
+                snapshot.restore();
+            }
+            self.parent_snapshot(snapshot);
+        }
+    }
     impl BoxImpl for ThreadRow {}
 
     fn text_label(class: &str) -> gtk::Label {
@@ -317,7 +397,7 @@ fn flag_class(color: FlagColor) -> &'static str {
     FLAG_CLASSES[FlagColor::ALL.iter().position(|c| *c == color).unwrap_or(0)]
 }
 
-/// What the row says out loud. The dot, the bold and the calendar mark
+/// What the row says out loud. The unread indicator and the calendar mark
 /// are on screen, so the words say them too.
 fn spoken(unread: bool, invitation: bool, sender: &str, subject: &str, snippet: &str) -> String {
     let pattern = match (unread, invitation) {
@@ -340,18 +420,37 @@ fn spoken(unread: bool, invitation: bool, sender: &str, subject: &str, snippet: 
 /// whole row for `None`.
 pub type OpenMenu = Rc<dyn Fn(Option<(f64, f64)>)>;
 
-/// What a row shows where a face goes: nothing while contacts are off,
-/// the contact's photo, or their initials.
-pub enum Avatar<'a> {
-    Hidden,
-    Photo(&'a gdk::Texture),
-    Initials,
+/// A picture of a row that just left, drawn by the row under it.
+pub struct Piece {
+    pub image: gdk::Paintable,
+    /// Where it sat, from the owner's top once the gap has closed.
+    pub at: graphene::Rect,
+}
+
+/// The pictures a row draws above itself while the gap they left closes:
+/// `gap` is how much is still open, and `opacity` how much they still show.
+pub struct Ghost {
+    pub pieces: Rc<[Piece]>,
+    pub gap: f32,
+    pub opacity: f32,
 }
 
 impl ThreadRow {
     /// Gives the row its menu, which the list opens from the keyboard.
     pub fn set_menu(&self, open: OpenMenu) {
         self.imp().menu.replace(Some(open));
+    }
+
+    /// Gives the row its Delete button's work for the thread it shows.
+    pub fn set_delete(&self, delete: Rc<dyn Fn()>) {
+        self.imp().on_delete.replace(Some(delete));
+    }
+
+    /// Presses the row's own Delete button.
+    #[cfg(test)]
+    pub(crate) fn press_delete(&self) {
+        let delete = self.imp().delete.get().expect("delete button exists");
+        delete.emit_clicked();
     }
 
     /// Remembers the list item that holds the row.
@@ -414,24 +513,56 @@ impl ThreadRow {
         }
     }
 
-    pub fn bind(&self, thread: &ThreadSummary, show_account: bool, vip: bool, avatar: Avatar) {
+    fn bind_avatar(
+        &self,
+        thread: &ThreadSummary,
+        layout: Option<AvatarLayout>,
+        contact_photo: Option<&gdk::Texture>,
+    ) {
         let imp = self.imp();
         let face = imp.avatar.get().expect("avatar exists");
-        match avatar {
-            Avatar::Hidden => face.set_visible(false),
-            Avatar::Photo(photo) => {
-                face.set_visible(true);
-                face.set_text(Some(display_name(thread)));
-                face.set_custom_image(Some(photo));
+        face.set_visible(layout.is_some());
+        let Some(layout) = layout else {
+            face.set_custom_image(gdk::Paintable::NONE);
+            return;
+        };
+        let sender_line = imp.sender_line.get().expect("sender line exists");
+        match layout {
+            AvatarLayout::Inline if face.size() != 24 => {
+                self.remove(face);
+                face.set_size(24);
+                face.add_css_class("inline-portrait");
+                sender_line.prepend(face);
             }
-            Avatar::Initials => {
-                face.set_visible(true);
-                face.set_text(Some(display_name(thread)));
-                face.set_custom_image(gdk::Paintable::NONE);
+            AvatarLayout::PortraitColumn if face.size() != 34 => {
+                sender_line.remove(face);
+                face.set_size(34);
+                face.remove_css_class("inline-portrait");
+                self.insert_child_after(face, self.first_child().as_ref());
             }
+            _ => {}
         }
         let (name, email) = person(thread);
-        set_avatar_hue(face, name, email);
+        let image = contact_photo
+            .cloned()
+            .or_else(|| super::sender_logo::texture(email));
+        face.set_text(Some(display_name(thread)));
+        face.set_custom_image(image.as_ref());
+        if image.is_none() {
+            set_avatar_hue(face, name, email);
+        }
+    }
+
+    pub fn bind(
+        &self,
+        thread: &ThreadSummary,
+        show_account: bool,
+        vip: bool,
+        layout: Option<AvatarLayout>,
+        contact_photo: Option<&gdk::Texture>,
+    ) {
+        let imp = self.imp();
+        self.bind_avatar(thread, layout, contact_photo);
         imp.vip.get().expect("vip star exists").set_visible(vip);
         let get = |cell: &OnceCell<gtk::Label>| {
             cell.get()
@@ -537,6 +668,14 @@ impl ThreadRow {
         self.set_spoken(&described);
     }
 
+    /// Draws `ghost` above the row, or nothing for `None`.
+    pub fn set_ghost(&self, ghost: Option<Ghost>) {
+        let drawn = self.imp().ghost.replace(ghost).is_some();
+        if drawn || self.imp().ghost.borrow().is_some() {
+            self.queue_draw();
+        }
+    }
+
     fn set_spoken(&self, described: &str) {
         self.update_property(&[gtk::accessible::Property::Label(described)]);
         // The keyboard focus sits on the list item GTK wraps the row in,
@@ -597,18 +736,83 @@ pub(crate) fn check_appearance() {
     let item = glib::Object::new::<gtk::ListItem>();
     item.set_child(Some(&row));
     row.set_item(&item);
+    // The hover Delete button is present, named, and does its work.
+    let fired = Rc::new(std::cell::Cell::new(0));
+    let hits = Rc::clone(&fired);
+    row.set_delete(Rc::new(move || hits.set(hits.get() + 1)));
+    let delete = row.imp().delete.get().expect("delete button exists");
+    assert_eq!(delete.tooltip_text().as_deref(), Some("Delete"));
+    delete.emit_clicked();
+    assert_eq!(fired.get(), 1);
     let mut thread = ThreadSummary {
         unread: true,
         snippet: "A preview that wraps onto another line when there is room.".into(),
         ..Default::default()
     };
+    let face = row.imp().avatar.get().unwrap();
+    let column = Some(AvatarLayout::PortraitColumn);
+    let inline = Some(AvatarLayout::Inline);
+    thread.from = "Morgan Lee".into();
+    thread.from_email = "morgan@example.org".into();
+    row.bind(&thread, false, false, column, None);
+    assert!(face.is_visible());
+    assert_eq!(face.size(), 34);
+    assert_eq!(face.parent(), Some(row.clone().upcast()));
+    assert!(face.custom_image().is_none());
+    assert_eq!(face.text().as_deref(), Some("Morgan Lee"));
+    assert_eq!(face.overflow(), gtk::Overflow::Hidden);
+
+    // A single recycled widget switches between pictures and initials.
+    // A saved contact photo wins even for a recognized company address.
+    thread.from_email = "notifications@GitHub.Com".into();
+    row.bind(&thread, false, false, inline, None);
+    let github = face.custom_image().unwrap().downcast::<gdk::Texture>().unwrap();
+    assert_eq!((github.width(), github.height()), (96, 96));
+    assert_eq!(face.size(), 24);
+    assert_eq!(face.parent(), Some(row.imp().sender_line.get().unwrap().clone().upcast()));
+    thread.from_email = "notifications@mail.github.com".into();
+    row.bind(&thread, false, false, column, None);
+    assert_eq!(
+        face.custom_image().unwrap(),
+        github.clone().upcast::<gdk::Paintable>()
+    );
+    for address in [
+        "team@figma.com",
+        "team@email.figma.com",
+        "team@accounts.google.com",
+        "team@microsoft.com",
+        "security@accountprotection.microsoft.com",
+    ] {
+        thread.from_email = address.into();
+        row.bind(&thread, false, false, column, None);
+        let logo = face.custom_image().unwrap();
+        assert_ne!(logo, github.clone().upcast::<gdk::Paintable>());
+        row.bind(&thread, false, false, column, Some(&github));
+        assert_eq!(face.custom_image().unwrap(), github.clone().upcast::<gdk::Paintable>());
+    }
+    assert_eq!(face.size(), 34);
+    assert_eq!(face.parent(), Some(row.clone().upcast()));
+    row.bind(&thread, false, false, None, None);
+    assert!(!face.is_visible());
+    assert!(face.custom_image().is_none());
+
+    thread.from = "GitHub".into();
+    for address in [
+        "mail@github.com.example.org", "mail@github.io", "me@gmail.com",
+        "me@outlook.com", "mail@example.org@github.com", "@github.com", "",
+    ] {
+        thread.from_email = address.into();
+        row.bind(&thread, false, false, inline, None);
+        assert!(face.is_visible());
+        assert!(face.custom_image().is_none(), "{address}");
+    }
     for lines in [
         PreviewLines::Two,
         PreviewLines::None,
         PreviewLines::One,
         PreviewLines::None,
     ] {
-        row.bind(&thread, false, false, Avatar::Hidden);
+        row.bind(&thread, false, false, None, None);
         row.set_appearance(&thread, lines, false, false);
         assert!(row.has_css_class("unread"));
         assert!(row.has_css_class("normal-unread"));
@@ -634,32 +838,32 @@ pub(crate) fn check_appearance() {
         thread.unread = unread;
         for bold_unread in [false, true] {
             for bold_senders in [true, false] {
-                row.bind(&thread, false, false, Avatar::Initials);
+                row.bind(&thread, false, false, Some(AvatarLayout::PortraitColumn), None);
                 row.set_appearance(&thread, PreviewLines::Two, bold_unread, bold_senders);
                 assert_eq!(row.has_css_class("bold-senders"), bold_senders);
                 assert_eq!(row.has_css_class("normal-unread"), !bold_unread);
                 assert_eq!(row.has_css_class("unread"), unread);
                 assert!(row.imp().avatar.get().unwrap().is_visible());
-                row.bind(&thread, false, false, Avatar::Hidden);
+                row.bind(&thread, false, false, None, None);
                 assert!(!row.imp().avatar.get().unwrap().is_visible());
             }
         }
     }
     thread.snippet.clear();
-    row.bind(&thread, false, false, Avatar::Hidden);
+    row.bind(&thread, false, false, None, None);
     row.set_appearance(&thread, PreviewLines::Two, true, false);
     assert!(!row.imp().snippet.get().unwrap().is_visible());
     assert!(!row.has_css_class("normal-unread"));
     thread.scheduled = true;
     thread.snippet = "Sends tomorrow".into();
-    row.bind(&thread, false, false, Avatar::Hidden);
+    row.bind(&thread, false, false, None, None);
     row.set_appearance(&thread, PreviewLines::None, false, false);
     assert!(row.imp().snippet.get().unwrap().is_visible());
     assert!(item.accessible_label().contains(&thread.snippet));
     thread.scheduled = false;
     thread.id = mailrs_sync::mailbox::outbox_row(1);
     thread.snippet = "Sending failed, retrying later".into();
-    row.bind(&thread, false, false, Avatar::Hidden);
+    row.bind(&thread, false, false, None, None);
     row.set_appearance(&thread, PreviewLines::None, false, false);
     assert!(row.imp().snippet.get().unwrap().is_visible());
     assert!(item.accessible_label().contains(&thread.snippet));

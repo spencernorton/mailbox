@@ -302,6 +302,44 @@ async fn an_event_the_assistant_makes_waits_in_the_queue() {
     );
 }
 
+/// The assistant's change of a new event still waiting to go out keeps
+/// the call the event's create asks for.
+#[tokio::test]
+async fn the_assistant_keeps_the_call_a_waiting_event_asks_for() {
+    let h = harness().await;
+    h.fake.with(|s| s.calendars = vec![primary()]);
+    let (calendar, copy) = calendar_with_copy(&h);
+    copy.refresh(h.account_id, NINE).await.unwrap();
+    let lunch = Ev {
+        calendar: "primary".into(),
+        id: crate::calendar_copy::new_event_id(),
+        title: "Lunch".into(),
+        start: NINE,
+        end: NINE + HOUR,
+        zone: "UTC".into(),
+        busy: true,
+        meet_request: Some("r1".into()),
+        ..Ev::default()
+    };
+    copy.save(h.account_id, lunch.clone()).await.unwrap();
+    // The send the update starts fails, so the queue stays to be read.
+    h.fake.with(|s| s.offline = true);
+    calendar
+        .update(h.account_id, &lunch.id, &titled("Lunch with Ana"))
+        .await
+        .unwrap()
+        .done()
+        .unwrap();
+    let account = h.account_id;
+    let held =
+        h.db.read(move |c| mailrs_store::calendar::queued(c, account))
+            .await
+            .unwrap();
+    let body = held[0].body.as_ref().unwrap();
+    assert_eq!(body.title, "Lunch with Ana");
+    assert_eq!(body.meet_request.as_deref(), Some("r1"));
+}
+
 /// ADR 0001: a change queued here goes out right after the edit that
 /// queued it. The assistant's new event reaches Google with no tick and
 /// no send from the test.

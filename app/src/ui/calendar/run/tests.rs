@@ -69,6 +69,40 @@ async fn a_fresh_grid_page_scrolls_to_its_first_event_once() {
 }
 
 #[tokio::test]
+async fn today_grid_scrolls_to_current_time_instead_of_early_overnight_events() {
+    use chrono::TimeZone;
+    let window = FakeWindow::new();
+    let now = chrono::Local
+        .from_local_datetime(&fixture_day().and_hms_opt(11, 30, 0).unwrap())
+        .earliest()
+        .unwrap()
+        .timestamp_millis();
+    window.with(|v| {
+        v.now = now;
+        v.copy = vec![event_at("Overnight flight", fixture_day(), 1)];
+    });
+    let run = window.run();
+    run.fill(ON_SCREEN);
+    window.settle().await;
+    assert_eq!(window.view.borrow().scrolls, vec![(ON_SCREEN, 10.0)]);
+
+    // Clicking Today resets remembered scroll positions and jumps back to now.
+    let later = chrono::Local
+        .from_local_datetime(&fixture_day().and_hms_opt(15, 0, 0).unwrap())
+        .earliest()
+        .unwrap()
+        .timestamp_millis();
+    window.with(|v| v.now = later);
+    run.reset_scroll();
+    run.fill(ON_SCREEN);
+    window.settle().await;
+    assert_eq!(
+        window.view.borrow().scrolls,
+        vec![(ON_SCREEN, 10.0), (ON_SCREEN, 13.5)]
+    );
+}
+
+#[tokio::test]
 async fn a_month_page_never_scrolls() {
     let window = FakeWindow::new();
     let month = Range::around(ViewKind::Month, fixture_day());

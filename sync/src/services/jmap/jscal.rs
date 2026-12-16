@@ -1577,6 +1577,11 @@ pub(crate) fn object_of(event: &model::Event) -> Result<Map<String, Value>, Back
     }
     object.insert("title".into(), json!(event.title));
     object.insert("description".into(), json!(event.description));
+    // Without a type the server reads the notes as plain text, and guests
+    // would read the tags of notes typed here.
+    if mailrs_mime::notes::is_typed_html(&event.description) {
+        object.insert("descriptionContentType".into(), json!("text/html"));
+    }
     object.insert("start".into(), json!(clock.text(event.start)));
     if let Clock::Zone(tz) = clock {
         object.insert("timeZone".into(), json!(tz.name()));
@@ -2752,6 +2757,22 @@ mod tests {
             patch_of(&series, &object, &ines()),
             Err(BackendError::Refused(_))
         ));
+    }
+
+    #[test]
+    fn a_new_event_says_when_its_notes_are_html() {
+        let mut event = series_of(&lisbon_weekly(), &ines());
+        event.description = mailrs_mime::notes::html("Room\nJoin the meeting: https://zoom.us/j/1");
+        assert_eq!(
+            object_of(&event).unwrap()["descriptionContentType"],
+            "text/html"
+        );
+        event.description = "Bring gloves".into();
+        assert!(
+            !object_of(&event)
+                .unwrap()
+                .contains_key("descriptionContentType")
+        );
     }
 
     #[test]

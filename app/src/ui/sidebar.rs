@@ -22,8 +22,12 @@ use crate::offered::Filing;
 use crate::settings::SidebarLayout;
 use crate::settings::Space;
 use keys::ListKey;
-use sections::{Place, Section};
+use sections::{MailboxEntry, Place, Section};
 use tree::label_rows;
+
+/// How many Outlook category tags an expanded account shows before folding
+/// the rest behind a disclosure row.
+const COLLAPSED_TAGS_SHOWN: usize = 5;
 
 struct Row {
     row: gtk::ListBoxRow,
@@ -32,6 +36,21 @@ struct Row {
     /// whenever the count beside it changes.
     name: String,
     count: gtk::Label,
+    /// The key of this row under Mailboxes, where its order can change.
+    mailbox_section_key: Option<String>,
+    /// True for category tags past [`COLLAPSED_TAGS_SHOWN`], hidden until
+    /// the account's tag disclosure row is opened.
+    tag_overflow: bool,
+    /// The count and smart count state the row last showed.
+    shown: Cell<Option<(i64, Option<mailrs_sync::mailbox::SmartCountState>)>>,
+}
+
+struct TagToggle {
+    account_id: AccountId,
+    row: gtk::ListBoxRow,
+    icon: gtk::Image,
+    label: gtk::Label,
+    hidden_count: usize,
 }
 
 struct Heading {
@@ -328,8 +347,13 @@ pub struct Sidebar {
     keyed: RefCell<Option<gtk::ListBoxRow>>,
     rows: RefCell<Vec<Row>>,
     headings: RefCell<Vec<Heading>>,
+    /// Per-account disclosure rows for collapsing category tags past
+    /// [`COLLAPSED_TAGS_SHOWN`].
+    tag_toggles: RefCell<Vec<TagToggle>>,
     /// Accounts whose sections the user expanded or collapsed.
     expanded: RefCell<HashMap<AccountId, bool>>,
+    /// Accounts whose category tags past [`COLLAPSED_TAGS_SHOWN`] are shown.
+    tags_expanded: RefCell<HashMap<AccountId, bool>>,
     /// Whether sections start open. Unset means open only with one account.
     pub start_expanded: Cell<Option<bool>>,
     muted: Cell<bool>,
@@ -566,12 +590,18 @@ impl Sidebar {
         content.add_named(&scroller, Some("mail"));
         // The sidebar sits inside the window, 8 px from its top, bottom,
         // start and end edges, so the window's background shows round it.
+        // The Norvi build runs it solid to every edge instead, Helios-
+        // style, which also lifts the Mail/Calendar toggle to the top.
+        let inset = match crate::packaging::BUILT_FOR {
+            crate::packaging::Packaging::Norvi => 0,
+            _ => 8,
+        };
         let page = adw::ToolbarView::builder()
             .css_classes(["sidebar-card"])
-            .margin_top(8)
-            .margin_bottom(8)
-            .margin_start(8)
-            .margin_end(8)
+            .margin_top(inset)
+            .margin_bottom(inset)
+            .margin_start(inset)
+            .margin_end(inset)
             .build();
         page.add_top_bar(&header);
         page.set_content(Some(&content));
@@ -615,7 +645,9 @@ impl Sidebar {
             },
             rows: RefCell::new(Vec::new()),
             headings: RefCell::new(Vec::new()),
+            tag_toggles: RefCell::new(Vec::new()),
             expanded: RefCell::new(HashMap::new()),
+            tags_expanded: RefCell::new(HashMap::new()),
             start_expanded: Cell::new(None),
             muted: Cell::new(false),
             on_drop: Rc::new(on_drop),
@@ -654,6 +686,18 @@ impl Sidebar {
             if let Some(account_id) = account {
                 let open = !sidebar.is_expanded(account_id);
                 sidebar.expanded.borrow_mut().insert(account_id, open);
+                sidebar.apply_expansion();
+                return;
+            }
+            let tag_account = sidebar
+                .tag_toggles
+                .borrow()
+                .iter()
+                .find(|t| &t.row == row)
+                .map(|t| t.account_id);
+            if let Some(account_id) = tag_account {
+                let open = !sidebar.are_tags_expanded(account_id);
+                sidebar.tags_expanded.borrow_mut().insert(account_id, open);
                 sidebar.apply_expansion();
             }
         });
@@ -900,7 +944,11 @@ impl Sidebar {
     }
 
     /// Shows the next-event card and keeps the shared foot in step.
+    /// The Norvi build never shows it: the foot holds Undo Send alone.
     pub fn show_next(&self, words: &crate::ui::calendar::next::Words, colour: &str) {
+        if crate::packaging::BUILT_FOR == crate::packaging::Packaging::Norvi {
+            return;
+        }
         self.next.fill(words, colour);
         self.open(&self.next.revealer);
     }
@@ -973,6 +1021,14 @@ impl Sidebar {
             .unwrap_or(default)
     }
 
+    fn are_tags_expanded(&self, account_id: AccountId) -> bool {
+        self.tags_expanded
+            .borrow()
+            .get(&account_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
     /// Shows or hides each account's rows. The selected row always stays visible.
     fn apply_expansion(&self) {
         let selected = self.list.selected_row();
@@ -982,6 +1038,7 @@ impl Sidebar {
         let mut after_open = false;
         for heading in self.headings.borrow().iter() {
             let open = self.is_expanded(heading.account_id);
+            let tags_open = self.are_tags_expanded(heading.account_id);
             if after_open {
                 heading.row.add_css_class("after-open");
             } else {
@@ -998,8 +1055,15 @@ impl Sidebar {
                 if row.mailbox.account() == Some(heading.account_id)
                     && row.row.index() > heading.row.index()
                 {
+                    let shown = open && (!row.tag_overflow || tags_open);
                     row.row
-                        .set_visible(open || selected.as_ref() == Some(&row.row));
+                        .set_visible(shown || selected.as_ref() == Some(&row.row));
+                }
+            }
+            for toggle in self.tag_toggles.borrow().iter() {
+                if toggle.account_id == heading.account_id {
+                    toggle.row.set_visible(open);
+                    update_tag_toggle(toggle, tags_open);
                 }
             }
         }
@@ -1043,29 +1107,41 @@ impl Sidebar {
         self.list.remove_all();
         self.rows.borrow_mut().clear();
         self.headings.borrow_mut().clear();
+        self.tag_toggles.borrow_mut().clear();
+        let norvi = sections::is_norvi();
         if extras.sidebar.visible("section:favorites", true) {
-            self.list
-                .append(&section_title(&Section::Favorites.title()));
-            if let Some(favorites) = &extras.sidebar.favorites {
-                let choices = mailbox_choices(accounts, &extras.smart, vips);
+            if extras.sidebar.favorites.is_some() {
+                let choices =
+                    mailbox_choices(accounts, &extras.smart, vips, &extras.plugin_folders);
+                let favorites = sections::favorites(&extras.sidebar, norvi);
+                let mut heading = false;
                 for favorite in favorites {
+                    let Some(choice) = choices.iter().find(|choice| choice.key == favorite.key)
+                    else {
+                        continue;
+                    };
+                    if !heading {
+                        self.list
+                            .append(&section_title(&Section::Favorites.title()));
+                        heading = true;
+                    }
                     if favorite.key == "vips" && favorite.name.is_empty() {
                         self.add_place(Place::Vips, vips);
-                    } else if let Some(choice) =
-                        choices.iter().find(|choice| choice.key == favorite.key)
-                    {
+                    } else {
                         let name = if favorite.name.is_empty() {
                             &choice.name
                         } else {
                             &favorite.name
                         };
-                        self.add_mailbox(choice.mailbox.clone(), name, choice.icon, 0);
+                        self.add_mailbox(choice.mailbox.clone(), name, &choice.icon, 0);
                         if favorite.key == "all:flagged" {
                             self.add_place(Place::FlagColors, vips);
                         }
                     }
                 }
-            } else {
+            } else if !norvi {
+                self.list
+                    .append(&section_title(&Section::Favorites.title()));
                 for &place in sections::LAYOUT[0].1 {
                     self.add_place(place, vips);
                 }
@@ -1074,31 +1150,32 @@ impl Sidebar {
         if extras.sidebar.visible("section:mailboxes", true) {
             self.list
                 .append(&section_title(&Section::Mailboxes.title()));
-            let mut places: Vec<Place> = [
-                Place::Unified(Standard::Inbox),
-                Place::Unified(Standard::Flagged),
-                Place::FollowUp,
-            ]
-            .into_iter()
-            .chain(sections::LAYOUT[1].1.iter().copied())
-            .collect();
-            places.sort_by_key(|place| {
-                extras
-                    .sidebar
-                    .mailboxes
-                    .iter()
-                    .position(|key| key == &place.key())
-            });
-            for place in places {
-                let by_default = !matches!(
-                    place,
-                    Place::Unified(Standard::Inbox | Standard::Flagged) | Place::FollowUp
-                );
-                if extras.sidebar.visible(&place.key(), by_default) {
-                    self.add_place(place, vips);
-                    if place == Place::Unified(Standard::Flagged) {
-                        self.add_place(Place::FlagColors, vips);
+            for entry in sections::mailboxes(&extras.sidebar, &extras.plugin_folders, norvi) {
+                let key = entry.key();
+                if !extras.sidebar.visible(&key, entry.shown_by_default(norvi)) {
+                    continue;
+                }
+                let menu = mailbox_menu(&key);
+                let index = self.rows.borrow().len();
+                match entry {
+                    MailboxEntry::Place(place) => {
+                        self.add_place_with_menu(place, vips, Some(&menu));
+                        if place == Place::Unified(Standard::Flagged) {
+                            self.add_place(Place::FlagColors, vips);
+                        }
                     }
+                    MailboxEntry::Plugin(folder) => {
+                        self.add_mailbox_with_menu(
+                            Mailbox::Plugin(folder.clone()),
+                            &folder.name,
+                            &folder.icon,
+                            0,
+                            Some(&menu),
+                        );
+                    }
+                }
+                if let Some(row) = self.rows.borrow_mut().get_mut(index) {
+                    row.mailbox_section_key = Some(key);
                 }
             }
         }
@@ -1161,6 +1238,13 @@ impl Sidebar {
             let mut add_labels = |under| {
                 for entry in rows.iter().filter(|row| row.under == under) {
                     let label = entry.label;
+                    if label.kind == mailrs_domain::LabelKind::User
+                        && extras
+                            .hidden_account_folders
+                            .contains(&label.name.to_ascii_lowercase())
+                    {
+                        continue;
+                    }
                     if !extras
                         .sidebar
                         .visible(&format!("{root}:label:{}", label.id), true)
@@ -1253,20 +1337,29 @@ impl Sidebar {
             add_labels(None);
             // Tags follow the folders, flat, with no menu and no drag: they
             // cannot nest or move, and the person makes and renames them in
-            // Outlook.
-            for tag in tree::tag_rows(labels) {
-                if !extras
-                    .sidebar
-                    .visible(&format!("{root}:label:{}", tag.id), true)
-                {
-                    continue;
-                }
+            // Outlook. Accounts with many categories show the first
+            // COLLAPSED_TAGS_SHOWN by default and fold the rest behind a
+            // caret disclosure row.
+            let visible_tags: Vec<&Label> = tree::tag_rows(labels)
+                .into_iter()
+                .filter(|tag| {
+                    extras
+                        .sidebar
+                        .visible(&format!("{root}:label:{}", tag.id), true)
+                })
+                .collect();
+            for (index, tag) in visible_tags.iter().enumerate() {
                 let mailbox = Mailbox::Label {
                     account_id: account.id,
                     label_id: tag.id.clone(),
                     name: tag.name.clone(),
                 };
                 let row = self.add_mailbox(mailbox, &tag.name, "penguin-mail-tag-symbolic", 1);
+                if index >= COLLAPSED_TAGS_SHOWN
+                    && let Some(entry) = self.rows.borrow_mut().last_mut()
+                {
+                    entry.tag_overflow = true;
+                }
                 if let Some(color) = tag.color.as_deref().and_then(css_hex)
                     && let Some(icon) = row.child().and_then(|c| c.first_child())
                 {
@@ -1274,6 +1367,12 @@ impl Sidebar {
                     label_rules.push_str(&format!(".{class} {{ color: #{color}; }}\n"));
                     icon.add_css_class(&class);
                 }
+            }
+            if visible_tags.len() > COLLAPSED_TAGS_SHOWN {
+                let hidden_count = visible_tags.len() - COLLAPSED_TAGS_SHOWN;
+                let toggle = tag_toggle_row(account.id, hidden_count);
+                self.list.append(&toggle.row);
+                self.tag_toggles.borrow_mut().push(toggle);
             }
         }
         self.label_css.load_from_string(&label_rules);
@@ -1291,14 +1390,21 @@ impl Sidebar {
     /// Adds the row, or the run of rows, that one place in the layout
     /// stands for.
     fn add_place(&self, place: Place, vips: &[(String, String)]) {
+        self.add_place_with_menu(place, vips, None);
+    }
+
+    fn add_place_with_menu(
+        &self,
+        place: Place,
+        vips: &[(String, String)],
+        menu: Option<&gio::Menu>,
+    ) {
+        let add = |mailbox, name: &str, icon: &str| {
+            self.add_mailbox_with_menu(mailbox, name, icon, 0, menu)
+        };
         match place {
             Place::Unified(which) => {
-                let row = self.add_mailbox(
-                    Mailbox::Unified(which),
-                    &which.unified_name(),
-                    which.icon(),
-                    0,
-                );
+                let row = add(Mailbox::Unified(which), &which.unified_name(), which.icon());
                 if which == Standard::Flagged
                     && let Some(icon) = row.child().and_then(|c| c.first_child())
                 {
@@ -1315,7 +1421,7 @@ impl Sidebar {
                     emails: vips.iter().map(|(e, _)| e.clone()).collect(),
                     name: gettext("VIPs"),
                 };
-                let row = self.add_mailbox(everyone, &gettext("VIPs"), "starred-symbolic", 0);
+                let row = add(everyone, &gettext("VIPs"), "starred-symbolic");
                 if let Some(icon) = row.child().and_then(|c| c.first_child()) {
                     icon.add_css_class("sidebar-vip");
                 }
@@ -1353,35 +1459,27 @@ impl Sidebar {
                 // Send Later has the tray with an arrow, which the mockup
                 // pictures; the Outbox has a tray holding a letter, and
                 // `set_counts` swaps in a warning while a send has failed.
-                self.add_mailbox(
+                add(
                     Mailbox::Outbox,
                     &gettext("Outbox"),
                     sections::outbox_icon(0),
-                    0,
                 );
             }
             Place::Scheduled => {
-                self.add_mailbox(
+                add(
                     Mailbox::Scheduled,
                     &gettext("Send Later"),
                     "penguin-mail-outbox-symbolic",
-                    0,
                 );
             }
             Place::Reminders => {
-                self.add_mailbox(
-                    Mailbox::Reminders,
-                    &gettext("Remind Me"),
-                    "alarm-symbolic",
-                    0,
-                );
+                add(Mailbox::Reminders, &gettext("Remind Me"), "alarm-symbolic");
             }
             Place::FollowUp => {
-                self.add_mailbox(
+                add(
                     Mailbox::FollowUp,
                     &gettext("Follow Up"),
                     "appointment-soon-symbolic",
-                    0,
                 );
             }
             Place::Folder(folder) => {
@@ -1389,7 +1487,7 @@ impl Sidebar {
                     account_id: None,
                     folder,
                 };
-                self.add_mailbox(mailbox, &folder.name(), folder.icon(), 0);
+                add(mailbox, &folder.name(), folder.icon());
             }
         }
     }
@@ -1397,6 +1495,17 @@ impl Sidebar {
     /// Adds a mailbox row. `depth` indents it: 0 for the unified views, 1
     /// for an account's mailboxes, and one more per level of label nesting.
     fn add_mailbox(&self, mailbox: Mailbox, name: &str, icon: &str, depth: u32) -> gtk::ListBoxRow {
+        self.add_mailbox_with_menu(mailbox, name, icon, depth, None)
+    }
+
+    fn add_mailbox_with_menu(
+        &self,
+        mailbox: Mailbox,
+        name: &str,
+        icon: &str,
+        depth: u32,
+        extra: Option<&gio::Menu>,
+    ) -> gtk::ListBoxRow {
         let trash = match &mailbox {
             Mailbox::Folder {
                 account_id,
@@ -1407,9 +1516,23 @@ impl Sidebar {
         let row = self.add_row(mailbox, name, icon, depth, true);
         if let Some(account_id) = trash {
             let menu = trash_menu(account_id);
+            if let Some(extra) = extra {
+                menu.append_section(None, extra);
+            }
             row_menu(&row, &menu, Filing::Folders, name);
+        } else if let Some(menu) = extra {
+            row_menu(&row, menu, Filing::Folders, name);
         }
         row
+    }
+
+    pub fn visible_mailbox_keys(&self) -> Vec<String> {
+        self.rows
+            .borrow()
+            .iter()
+            .filter(|row| row.row.is_visible())
+            .filter_map(|row| row.mailbox_section_key.clone())
+            .collect()
     }
 
     /// Adds a row for a group, a server folder that holds only other
@@ -1550,9 +1673,10 @@ impl Sidebar {
             .visible(false)
             .build();
         content.append(&count);
+        let norvi = crate::packaging::BUILT_FOR == crate::packaging::Packaging::Norvi;
         let row = gtk::ListBoxRow::builder()
             .child(&content)
-            .visible(!sections::hidden_until_used(&mailbox))
+            .visible(!sections::hidden_until_used(&mailbox, norvi))
             .selectable(opens)
             .activatable(opens)
             .build();
@@ -1582,6 +1706,9 @@ impl Sidebar {
             mailbox,
             name: name.to_string(),
             count,
+            mailbox_section_key: None,
+            tag_overflow: false,
+            shown: Cell::new(None),
         });
         row
     }
@@ -1589,8 +1716,14 @@ impl Sidebar {
     /// Selects `mailbox` without reporting it as a user choice.
     pub fn select(&self, mailbox: &Mailbox) {
         let was_muted = self.muted.replace(true);
+        let norvi = crate::packaging::BUILT_FOR == crate::packaging::Packaging::Norvi;
         let rows = self.rows.borrow();
-        let row = rows.iter().find(|r| &r.mailbox == mailbox).or(rows.first());
+        let row = rows.iter().find(|r| &r.mailbox == mailbox);
+        if let Some(row) = row
+            && sections::hidden_until_used(&row.mailbox, norvi)
+        {
+            row.row.set_visible(true);
+        }
         self.list.select_row(row.map(|r| &r.row));
         self.muted.set(was_muted);
     }
@@ -1615,12 +1748,20 @@ impl Sidebar {
         use mailrs_sync::mailbox::SmartCountState;
         let counts = &result.mailboxes;
         let selected = self.list.selected_row();
+        let norvi = crate::packaging::BUILT_FOR == crate::packaging::Packaging::Norvi;
         for row in self.rows.borrow().iter() {
             let count = counts.get(&row.mailbox).copied().unwrap_or(0);
-            if sections::hidden_until_used(&row.mailbox) {
-                // Each flag colour shows only while in use.
+            if sections::hidden_until_used(&row.mailbox, norvi)
+                && (matches!(row.mailbox, Mailbox::Flag(_)) || counts.contains_key(&row.mailbox))
+            {
                 row.row
                     .set_visible(count > 0 || selected.as_ref() == Some(&row.row));
+            }
+            // The label, tooltip and spoken name follow only the count and
+            // the state, so an unchanged row is left alone.
+            let state = result.smart.get(&row.mailbox).copied();
+            if row.shown.replace(Some((count, state))) == Some((count, state)) {
+                continue;
             }
             let is_drafts = row.mailbox.standard() == Some(Standard::Drafts)
                 || matches!(
@@ -1630,6 +1771,7 @@ impl Sidebar {
                         | Mailbox::Reminders
                         | Mailbox::FollowUp
                         | Mailbox::Flag(_)
+                        | Mailbox::Plugin(_)
                 );
             let shown = count > 0 && (row.mailbox.counts_unread() || is_drafts);
             if row.mailbox == Mailbox::Outbox
@@ -1644,7 +1786,6 @@ impl Sidebar {
             row.count.set_visible(shown);
             row.count.set_label(&count.to_string());
             if matches!(row.mailbox, Mailbox::Smart(_)) {
-                let state = result.smart.get(&row.mailbox);
                 let description = match state {
                     Some(SmartCountState::Local) => {
                         gettext("Approximate unread message count from downloaded mail")
@@ -1829,6 +1970,11 @@ pub struct Extras {
     pub vips: Vec<(String, String)>,
     /// Smart mailboxes in the user's order.
     pub smart: Vec<mailrs_domain::SmartMailbox>,
+    /// Unified virtual folders contributed by enabled plugins.
+    pub plugin_folders: Vec<mailrs_sync::PluginMailbox>,
+    /// Lower-cased per-account folder names hidden while unified into a
+    /// plugin folder in the main view.
+    pub hidden_account_folders: HashSet<String>,
     /// Names shown instead of account addresses.
     pub names: HashMap<AccountId, String>,
     /// Where the person put each account's labels among their siblings,
@@ -1845,7 +1991,7 @@ pub struct MailboxChoice {
     pub key: String,
     pub mailbox: Mailbox,
     pub name: String,
-    pub icon: &'static str,
+    pub icon: String,
 }
 
 /// Every mailbox a person may put in Favorites. Account addresses make
@@ -1854,14 +2000,15 @@ pub fn mailbox_choices(
     accounts: &[(Account, Vec<Label>)],
     smart: &[mailrs_domain::SmartMailbox],
     vips: &[(String, String)],
+    plugin_folders: &[mailrs_sync::PluginMailbox],
 ) -> Vec<MailboxChoice> {
     let mut choices = Vec::new();
-    let mut add = |key: String, mailbox: Mailbox, name: String, icon: &'static str| {
+    let mut add = |key: String, mailbox: Mailbox, name: String, icon: &str| {
         choices.push(MailboxChoice {
             key,
             mailbox,
             name,
-            icon,
+            icon: icon.to_string(),
         });
     };
     for which in Standard::ALL {
@@ -1922,6 +2069,14 @@ pub fn mailbox_choices(
             "starred-symbolic",
         );
     }
+    for folder in plugin_folders {
+        add(
+            format!("plugin:{}:{}", folder.plugin_id, folder.folder_id),
+            Mailbox::Plugin(folder.clone()),
+            folder.name.clone(),
+            &folder.icon,
+        );
+    }
     for folder in smart {
         add(
             format!("smart:{}", folder.id),
@@ -1977,6 +2132,75 @@ pub fn mailbox_choices(
     choices
 }
 
+/// A disclosure row under an account's category tags when more than
+/// [`COLLAPSED_TAGS_SHOWN`] exist: non-selectable, activatable by click or
+/// keyboard, toggling between the first five tags and the full list.
+fn tag_toggle_row(account_id: AccountId, hidden_count: usize) -> TagToggle {
+    let icon = gtk::Image::builder()
+        .icon_name("penguin-mail-chevron-down-symbolic")
+        .pixel_size(12)
+        .width_request(16)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .build();
+    let label = gtk::Label::builder()
+        .xalign(0.0)
+        .hexpand(true)
+        .ellipsize(pango::EllipsizeMode::End)
+        .build();
+    let content = gtk::Box::builder()
+        .spacing(10)
+        .margin_start(12 + 18)
+        .css_classes(["mailbox-row", "tag-toggle-row"])
+        .build();
+    content.append(&icon);
+    content.append(&label);
+    let row = gtk::ListBoxRow::builder()
+        .child(&content)
+        .selectable(false)
+        .activatable(true)
+        .build();
+    let toggle = TagToggle {
+        account_id,
+        row,
+        icon,
+        label,
+        hidden_count,
+    };
+    update_tag_toggle(&toggle, false);
+    toggle
+}
+
+fn update_tag_toggle(toggle: &TagToggle, expanded: bool) {
+    let text = if expanded {
+        gettext("Show less")
+    } else {
+        let count = toggle.hidden_count.to_string();
+        fill_plural("{count} more", "{count} more", toggle.hidden_count, &[("count", &count)])
+    };
+    let spoken = if expanded {
+        gettext("Show fewer categories")
+    } else {
+        let count = toggle.hidden_count.to_string();
+        fill_plural(
+            "Show {count} more category",
+            "Show {count} more categories",
+            toggle.hidden_count,
+            &[("count", &count)],
+        )
+    };
+    toggle.icon.set_icon_name(Some(if expanded {
+        "penguin-mail-chevron-up-symbolic"
+    } else {
+        "penguin-mail-chevron-down-symbolic"
+    }));
+    toggle.label.set_label(&text);
+    super::name(&toggle.row, &spoken);
+    toggle
+        .row
+        .update_state(&[gtk::accessible::State::Expanded(Some(expanded))]);
+}
+
 /// A small heading between sections. It cannot be selected.
 fn section_title(text: &str) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::builder()
@@ -1996,6 +2220,22 @@ fn section_title(text: &str) -> gtk::ListBoxRow {
     row.set_accessible_role(gtk::AccessibleRole::RowHeader);
     crate::ui::name(&row, text);
     row
+}
+
+/// Changes to the layout of one entry under Mailboxes.
+fn mailbox_menu(key: &str) -> gio::Menu {
+    let menu = gio::Menu::new();
+    let target = key.to_variant();
+    for (label, action) in [
+        (gettext("Move Up"), "win.mailbox-up"),
+        (gettext("Move Down"), "win.mailbox-down"),
+        (gettext("Hide from Sidebar"), "win.mailbox-hide"),
+    ] {
+        let item = gio::MenuItem::new(Some(&label), None);
+        item.set_action_and_target_value(Some(action), Some(&target));
+        menu.append_item(&item);
+    }
+    menu
 }
 
 /// Edit, move, and delete on a right click or long press of a smart mailbox.
@@ -2084,14 +2324,17 @@ fn takes_mail(mailbox: &Mailbox) -> bool {
         Mailbox::Label { .. } => true,
         Mailbox::Folder { .. } => true,
         Mailbox::Flag(_) => true,
+        Mailbox::Plugin(plugin) => plugin.accepts_drop,
+        // A smart folder files each account's mail into that account's own
+        // folder of its name; a search has nowhere to put mail.
+        Mailbox::Smart(smart) => smart.lists_folder().is_some(),
         Mailbox::Search { .. }
         | Mailbox::Scheduled
         | Mailbox::Outbox
         | Mailbox::Reminders
         | Mailbox::FollowUp
         | Mailbox::Vips { .. }
-        | Mailbox::Set { .. }
-        | Mailbox::Smart(_) => false,
+        | Mailbox::Set { .. } => false,
     }
 }
 
@@ -2361,7 +2604,10 @@ fn heading(
             &format!("account-{}", account_color_index(account.id)),
         ])
         .build();
-    content.append(&dot);
+    // The Norvi pane reads in one ink: no account colour dots.
+    if crate::packaging::BUILT_FOR != crate::packaging::Packaging::Norvi {
+        content.append(&dot);
+    }
     content.append(
         &gtk::Label::builder()
             .label(name.map_or(account.email.as_str(), String::as_str))
@@ -2373,11 +2619,6 @@ fn heading(
             .build(),
     );
     let status = status_of(account);
-    let count = gtk::Label::builder()
-        .css_classes(["count", "unread"])
-        .visible(false)
-        .build();
-    content.append(&count);
     if let Some((icon, tip)) = status {
         let image = gtk::Image::builder()
             .icon_name(icon)
@@ -2394,6 +2635,12 @@ fn heading(
         }
         content.append(&image);
     }
+    let count = gtk::Label::builder()
+        .css_classes(["count", "unread"])
+        .halign(gtk::Align::End)
+        .valign(gtk::Align::Center)
+        .visible(false)
+        .build();
     let menu = gio::Menu::new();
     let item = |label: &str, action: &str| {
         let item = gio::MenuItem::new(Some(label), None);
@@ -2445,6 +2692,7 @@ fn heading(
         .menu_model(&menu)
         .css_classes(["flat", "circular", "account-options"])
         .valign(gtk::Align::Center)
+        .halign(gtk::Align::End)
         .tooltip_text(gettext("Account options"))
         .build();
     super::name(
@@ -2455,13 +2703,29 @@ fn heading(
         ),
     );
     super::name_menu_items_of(&options);
-    content.append(&options);
+    // Lay the options button over the count so the count sits on the same
+    // right edge as every mailbox row above it, and swaps cleanly with the
+    // button on hover, focus, or while the account menu is open.
+    let end = gtk::Overlay::builder().css_classes(["account-end"]).build();
+    end.set_child(Some(&count));
+    end.add_overlay(&options);
+    end.set_measure_overlay(&options, true);
+    content.append(&end);
     let row = gtk::ListBoxRow::builder()
         .child(&content)
         .css_classes(["account-heading"])
         .selectable(false)
         .activatable(true)
         .build();
+    let weak = row.downgrade();
+    options.connect_active_notify(move |options| {
+        if let Some(row) = weak.upgrade() {
+            match options.is_active() {
+                true => row.add_css_class("options-open"),
+                false => row.remove_css_class("options-open"),
+            }
+        }
+    });
     // One `win.` action serves every account's menu, so it cannot be off
     // for one account. The row holds this account's own Rules, Hide My
     // Email and Automatic Reply, each off when the account lacks it;
@@ -2793,6 +3057,45 @@ mod tests {
     fn standard_mailboxes_take_dropped_mail() {
         for which in Standard::ALL {
             assert!(takes_mail(&Mailbox::Unified(which)), "{which:?}");
+        }
+        let plugin = mailrs_sync::PluginMailbox {
+            plugin_id: "auto-unsubscribe".into(),
+            folder_id: "queue".into(),
+            name: "Auto-Unsubscribe".into(),
+            icon: "action-unavailable-symbolic".into(),
+            linked_folder: Some("Unsubscribe Queue".into()),
+            empty_title: String::new(),
+            empty_description: String::new(),
+            accepts_drop: true,
+        };
+        assert!(takes_mail(&Mailbox::Plugin(plugin.clone())));
+        assert!(!takes_mail(&Mailbox::Plugin(mailrs_sync::PluginMailbox {
+            accepts_drop: false,
+            ..plugin
+        })));
+        let folder = mailrs_domain::SmartMailbox {
+            folder: Some("Newsletters".into()),
+            trash_sent_without_asking: false,
+            unread_count: Default::default(),
+            id: "smart-news".into(),
+            name: "Newsletters".into(),
+            account: None,
+            match_all: true,
+            conditions: vec![],
+        };
+        assert!(takes_mail(&Mailbox::Smart(folder.clone())));
+        let narrowed = mailrs_domain::SmartMailbox {
+            conditions: vec![mailrs_domain::smart::Condition {
+                field: mailrs_domain::smart::Field::From,
+                value: "ann@example.com".into(),
+            }],
+            ..folder
+        };
+        assert!(
+            !takes_mail(&Mailbox::Smart(narrowed)),
+            "a search inside the folder takes no mail"
+        );
+        for which in Standard::ALL {
             assert!(
                 takes_mail(&Mailbox::Standard {
                     account_id: 1,
@@ -2943,6 +3246,283 @@ pub(crate) mod checks {
         }
         window.set_content(gtk::Widget::NONE);
         a_folder_menu_is_built_when_it_opens();
+        account_heading_counts_align_with_mailbox_counts();
+        account_tags_collapse_to_five_with_caret_toggle();
+        norvi_icon_resources_are_bundled();
+    }
+
+    /// Account heading unread counts at the bottom of the sidebar sit on the
+    /// same right edge as mailbox row counts above them, with the options
+    /// button overlaid rather than taking horizontal space beside the count.
+    fn account_heading_counts_align_with_mailbox_counts() {
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(include_str!("../../data/style.css"));
+        let display = gdk::Display::default();
+        if let Some(display) = &display {
+            gtk::style_context_add_provider_for_display(
+                display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+        let sidebar = Sidebar::new(|_| {}, |_| false, |_| {});
+        let accounts = vec![
+            (
+                Account {
+                    id: 1,
+                    email: "you@example.com".into(),
+                    state: AccountState::Ok,
+                    provider: Provider::Microsoft,
+                    provider_name: Some("Microsoft 365".into()),
+                },
+                Vec::new(),
+            ),
+            (
+                Account {
+                    id: 2,
+                    email: "accounts@example.org".into(),
+                    state: AccountState::Ok,
+                    provider: Provider::Microsoft,
+                    provider_name: Some("Microsoft 365".into()),
+                },
+                Vec::new(),
+            ),
+        ];
+        sidebar.rebuild(
+            &accounts,
+            &Extras::default(),
+            &Mailbox::Unified(Standard::Inbox),
+            |_| Offers::EVERYTHING,
+        );
+        let mut counts = mailrs_sync::mailbox::Counts::default();
+        counts.mailboxes.insert(Mailbox::Unified(Standard::Inbox), 14);
+        counts.mailboxes.insert(
+            Mailbox::Folder {
+                account_id: None,
+                folder: Folder::Trash,
+            },
+            7,
+        );
+        counts.mailboxes.insert(
+            Mailbox::Standard {
+                account_id: 1,
+                which: Standard::Inbox,
+            },
+            14,
+        );
+        sidebar.set_counts(&counts);
+
+        let window = adw::Window::builder()
+            .default_width(260)
+            .default_height(600)
+            .content(&sidebar.page)
+            .build();
+        window.present();
+        let context = glib::MainContext::default();
+        for _ in 0..40 {
+            if !context.iteration(false) {
+                break;
+            }
+        }
+        sidebar.list.allocate(260, 600, -1, None);
+
+        let mailbox_count = sidebar
+            .rows
+            .borrow()
+            .iter()
+            .find(|r| r.mailbox == Mailbox::Unified(Standard::Inbox))
+            .expect("unified inbox row")
+            .count
+            .clone();
+        let trash_count = sidebar
+            .rows
+            .borrow()
+            .iter()
+            .find(|r| {
+                r.mailbox
+                    == Mailbox::Folder {
+                        account_id: None,
+                        folder: Folder::Trash,
+                    }
+            })
+            .expect("unified trash row")
+            .count
+            .clone();
+        let heading_count = sidebar
+            .headings
+            .borrow()
+            .first()
+            .expect("first account heading")
+            .count
+            .clone();
+        assert!(mailbox_count.is_visible());
+        assert!(trash_count.is_visible());
+        assert!(heading_count.is_visible());
+        let mailbox_bounds = mailbox_count
+            .compute_bounds(&sidebar.list)
+            .expect("mailbox count bounds");
+        let trash_bounds = trash_count
+            .compute_bounds(&sidebar.list)
+            .expect("trash count bounds");
+        let heading_bounds = heading_count
+            .compute_bounds(&sidebar.list)
+            .expect("heading count bounds");
+        let mailbox_right = mailbox_bounds.x() + mailbox_bounds.width();
+        let trash_right = trash_bounds.x() + trash_bounds.width();
+        let heading_right = heading_bounds.x() + heading_bounds.width();
+        assert!(
+            (mailbox_right - heading_right).abs() <= 1.0,
+            "account heading count right edge ({heading_right:.2}) should align with mailbox count right edge ({mailbox_right:.2})"
+        );
+        assert!(
+            (trash_right - heading_right).abs() <= 1.0,
+            "account heading count right edge ({heading_right:.2}) should align with overlaid mailbox count right edge ({trash_right:.2})"
+        );
+        window.set_content(gtk::Widget::NONE);
+        window.close();
+        if let Some(display) = &display {
+            gtk::style_context_remove_provider_for_display(display, &provider);
+        }
+    }
+
+    /// An account with more than five Outlook category tags shows only the
+    /// first five by default and folds the rest behind a caret toggle row.
+    fn account_tags_collapse_to_five_with_caret_toggle() {
+        let sidebar = Sidebar::new(|_| {}, |_| false, |_| {});
+        let tags: Vec<Label> = (1..=8)
+            .map(|n| Label {
+                account_id: 1,
+                id: format!("category:Tag {n}"),
+                name: format!("Tag {n}"),
+                kind: mailrs_domain::LabelKind::Tag,
+                color: Some("#004e8c".into()),
+                role: None,
+            })
+            .collect();
+        let accounts = vec![(
+            Account {
+                id: 1,
+                email: "you@example.com".into(),
+                state: AccountState::Ok,
+                provider: Provider::Microsoft,
+                provider_name: Some("Microsoft 365".into()),
+            },
+            tags,
+        )];
+        sidebar.rebuild(
+            &accounts,
+            &Extras::default(),
+            &Mailbox::Unified(Standard::Inbox),
+            |_| Offers::EVERYTHING,
+        );
+
+        let visible_tag_names = || -> Vec<String> {
+            sidebar
+                .rows
+                .borrow()
+                .iter()
+                .filter(|r| matches!(r.mailbox, Mailbox::Label { .. }) && r.row.is_visible())
+                .map(|r| r.name.clone())
+                .collect()
+        };
+        assert_eq!(
+            visible_tag_names(),
+            vec!["Tag 1", "Tag 2", "Tag 3", "Tag 4", "Tag 5"]
+        );
+        let toggle = sidebar
+            .tag_toggles
+            .borrow()
+            .first()
+            .expect("tag toggle row")
+            .row
+            .clone();
+        assert!(toggle.is_visible());
+        assert_eq!(
+            sidebar.tag_toggles.borrow()[0].label.label().as_str(),
+            "3 more"
+        );
+        assert_eq!(
+            sidebar.tag_toggles.borrow()[0].icon.icon_name().as_deref(),
+            Some("penguin-mail-chevron-down-symbolic")
+        );
+
+        // Activating the caret row expands all remaining tags.
+        toggle.activate();
+        assert_eq!(visible_tag_names().len(), 8);
+        assert_eq!(
+            sidebar.tag_toggles.borrow()[0].label.label().as_str(),
+            "Show less"
+        );
+        assert_eq!(
+            sidebar.tag_toggles.borrow()[0].icon.icon_name().as_deref(),
+            Some("penguin-mail-chevron-up-symbolic")
+        );
+
+        // Selecting an overflow tag keeps it visible even after collapsing.
+        sidebar.select(&Mailbox::Label {
+            account_id: 1,
+            label_id: "category:Tag 7".into(),
+            name: "Tag 7".into(),
+        });
+        toggle.activate();
+        assert_eq!(
+            visible_tag_names(),
+            vec!["Tag 1", "Tag 2", "Tag 3", "Tag 4", "Tag 5", "Tag 7"]
+        );
+
+        // Collapsing the account hides the caret row as well.
+        sidebar.select(&Mailbox::Unified(Standard::Inbox));
+        let heading = sidebar.headings.borrow()[0].row.clone();
+        heading.activate();
+        assert!(visible_tag_names().is_empty());
+        assert!(!toggle.is_visible());
+
+        // A hidden mailbox can remain open without selecting another row.
+        let hidden = Extras {
+            sidebar: SidebarLayout {
+                hidden: vec!["section:favorites".into(), "all:inbox".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        sidebar.rebuild(
+            &accounts,
+            &hidden,
+            &Mailbox::Unified(Standard::Inbox),
+            |_| Offers::EVERYTHING,
+        );
+        assert!(sidebar.list.selected_row().is_none());
+    }
+
+    /// The full-color launcher and the panel glyphs use separate resources.
+    fn norvi_icon_resources_are_bundled() {
+        let manifest = include_str!("../../data/penguin-mail.gresource.xml");
+        for alias in [
+            "icons/16x16/apps/com.norvitech.Mailbox.png",
+            "icons/64x64/apps/com.norvitech.Mailbox.png",
+            "icons/512x512@2/apps/com.norvitech.Mailbox.png",
+            "icons/scalable/apps/com.norvitech.Mailbox-symbolic.svg",
+            "icons/scalable/apps/com.norvitech.Mailbox-unread.svg",
+            "icons/scalable/apps/com.norvitech.Mailbox-unread-symbolic.svg",
+        ] {
+            assert!(
+                manifest.contains(&format!("alias=\"{alias}\"")),
+                "{alias} is missing from penguin-mail.gresource.xml"
+            );
+        }
+        let small = include_bytes!("../../data/norvi/icons/16x16/apps/com.norvitech.Mailbox.png");
+        let hires =
+            include_bytes!("../../data/norvi/icons/512x512@2/apps/com.norvitech.Mailbox.png");
+        for (png, size) in [(&small[..], 16_u32), (&hires[..], 1024_u32)] {
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert_eq!(&png[16..20], size.to_be_bytes().as_slice());
+            assert_eq!(&png[20..24], size.to_be_bytes().as_slice());
+        }
+
+        let unread =
+            include_str!("../../data/norvi/icons/scalable/apps/com.norvitech.Mailbox-unread.svg");
+        assert!(unread.contains("color:#ffffff"));
+        assert!(!unread.contains("<image"));
     }
 
     /// A folder row holds no popover until its menu opens. Hundreds of

@@ -18,8 +18,9 @@ pub use auth::{
 };
 pub use calendar::{
     Attendee, CALENDAR_COLORS, GraphCalendar, GraphEvent, Location, OnlineMeeting,
-    PatternedRecurrence, RecurrencePattern, RecurrenceRange, Response, ResponseStatus,
-    nearest_color,
+    FreeBusyError, GraphTimeZone, GraphWorkingHours, PatternedRecurrence, RecurrencePattern,
+    RecurrenceRange, Response, ResponseStatus, SCHEDULES_PER_CALL, ScheduleInformation,
+    ScheduleItem, nearest_color,
 };
 pub use error::{GraphError, classify};
 pub use http::{
@@ -27,8 +28,8 @@ pub use http::{
     Method, PAGE_SIZE, Page,
 };
 pub use mail::{
-    AttachmentInfo, ExtendedProperty, Fields, Flag, Header, Listing, MailFolder, MasterCategory,
-    Message, MessageBody, MessagePatch, Override, SIZE_PROPERTY, Write,
+    AttachmentInfo, DeltaQuery, ExtendedProperty, Fields, Flag, Header, Listing, MailFolder,
+    MasterCategory, Message, MessageBody, MessagePatch, Override, SIZE_PROPERTY, Write,
 };
 pub use model::{DateTimeZone, EmailAddress, ItemBody, Recipient, Removed};
 pub use people::{ContactFolder, GraphContact};

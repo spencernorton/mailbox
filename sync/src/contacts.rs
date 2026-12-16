@@ -16,20 +16,26 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mailrs_domain::{AccountId, Address, EpochMillis};
+use mailrs_domain::query::{Query, Term, is_free_text, names_person};
+use mailrs_domain::{Account, AccountId, Address, EpochMillis, Role};
 use mailrs_gmail::{ContactFields, GmailError, Person};
 use mailrs_store::Db;
 use mailrs_store::address_book::{self, Contact};
 use mailrs_store::contact_offers::{self, Answer};
-use mailrs_store::contacts::is_automated;
+use mailrs_store::contacts::{Suggestion, is_automated};
 
 use crate::settings::Permitted;
-use crate::{Accounts, AnyContacts, BackendError, ContactsService, SyncError, now_millis};
+use crate::{
+    Accounts, AnyContacts, BackendError, ContactsService, MailBackend, SearchQuery, SyncError,
+    Want, now_millis,
+};
 
 /// How long a stored address book counts as current. Contacts change far
 /// more slowly than mail, and a refresh with a sync token costs one call,
 /// so six hours keeps the app honest without spending anything.
 pub const REFRESH_AFTER: EpochMillis = 6 * 60 * 60 * 1000;
+
+const MAIL_LOOKUP_LIMIT: usize = 8;
 
 /// Pages one refresh reads before it gives up. An address book past this
 /// is either enormous or a page token that never advances.
@@ -85,6 +91,70 @@ impl<A: Accounts> ContactBook<A> {
     /// to it gives the file to show.
     pub fn photo_dir(&self) -> &Path {
         &self.photos
+    }
+
+    /// Looks past the sync window when the saved contacts and recent mail
+    /// have no suggestion. Only matching addresses in message headers can
+    /// become suggestions. The search uses the accounts already signed in.
+    pub async fn find_in_mail(&self, accounts: &[Account], text: &str) -> Vec<Suggestion> {
+        let text = text.trim();
+        if !is_free_text(text) || text.chars().count() < 3 {
+            return Vec::new();
+        }
+        let query = SearchQuery::Tree(Query::Or(vec![
+            Query::term(Term::From(text.to_string())),
+            Query::term(Term::To(text.to_string())),
+        ]));
+        let loads = accounts
+            .iter()
+            .filter_map(|a| self.accounts.account(a.id))
+            .map(|sync| {
+                let query = &query;
+                async move {
+                    let mail = &sync.services().mail;
+                    let refs = mail.search(query, MAIL_LOOKUP_LIMIT).await?;
+                    if refs.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let wants = refs.into_iter().map(Want::from).collect();
+                    mail.fetch(wants).await.map(|found| found.metas)
+                }
+            });
+        let text = text.to_lowercase();
+        let mut seen: HashSet<String> = accounts.iter().map(|a| a.email.to_lowercase()).collect();
+        let mut messages: Vec<_> = futures::future::join_all(loads)
+            .await
+            .into_iter()
+            .filter_map(Result::ok)
+            .flatten()
+            .collect();
+        messages.sort_by_key(|message| std::cmp::Reverse(message.date));
+        messages
+            .into_iter()
+            .filter(|m| !m.in_role(Role::Junk) && !m.in_role(Role::Trash))
+            .flat_map(|m| {
+                m.from
+                    .into_iter()
+                    .chain(m.to)
+                    .chain(m.cc)
+                    .map(move |a| (a, m.date))
+            })
+            .filter(|(a, _)| {
+                names_person(a, &text)
+                    && !is_automated(&a.email)
+                    && seen.insert(a.email.to_lowercase())
+            })
+            .map(|(a, date)| Suggestion {
+                name: a.name,
+                email: a.email,
+                organization: None,
+                photo_file: None,
+                accounts: Vec::new(),
+                score: 1,
+                last_seen: date,
+            })
+            .take(MAIL_LOOKUP_LIMIT)
+            .collect()
     }
 
     /// Reads the account's contacts from Google and stores them, then

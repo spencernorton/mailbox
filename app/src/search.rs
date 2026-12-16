@@ -13,10 +13,12 @@ pub struct Suggestion {
     pub label: String,
     /// The whole search to run when picked.
     pub query: String,
+    /// The address shown and copied for a person.
+    pub address: Option<String>,
 }
 
 /// Suggestions for the word being typed at the end of `text`: the subject,
-/// people it could be from or to, and labels it could name.
+/// people involved in the mail, and labels it could name.
 pub fn suggestions(text: &str, contacts: &[Person], labels: &[String]) -> Vec<Suggestion> {
     if text.ends_with(char::is_whitespace) {
         return Vec::new();
@@ -29,25 +31,27 @@ pub fn suggestions(text: &str, contacts: &[Person], labels: &[String]) -> Vec<Su
     let with = |term: String| format!("{head}{term}");
     // The query beside each label is Gmail's search language and stays
     // as Gmail spells it.
-    let mut out = vec![Suggestion {
+    let mut out = Vec::new();
+    let mut people = suggest(contacts, text, &[], 4, None);
+    let head = if people.is_empty() {
+        people = suggest(contacts, word, &[], 4, None);
+        head
+    } else {
+        ""
+    };
+    for person in &people {
+        let email = &person.email;
+        out.push(Suggestion {
+            label: person.display().to_owned(),
+            query: format!("{head}{{from:{email} to:{email}}}"),
+            address: Some(email.clone()),
+        });
+    }
+    out.push(Suggestion {
         label: fill(&gettext("Subject contains “{words}”"), &[("words", word)]),
         query: with(format!("subject:{word}")),
-    }];
-    let people = suggest(contacts, word, &[], 4, None);
-    for person in &people {
-        let name = person.name.as_deref().unwrap_or(&person.email);
-        out.push(Suggestion {
-            label: fill(&gettext("From {person}"), &[("person", name)]),
-            query: with(format!("from:{}", person.email)),
-        });
-    }
-    if let Some(first) = people.first() {
-        let name = first.name.as_deref().unwrap_or(&first.email);
-        out.push(Suggestion {
-            label: fill(&gettext("To {person}"), &[("person", name)]),
-            query: with(format!("to:{}", first.email)),
-        });
-    }
+        address: None,
+    });
     let lower = word.to_lowercase();
     for label in labels
         .iter()
@@ -71,6 +75,7 @@ pub fn suggestions(text: &str, contacts: &[Person], labels: &[String]) -> Vec<Su
                 &[("label", &label.replace('/', " › "))],
             ),
             query: with(format!("label:{slug}")),
+            address: None,
         });
     }
     out
@@ -97,13 +102,18 @@ mod tests {
         assert_eq!(
             queries,
             [
+                "invoice {from:ann@example.com to:ann@example.com}",
                 "invoice subject:an",
-                "invoice from:ann@example.com",
-                "invoice to:ann@example.com",
                 "invoice label:work-annual",
             ]
         );
-        assert_eq!(found[1].label, "From Ann Lee");
+        assert_eq!(found[0].label, "Ann Lee");
+        assert_eq!(found[0].address.as_deref(), Some("ann@example.com"));
+        assert_eq!(found[1].address, None);
+        assert_eq!(
+            suggestions("Ann Lee", &contacts, &labels)[0].query,
+            "{from:ann@example.com to:ann@example.com}"
+        );
         assert!(suggestions("invoice ", &contacts, &labels).is_empty());
         assert!(suggestions("from:an", &contacts, &labels).is_empty());
         assert!(suggestions("a", &contacts, &labels).is_empty());

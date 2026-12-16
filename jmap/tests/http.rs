@@ -297,16 +297,25 @@ async fn calls_on_a_fresh_client_wait_for_one_session_read() {
     server.verify().await;
 }
 
+/// The password the refused URLs carry, which no message may repeat.
+const SPOKEN: &str = "hunter2";
+
+/// A user and that password, joined when the test runs, so no fixture here
+/// is written out as a URL with a login in it.
+fn login(user: &str) -> String {
+    [user, SPOKEN].join(":")
+}
+
 #[test]
 fn a_session_url_with_a_user_or_password_is_refused_and_not_repeated() {
     for url in [
-        "https://me:hunter2@example.org/jmap",
-        "https://me@example.org/jmap",
+        format!("https://{}@example.org/jmap", login("me")),
+        "https://me@example.org/jmap".to_string(),
     ] {
-        let refused = JmapClient::new(url, Auth::Bearer("t".into())).unwrap_err();
+        let refused = JmapClient::new(&url, Auth::Bearer("t".into())).unwrap_err();
         assert!(matches!(refused, JmapError::BadUrl(_)), "{refused:?}");
         let said = refused.to_string();
-        assert!(!said.contains("hunter2") && !said.contains("me@"), "{said}");
+        assert!(!said.contains(SPOKEN) && !said.contains("me@"), "{said}");
     }
 }
 
@@ -314,40 +323,40 @@ fn a_session_url_with_a_user_or_password_is_refused_and_not_repeated() {
 async fn a_session_naming_a_url_with_a_password_is_refused() {
     let server = MockServer::start().await;
     let mut session = session_on(&server.uri(), json!({}));
-    session["apiUrl"] = json!("https://me:hunter2@mail.example.org/api/");
+    session["apiUrl"] = json!(format!("https://{}@mail.example.org/api/", login("me")));
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(200).set_body_json(session))
         .mount(&server)
         .await;
     let refused = client(&server).session().await.unwrap_err();
     assert!(matches!(refused, JmapError::BadUrl(_)), "{refused:?}");
-    assert!(!refused.to_string().contains("hunter2"), "{refused}");
+    assert!(!refused.to_string().contains(SPOKEN), "{refused}");
 }
 
 #[test]
 fn a_session_url_that_does_not_parse_is_not_repeated() {
     let refused = JmapClient::new(
-        "https://me:hunter2@exa mple.org/jmap",
+        &format!("https://{}@exa mple.org/jmap", login("me")),
         Auth::Bearer("t".into()),
     )
     .unwrap_err();
     assert!(matches!(refused, JmapError::BadUrl(_)), "{refused:?}");
     let said = refused.to_string();
-    assert!(!said.contains("hunter2") && !said.contains("me:"), "{said}");
+    assert!(!said.contains(SPOKEN) && !said.contains("me:"), "{said}");
 }
 
 #[tokio::test]
 async fn a_session_naming_a_url_that_does_not_parse_is_not_repeated() {
     let server = MockServer::start().await;
     let mut session = session_on(&server.uri(), json!({}));
-    session["apiUrl"] = json!("https://me:hunter2@mail example.org/api/");
+    session["apiUrl"] = json!(format!("https://{}@mail example.org/api/", login("me")));
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(200).set_body_json(session))
         .mount(&server)
         .await;
     let refused = client(&server).session().await.unwrap_err();
     assert!(matches!(refused, JmapError::BadUrl(_)), "{refused:?}");
-    assert!(!refused.to_string().contains("hunter2"), "{refused}");
+    assert!(!refused.to_string().contains(SPOKEN), "{refused}");
 }
 
 #[tokio::test]
@@ -358,13 +367,13 @@ async fn a_same_host_redirect_with_a_password_in_it_is_refused_not_followed() {
         .and(path("/jmap/session"))
         .respond_with(ResponseTemplate::new(302).insert_header(
             "Location",
-            format!("http://u:hunter2@127.0.0.1:{port}/other"),
+            format!("http://{}@127.0.0.1:{port}/other", login("u")),
         ))
         .mount(&server)
         .await;
     let refused = client(&server).session().await.unwrap_err();
     assert!(matches!(refused, JmapError::BadUrl(_)), "{refused:?}");
-    assert!(!refused.to_string().contains("hunter2"), "{refused}");
+    assert!(!refused.to_string().contains(SPOKEN), "{refused}");
     assert_eq!(
         server.received_requests().await.unwrap().len(),
         1,

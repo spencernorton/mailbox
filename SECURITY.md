@@ -1,38 +1,37 @@
-# Security
+# Security policy
 
-Penguin Mail holds OAuth tokens for Gmail accounts and renders mail from
-strangers, so a flaw can expose someone's mail.
+## Reporting a vulnerability
 
-Report a vulnerability privately through
-[GitHub's security advisories](https://github.com/c9dev/penguin-mail/security/advisories/new),
-not in a public issue. Include the version, the steps that show the
-problem, and what an attacker gains.
+Please report vulnerabilities privately through GitHub:
+**[Report a vulnerability](https://github.com/spencernorton/mailbox/security/advisories/new)**.
+Do not open a public issue, and do not include real passwords, tokens, mail,
+account addresses or personal paths in the report: a description and a minimal
+reproduction are enough.
 
-Only the latest release gets fixes.
+There is no e-mail address for security reports; the advisory form is the
+only channel, and it is the one that is monitored. You will get an
+acknowledgement within a week. Fixes ship as a tagged release; the advisory
+is published once the release is out, and credits you unless you ask
+otherwise.
 
-## What we check on a pull request
+## Supported versions
 
-A mail client holds passwords and tokens, so a pull request gets more
-than a code review. Expect these:
+Only the latest tagged release is supported. Mailbox has no LTS line.
 
-- `cargo deny check` against [deny.toml](deny.toml). Every crate must come
-  from crates.io under a licence that combines with GPL-3.0-or-later, with
-  no known vulnerability and no yanked release. A git dependency fails.
-- GitHub's dependency review, which fails on a new dependency with a high
-  or critical advisory.
-- [zizmor](https://docs.zizmor.sh) over every workflow. Actions are pinned
-  by commit, checkouts keep no token, and no workflow builds pull request
-  code with secrets in reach.
-- A list of what to read closely, on the run's summary page: build scripts,
-  crates new to `Cargo.lock` and which are proc macros, added `unsafe`,
-  added binary files, and long or base64-looking lines. A binary file
-  outside `docs/`, `app/data/` or `testmail/` fails the check.
-- The `security-review` label and a review from the code owner, for
-  changes to workflows, scripts, packaging, manifests, build scripts, the
-  app's data files, and the code that signs in or keeps secrets. See
-  [.github/CODEOWNERS](.github/CODEOWNERS).
+## Scope
 
-Keep a pull request to one purpose. Explain each new dependency: what it
-does for the change and why the standard library or a crate already in
-`Cargo.lock` does not do it. We close a pull request that hides a change
-inside a large reformat, a regenerated file or a binary.
+In scope: this repository's code and the packages it ships.
+Out of scope: the mail and calendar servers Mailbox connects to, and the
+upstream Penguin Mail project's own releases.
+
+## What Mailbox does with credentials and data
+
+- **Passwords and sign-in tokens** live in your desktop's keyring (the Secret
+  Service), never in a file Mailbox writes.
+- **Mail, calendars and contacts** are kept in a local store under
+  `~/.local/share/penguin-mail/`, readable only by your user (`0700`).
+- **Mailbox talks to your own mail and calendar servers**, and to the sign-in
+  services of Microsoft and Google when you add such an account. No NorviTech
+  server sits in the middle, and nothing is sent anywhere for telemetry.
+- **The sign-in client IDs** compiled into the package identify the app to
+  Microsoft and Google; they are public by design and grant nothing on their own.

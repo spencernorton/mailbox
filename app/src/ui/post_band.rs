@@ -624,11 +624,6 @@ impl Art {
     }
 }
 
-/// Whether the desktop lets things move.
-fn animations_on() -> bool {
-    gtk::Settings::default().is_some_and(|s| s.is_gtk_enable_animations())
-}
-
 impl Marks {
     fn new(scale: f32) -> Marks {
         let marks: Marks = glib::Object::builder()
@@ -645,6 +640,17 @@ impl Marks {
                     marks.restart_loops();
                 }
             });
+            // GTK 4.22 added the reduced-motion setting; an older one has
+            // nothing to watch.
+            const REDUCED: &str = "gtk-interface-reduced-motion";
+            if settings.find_property(REDUCED).is_some() {
+                let weak = marks.downgrade();
+                settings.connect_notify_local(Some(REDUCED), move |_, _| {
+                    if let Some(marks) = weak.upgrade() {
+                        marks.restart_loops();
+                    }
+                });
+            }
         }
         marks
     }
@@ -695,7 +701,7 @@ impl Marks {
     fn restart_loops(&self) {
         self.stop_loops();
         let imp = self.imp();
-        if !self.is_mapped() || !animations_on() {
+        if !self.is_mapped() || !crate::ui::animations_on() {
             return;
         }
         let Some(band) = imp.band.get() else {
@@ -920,6 +926,16 @@ fn fitted_scale(width: f32, scale: f32) -> f32 {
     scale.min(width.max(0.0) / ART_W)
 }
 
+/// The picture a pose draws from. The NorviTech OS build letters its idle
+/// pose with its own name; the other poses carry no lettering.
+fn pose_file(band: Band) -> &'static str {
+    if cfg!(feature = "packaging-norvi") && band == Band::Idle {
+        "idle-norvi"
+    } else {
+        band.name()
+    }
+}
+
 /// Draws each pose's SVG into its picture at `scale` times the art's
 /// size, for a display at `factor`. gdk-pixbuf draws SVG through glycin's
 /// sandboxed loader, which can keep its caller waiting for good, so the
@@ -932,7 +948,7 @@ fn load_poses(poses: &gtk::Stack, scale: f32, factor: i32) {
     glib::spawn_future_local(async move {
         let drawn = super::texture::off_thread(super::texture::WAIT, move || {
             Band::ALL.map(|band| {
-                let path = format!("/io/github/c9dev/PenguinMail/band/{}.svg", band.name());
+                let path = format!("/io/github/c9dev/PenguinMail/band/{}.svg", pose_file(band));
                 match gtk::gdk_pixbuf::Pixbuf::from_resource_at_scale(&path, width, height, true) {
                     #[allow(deprecated)]
                     Ok(pixbuf) => Some(gdk::Texture::for_pixbuf(&pixbuf)),

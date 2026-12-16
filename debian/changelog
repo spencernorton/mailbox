@@ -1,0 +1,5 @@
+mailbox (1.1.0) resolute; urgency=medium
+
+  * First public release of Mailbox, NorviTech's build of Penguin Mail.
+
+ -- NorviTech <apt@globalentry.systems>  Wed, 16 Dec 2026 12:00:00 +0000

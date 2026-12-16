@@ -169,6 +169,12 @@ impl<R> ListFeed<R> {
         Ticket(self.generation)
     }
 
+    /// How many times the mailbox was listed from its first page.
+    #[cfg(test)]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// The first page arrived. Gives nothing back when a later request
     /// has replaced it; otherwise the window shows it, or its error, and
     /// selects the thread a reveal was waiting on.

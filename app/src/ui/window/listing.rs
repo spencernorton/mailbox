@@ -293,11 +293,20 @@ impl ListingRun {
     }
 
     /// Lists a folder, a smart mailbox or a search, which the servers
-    /// answer, again.
-    pub(super) fn reload_remote(self: &Rc<Self>) {
-        if self.lists.is_remote(&self.mailbox(), &self.pane.scope()) {
+    /// answer, again. Answers whether the mailbox on screen is one.
+    pub(super) fn reload_remote(self: &Rc<Self>) -> bool {
+        let remote = self.lists.is_remote(&self.mailbox(), &self.pane.scope());
+        if remote {
             self.reload();
         }
+        remote
+    }
+
+    /// How many times the mailbox on screen was listed whole, which a
+    /// refresh that only reads some threads again leaves alone.
+    #[cfg(test)]
+    pub(super) fn generation(&self) -> u64 {
+        self.state.borrow_mut().screen.feed().generation()
     }
 
     /// The store changed these threads. No threads means it cannot say

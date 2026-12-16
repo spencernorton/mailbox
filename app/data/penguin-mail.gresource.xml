@@ -31,11 +31,32 @@
     <file>icons/scalable/apps/io.github.c9dev.PenguinMail.svg</file>
     <file>icons/scalable/apps/io.github.c9dev.PenguinMail-symbolic.svg</file>
     <file>icons/16x16/apps/io.github.c9dev.PenguinMail.svg</file>
+    <file alias="icons/16x16/apps/com.norvitech.Mailbox.png">norvi/icons/16x16/apps/com.norvitech.Mailbox.png</file>
+    <file alias="icons/16x16@2/apps/com.norvitech.Mailbox.png">norvi/icons/16x16@2/apps/com.norvitech.Mailbox.png</file>
+    <file alias="icons/24x24/apps/com.norvitech.Mailbox.png">norvi/icons/24x24/apps/com.norvitech.Mailbox.png</file>
+    <file alias="icons/24x24@2/apps/com.norvitech.Mailbox.png">norvi/icons/24x24@2/apps/com.norvitech.Mailbox.png</file>
+    <file alias="icons/32x32/apps/com.norvitech.Mailbox.png">norvi/icons/32x32/apps/com.norvitech.Mailbox.png</file>
+    <file alias="icons/32x32@2/apps/com.norvitech.Mailbox.png">norvi/icons/32x32@2/apps/com.norvitech.Mailbox.png</file>
+    <file alias="icons/48x48/apps/com.norvitech.Mailbox.png">norvi/icons/48x48/apps/com.norvitech.Mailbox.png</file>
+    <file alias="icons/48x48@2/apps/com.norvitech.Mailbox.png">norvi/icons/48x48@2/apps/com.norvitech.Mailbox.png</file>
+    <file alias="icons/64x64/apps/com.norvitech.Mailbox.png">norvi/icons/64x64/apps/com.norvitech.Mailbox.png</file>
+    <file alias="icons/64x64@2/apps/com.norvitech.Mailbox.png">norvi/icons/64x64@2/apps/com.norvitech.Mailbox.png</file>
+    <file alias="icons/96x96/apps/com.norvitech.Mailbox.png">norvi/icons/96x96/apps/com.norvitech.Mailbox.png</file>
+    <file alias="icons/128x128/apps/com.norvitech.Mailbox.png">norvi/icons/128x128/apps/com.norvitech.Mailbox.png</file>
+    <file alias="icons/128x128@2/apps/com.norvitech.Mailbox.png">norvi/icons/128x128@2/apps/com.norvitech.Mailbox.png</file>
+    <file alias="icons/256x256/apps/com.norvitech.Mailbox.png">norvi/icons/256x256/apps/com.norvitech.Mailbox.png</file>
+    <file alias="icons/256x256@2/apps/com.norvitech.Mailbox.png">norvi/icons/256x256@2/apps/com.norvitech.Mailbox.png</file>
+    <file alias="icons/512x512/apps/com.norvitech.Mailbox.png">norvi/icons/512x512/apps/com.norvitech.Mailbox.png</file>
+    <file alias="icons/512x512@2/apps/com.norvitech.Mailbox.png">norvi/icons/512x512@2/apps/com.norvitech.Mailbox.png</file>
+    <file alias="icons/scalable/apps/com.norvitech.Mailbox-symbolic.svg">norvi/icons/scalable/apps/com.norvitech.Mailbox-symbolic.svg</file>
+    <file alias="icons/scalable/apps/com.norvitech.Mailbox-unread.svg">norvi/icons/scalable/apps/com.norvitech.Mailbox-unread.svg</file>
+    <file alias="icons/scalable/apps/com.norvitech.Mailbox-unread-symbolic.svg">norvi/icons/scalable/apps/com.norvitech.Mailbox-unread-symbolic.svg</file>
     <file>style.css</file>
     <file>logos/google.png</file>
     <file>logos/microsoft.svg</file>
     <file>logos/icloud.svg</file>
     <file>band/idle.svg</file>
+    <file alias="band/idle-norvi.svg">norvi/band-idle.svg</file>
     <file>band/stamped.svg</file>
     <file>band/browser.svg</file>
     <file>band/lookup.svg</file>

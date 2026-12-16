@@ -1,15 +1,18 @@
-//! The event editor: one column of fields in the spec's order, a More row
-//! for the rarer ones, and a page for a custom repeat. It shows a `Draft`
-//! and changes it through the draft's setters; the rules live there.
+//! The event editor: a window of its own beside the main one, with the
+//! event's fields in two columns, what it is, when and with whom on the
+//! left, and its calendar, everyone's free/busy, reminders and options on
+//! the right, one column when the window is narrow, and a page for a
+//! custom repeat. It shows a `Draft` and changes it through the draft's
+//! setters; the rules live there.
 //!
 //! Every handler below closes over `Rc::downgrade(&editor)`, never
-//! `Rc::clone`. The dialog's own widget tree holds the handlers, and a
+//! `Rc::clone`. The window's own widget tree holds the handlers, and a
 //! handler holding a strong `Rc<Editor>` back into a tree the `Editor`
-//! itself owns (through `dialog` and `nav`) would keep both alive
+//! itself owns (through `window` and `nav`) would keep both alive
 //! forever, zone list and all. The one strong reference that keeps the
-//! editor alive for as long as the dialog is open lives in a closure on
-//! the dialog's own `closed` signal, which nothing in `Editor` points
-//! back to.
+//! editor alive for as long as the window is open lives in a closure on
+//! the window's own `close-request` signal, which nothing in `Editor`
+//! points back to.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -22,20 +25,45 @@ use chrono::{Datelike, NaiveDate, NaiveTime, Timelike, Weekday};
 use chrono_tz::{TZ_VARIANTS, Tz};
 use gtk::glib;
 use mailrs_domain::calendar::repeat::{Custom, Ends, Frequency, Repeat};
+use mailrs_domain::calendar::hours::WorkingHours;
 use mailrs_domain::calendar::{
-    self, Attachment, Calendar, Declines, EVENT_COLORS, Reminder, ReminderMethod,
+    self, Attachment, BusySpan, Calendar, Declines, Reminder, ReminderMethod,
 };
 use mailrs_domain::translate::{fill, gettext, ngettext};
-use mailrs_domain::{AccountId, EpochMillis};
-use mailrs_sync::Offers;
+use mailrs_domain::{AccountId, EpochMillis, Provider};
+use mailrs_sync::{Offers, OwnCalls};
 
 use super::attachments::{self, Uploaded};
-use super::draft::{self, Draft, Part, TypeChoice};
+use super::colour_pick::ColourPick;
+use super::draft::{self, Availability, Draft, Meeting, Part, TypeChoice};
+use super::free_busy::{Answers, Schedules, days_covered};
 use super::layout;
+use super::planner;
+use super::schedule::{Named, Person, ScheduleView};
 use super::tint;
 use super::words::{self, REMINDER_CHOICES};
+use crate::plugins::external::MeetingPayload;
+use crate::plugins::{MeetingLink, PluginMeetingProvider};
 use crate::ui;
 use crate::ui::autocomplete::{self, Contacts};
+
+/// Which field gets initial keyboard focus when the editor window opens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Focus {
+    #[default]
+    Title,
+    Guests,
+}
+
+/// Optional behavior when opening the event editor window.
+#[derive(Default)]
+pub struct OpenOptions {
+    pub focus: Focus,
+    pub on_delete: Option<(draft::Removal, Box<dyn Fn()>)>,
+    /// Opens the file chooser once the editor shows, for quick create's
+    /// Attach File.
+    pub attach: bool,
+}
 
 /// The calendars a new event may go on, and every calendar by key.
 pub struct Choices {
@@ -53,6 +81,17 @@ pub struct Choices {
     /// What each writable account's provider keeps, for the Type row and
     /// the decline choice (`draft::creatable_types`).
     pub offers: HashMap<AccountId, Offers>,
+    /// Provider for each account, for Show As and Outlook category choices.
+    pub providers: HashMap<AccountId, Provider>,
+    /// Outlook master categories `(display_name, #rrggbb)` per account.
+    pub categories: HashMap<AccountId, Vec<(String, String)>>,
+    /// What the Meeting row offers besides the account's own calls.
+    pub meetings: Rc<Meetings>,
+    /// Asks an account's server when people are free, for the Scheduling
+    /// group. `None` leaves the group out.
+    pub schedules: Option<Rc<Schedules>>,
+    /// The person's own working hours, which Best times keeps to.
+    pub working_hours: WorkingHours,
 }
 
 /// What attaching a file needs from outside the editor: whether the
@@ -74,6 +113,28 @@ pub struct Attaching {
         Box<dyn Fn(AccountId, Attachment, Arc<AtomicU64>) -> tokio::task::JoinHandle<Uploaded>>,
 }
 
+/// A meeting command on its way: the link it made, `Ok(None)` when no
+/// usable link came back, or why it failed. Aborting the handle stops the
+/// command.
+pub type Made = tokio::task::JoinHandle<Result<Option<String>, String>>;
+
+/// What the Meeting row needs from outside the editor.
+pub struct Meetings {
+    /// The enabled plugins' providers, read once as the editor opened.
+    pub providers: Vec<PluginMeetingProvider>,
+    /// Starts a provider's command on the sync runtime.
+    pub make: Box<dyn Fn(PluginMeetingProvider, MeetingPayload) -> Made>,
+}
+
+/// One choice of the Meeting row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MeetingChoice {
+    None,
+    Own(OwnCalls),
+    /// An index into [`Meetings::providers`].
+    Provider(usize),
+}
+
 /// A file on its way to Drive while the editor is open.
 struct Upload {
     id: u64,
@@ -86,7 +147,7 @@ struct Upload {
 }
 
 struct Editor {
-    dialog: adw::Dialog,
+    window: adw::Window,
     nav: adw::NavigationView,
     draft: RefCell<Draft>,
     save: gtk::Button,
@@ -144,6 +205,11 @@ struct Editor {
     /// What each writable account's provider keeps, for
     /// [`draft::account_types`] and the decline choice.
     offers: HashMap<AccountId, Offers>,
+    providers: HashMap<AccountId, Provider>,
+    categories: HashMap<AccountId, Vec<(String, String)>>,
+    show_as_row: RefCell<Option<adw::ComboRow>>,
+    show_as_list: RefCell<Vec<Availability>>,
+    colour: ColourPick,
     /// Event, Focus time or Out of office, for a new event or one of
     /// those two types.
     type_row: RefCell<Option<adw::ComboRow>>,
@@ -154,8 +220,8 @@ struct Editor {
     /// group, its Decline row and its Message row.
     decline_group: RefCell<Option<(adw::PreferencesGroup, adw::ComboRow, adw::EntryRow)>>,
     /// Rows Google refuses on out of office and focus time: all day, the
-    /// place, the guests, busy and the Meet link. Hidden while the draft
-    /// is one of those types.
+    /// place, the guests and busy (the Meeting row follows the type in
+    /// `refresh_meeting`). Hidden while the draft is one of those types.
     kind_hidden: RefCell<Vec<gtk::Widget>>,
     attaching: Rc<Attaching>,
     /// The Attachments group, its rows, and "Attach File…".
@@ -164,18 +230,133 @@ struct Editor {
     /// Files uploading now. Each joins the draft once Drive answers.
     uploads: RefCell<Vec<Upload>>,
     next_upload: Cell<u64>,
+    /// The Meeting row and its spinner; `None` when the event already has
+    /// a call, which shows as a plain row instead.
+    meeting_row: RefCell<Option<(adw::ComboRow, adw::Spinner)>>,
+    /// The choices the Meeting row lists now, in its order.
+    meeting_list: RefCell<Vec<MeetingChoice>>,
+    meetings: Rc<Meetings>,
+    /// The meeting command running now and its id; aborting kills the
+    /// command.
+    making: RefCell<Option<(u64, tokio::task::AbortHandle)>>,
+    next_making: Cell<u64>,
+    /// The Scheduling group: a timeline of the event's day with a row for
+    /// the person and each guest, shown while the account's server says
+    /// when people are free.
+    schedule: ScheduleView,
+    schedules: Option<Rc<Schedules>>,
+    /// Each writable account's own address, for its row on the timeline.
+    addresses: HashMap<AccountId, String>,
+    /// What the calendars answered over the event's own days, for the
+    /// timeline when those days fall outside the two weeks.
+    day: RefCell<Answers>,
+    /// What they answered over the two weeks Best times looks through.
+    horizon: RefCell<Answers>,
+    own_hours: WorkingHours,
 }
 
-/// Shows the editor over `parent`. `on_save` gets the draft when the
-/// person presses Save.
+/// One calendar Best times weighs: its taken time, its owner's working
+/// week in their zone when the server said, and who they are.
+type Weighed = (Vec<BusySpan>, Option<(WorkingHours, Tz)>, Named);
+
+/// Which answers an ask fills.
+#[derive(Debug, Clone, Copy)]
+enum Over {
+    Day,
+    Horizon,
+}
+
+/// An account and a span of time.
+type Span = (AccountId, EpochMillis, EpochMillis);
+
+/// Whether `outer` holds the whole of `inner`, on the same account.
+fn covers(outer: Span, inner: Span) -> bool {
+    outer.0 == inner.0 && outer.1 <= inner.1 && inner.2 <= outer.2
+}
+
+/// How big the window opens: wide enough for both columns.
+const WINDOW_WIDTH: i32 = 1040;
+const WINDOW_HEIGHT: i32 = 780;
+/// The widest window that stacks the two columns, in `sp`: below it the
+/// columns could not keep their fields whole side by side.
+const NARROW: i32 = 880;
+
+/// `spans` without one stretch that is exactly `slot`, the event's own
+/// time: a second booking at the same times is a real clash and stays.
+fn without_slot(
+    mut spans: Vec<BusySpan>,
+    slot: Option<(EpochMillis, EpochMillis)>,
+) -> Vec<BusySpan> {
+    if let Some((start, end)) = slot
+        && let Some(at) = spans.iter().position(|s| s.start == start && s.end == end)
+    {
+        spans.remove(at);
+    }
+    spans
+}
+
+/// One of the window's two columns of groups, spaced as a preferences
+/// page spaces them.
+fn column() -> gtk::Box {
+    gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(24)
+        .valign(gtk::Align::Start)
+        .build()
+}
+
+/// What a window edits, so asking to edit the same event again brings its
+/// window forward rather than opening a second one on it: the account,
+/// the calendar and the event's id there (an id is only unique within its
+/// calendar), and the occurrence's start for one of a series.
+type Editing = (AccountId, String, String, Option<EpochMillis>);
+
+/// What `draft` edits; `None` for a new event, which always gets a window
+/// of its own.
+fn editing(draft: &Draft) -> Option<Editing> {
+    let base = draft.base.as_ref()?;
+    Some((
+        draft.account_id,
+        base.calendar.clone(),
+        base.id.clone(),
+        draft.occurrence.as_ref().map(|o| o.start),
+    ))
+}
+
+thread_local! {
+    /// The windows open on an existing event, by what each edits.
+    static OPEN: RefCell<Vec<(Editing, glib::WeakRef<adw::Window>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Shows the editor in a window of its own, beside `parent`'s window
+/// rather than over it, so the calendar stays in reach while the event
+/// is set up. An event already open in a window brings that window
+/// forward instead. `on_save` gets the draft when the person presses
+/// Save.
 pub fn open(
     parent: &impl IsA<gtk::Widget>,
     draft: Draft,
     choices: Choices,
     contacts: Contacts,
+    options: OpenOptions,
     on_save: impl Fn(Draft) + 'static,
 ) {
-    let title = if draft.is_new() {
+    let edits = editing(&draft);
+    let already = edits.as_ref().and_then(|edits| {
+        OPEN.with_borrow_mut(|open| {
+            open.retain(|(_, window)| window.upgrade().is_some());
+            open.iter()
+                .find(|(e, _)| e == edits)
+                .and_then(|(_, window)| window.upgrade())
+        })
+    });
+    if let Some(window) = already {
+        window.present();
+        return;
+    }
+    let is_new = draft.is_new();
+    let title = if is_new {
         gettext("New Event")
     } else {
         gettext("Edit Event")
@@ -187,16 +368,29 @@ pub fn open(
         .build();
     let cancel = gtk::Button::with_label(&gettext("Cancel"));
     let nav = adw::NavigationView::new();
-    let dialog = adw::Dialog::builder()
+    let window = adw::Window::builder()
         .title(&title)
-        .content_width(480)
-        .content_height(720)
-        .child(&nav)
+        .default_width(WINDOW_WIDTH)
+        .default_height(WINDOW_HEIGHT)
+        .width_request(360)
+        .height_request(360)
+        .content(&nav)
         .build();
+    // The app's own window classes, light or dark, and its application,
+    // as a composer's window takes them.
+    crate::ui::window::track_dark_class(&window);
+    if let Some(edits) = edits {
+        OPEN.with_borrow_mut(|open| open.push((edits, window.downgrade())));
+    }
     let view_zone = draft::local_zone();
+    let addresses = choices
+        .writable
+        .iter()
+        .map(|(account, address, _)| (*account, address.clone()))
+        .collect();
 
     let editor = Rc::new(Editor {
-        dialog: dialog.clone(),
+        window: window.clone(),
         nav: nav.clone(),
         draft: RefCell::new(draft),
         save: save.clone(),
@@ -231,6 +425,11 @@ pub fn open(
         }),
         calendars: choices.calendars.clone(),
         offers: choices.offers.clone(),
+        providers: choices.providers.clone(),
+        categories: choices.categories.clone(),
+        show_as_row: RefCell::new(None),
+        show_as_list: RefCell::new(Vec::new()),
+        colour: ColourPick::new(&parent.display()),
         type_row: RefCell::new(None),
         type_list: RefCell::new(Vec::new()),
         decline_group: RefCell::new(None),
@@ -240,6 +439,17 @@ pub fn open(
         file_rows: RefCell::new(Vec::new()),
         uploads: RefCell::new(Vec::new()),
         next_upload: Cell::new(0),
+        meeting_row: RefCell::new(None),
+        meeting_list: RefCell::new(Vec::new()),
+        meetings: Rc::clone(&choices.meetings),
+        making: RefCell::new(None),
+        next_making: Cell::new(0),
+        schedule: ScheduleView::new(),
+        schedules: choices.schedules.clone(),
+        addresses,
+        day: RefCell::new(Answers::default()),
+        horizon: RefCell::new(Answers::default()),
+        own_hours: choices.working_hours,
     });
 
     let header = adw::HeaderBar::builder()
@@ -248,9 +458,46 @@ pub fn open(
         .build();
     header.pack_start(&cancel);
     header.pack_end(&save);
+    if !is_new && let Some((removal, on_delete)) = options.on_delete {
+        let delete_words = match removal {
+            draft::Removal::Event => gettext("Delete"),
+            draft::Removal::OwnCopy => gettext("Remove from My Calendar"),
+        };
+        let delete_button = gtk::Button::builder()
+            .icon_name("user-trash-symbolic")
+            .css_classes(["flat"])
+            .tooltip_text(&delete_words)
+            .build();
+        ui::name(&delete_button, &delete_words);
+        let weak = Rc::downgrade(&editor);
+        delete_button.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.window.close();
+            }
+            on_delete();
+        });
+        header.pack_end(&delete_button);
+    }
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
-    toolbar.set_content(Some(&editor.form(&choices, contacts)));
+    let (form, narrow) = editor.form(&choices, contacts);
+    toolbar.set_content(Some(&form));
+    window.add_breakpoint(narrow);
+    // The window is named for the event once it has a title, so two of
+    // them tell apart in the window switcher.
+    if let Some(row) = editor.title_row.borrow().as_ref() {
+        let target = window.downgrade();
+        let fallback = title.clone();
+        let name_window = move |row: &adw::EntryRow| {
+            if let Some(window) = target.upgrade() {
+                let typed = row.text();
+                let typed = typed.trim();
+                window.set_title(Some(if typed.is_empty() { &fallback } else { typed }));
+            }
+        };
+        name_window(row);
+        row.connect_changed(name_window);
+    }
     let form_page = adw::NavigationPage::builder()
         .title(&title)
         .tag("form")
@@ -259,7 +506,7 @@ pub fn open(
     nav.add(&form_page);
 
     // The Custom Repeat page is built once, here, and kept in the
-    // NavigationView for the dialog's whole life (`nav.add`, never
+    // NavigationView for the window's whole life (`nav.add`, never
     // `nav.remove`): a page only ever pushed loses its parent once
     // popped, and an accessibility walk still holding it then crashes
     // the app (libadwaita-dialog-traps). `refresh_custom_page` rebuilds
@@ -298,15 +545,33 @@ pub fn open(
     let weak = Rc::downgrade(&editor);
     cancel.connect_clicked(move |_| {
         if let Some(this) = weak.upgrade() {
-            this.dialog.close();
+            this.window.close();
         }
     });
+    // Escape leaves the Custom Repeat page, and otherwise closes the
+    // window, as Cancel does.
+    let weak = Rc::downgrade(&editor);
+    let keys = gtk::ShortcutController::new();
+    keys.add_shortcut(gtk::Shortcut::new(
+        gtk::ShortcutTrigger::parse_string("Escape"),
+        Some(gtk::CallbackAction::new(move |_, _| {
+            if let Some(this) = weak.upgrade() {
+                if this.nav.visible_page_tag().as_deref() == Some("custom") {
+                    this.nav.pop();
+                } else {
+                    this.window.close();
+                }
+            }
+            glib::Propagation::Stop
+        })),
+    ));
+    window.add_controller(keys);
     let weak = Rc::downgrade(&editor);
     save.connect_clicked(move |_| {
         let Some(this) = weak.upgrade() else { return };
         // An address still in the Guests field, such as one picked from
         // the suggestions, joins the guests; text that is not an address
-        // keeps the dialog open with the field marked.
+        // keeps the window open with the field marked.
         let entry = this.guest_entry.borrow().clone();
         if let Some(entry) = entry
             && !this.take_typed_guests(&entry)
@@ -314,46 +579,81 @@ pub fn open(
             entry.grab_focus();
             return;
         }
-        if !this.draft.borrow().can_save() {
+        if !this.may_save() {
             return;
         }
         // A file still uploading goes to the queue instead, which uploads
         // it with the event.
         this.hand_uploads_to_queue();
         let draft = this.draft.borrow().clone();
-        this.dialog.close();
+        this.window.close();
         on_save(draft);
     });
     // The one strong reference. Dropping it here, rather than in any
     // widget's own handler, is what lets the whole tree free once the
-    // dialog closes.
+    // window closes.
     let held = RefCell::new(Some(Rc::clone(&editor)));
-    dialog.connect_closed(move |_| {
+    window.connect_close_request(move |_| {
         // Cancel stops every upload still running. A Save has already
-        // handed them to the queue.
+        // handed them to the queue. A meeting command still running stops
+        // too, which kills its script.
         let taken = held.borrow_mut().take();
         if let Some(editor) = taken {
             for upload in editor.uploads.take() {
                 upload.abort.abort();
             }
+            if let Some((_, abort)) = editor.making.take() {
+                abort.abort();
+            }
         }
+        glib::Propagation::Proceed
     });
 
-    dialog.set_default_widget(Some(&save));
-    dialog.present(Some(parent));
-    // The dialog gives the focus to its first control, Cancel, once it
-    // shows; Title takes it instead, so typing names the event and Enter
-    // saves. A guest's Title is insensitive, so the focus stays put.
-    if let Some(row) = editor.title_row.borrow().as_ref()
+    window.set_default_widget(Some(&save));
+    // Focus Guests when opened via "Add Attendees…", otherwise Title so
+    // typing names a new event and Enter saves.
+    let focus_guest = if options.focus == Focus::Guests {
+        editor
+            .guest_entry
+            .borrow()
+            .as_ref()
+            .filter(|entry| entry.is_sensitive() && gtk::prelude::WidgetExt::is_visible(*entry))
+            .cloned()
+    } else {
+        None
+    };
+    if let Some(entry) = focus_guest.as_ref() {
+        GtkWindowExt::set_focus(&window, Some(entry));
+    } else if let Some(row) = editor.title_row.borrow().as_ref()
         && row.is_sensitive()
     {
-        dialog.set_focus(Some(row));
+        GtkWindowExt::set_focus(&window, Some(row));
+    }
+    window.present();
+    if let Some(entry) = focus_guest {
+        glib::idle_add_local_once(move || {
+            entry.grab_focus();
+        });
+    }
+    if options.attach {
+        let weak = Rc::downgrade(&editor);
+        glib::idle_add_local_once(move || {
+            if let Some(editor) = weak.upgrade() {
+                editor.pick_file();
+            }
+        });
     }
 }
 
 impl Editor {
     fn refresh_save(&self) {
-        self.save.set_sensitive(self.draft.borrow().can_save());
+        self.save.set_sensitive(self.may_save());
+    }
+
+    /// Whether Save may go ahead: the draft can save and no meeting
+    /// command is still making the link it would carry.
+    fn may_save(&self) -> bool {
+        self.draft.borrow().can_save() && self.making.borrow().is_none()
     }
 
     /// Whether the person may change `part` of the event
@@ -362,32 +662,52 @@ impl Editor {
         draft::may_change(self.draft.borrow().base.as_ref(), part)
     }
 
-    /// The form page's content, in the spec's order. Each part a guest
-    /// may not change shows read-only.
-    fn form(self: &Rc<Self>, choices: &Choices, contacts: Contacts) -> adw::PreferencesPage {
-        let page = adw::PreferencesPage::new();
+    /// The window's content: what the event is, when and with whom in the
+    /// left column; its calendar, the Scheduling timeline, reminders and
+    /// options in the right one. The breakpoint it answers stacks the
+    /// columns in a narrow window, left over right. Each part a guest may
+    /// not change shows read-only.
+    fn form(self: &Rc<Self>, choices: &Choices, contacts: Contacts) -> (gtk::Widget, adw::Breakpoint) {
         let title_group = self.title_group();
         let when_group = self.when_group();
+        let decline_group = self.decline_group();
         let repeat_group = self.repeat_group();
-        page.add(&title_group);
-        page.add(&when_group);
-        page.add(&self.decline_group());
-        page.add(&repeat_group);
-        page.add(&self.calendar_group(choices));
+        let calendar_group = self.calendar_group(choices);
         let place_group = self.place_group();
-        page.add(&place_group);
         let guests_group = self.guests_group_widget(contacts);
-        page.add(&guests_group);
         self.kind_hidden
             .borrow_mut()
-            .extend([place_group.clone().upcast(), guests_group.upcast()]);
-        page.add(&self.reminders_group_widget(choices));
+            .extend([place_group.clone().upcast(), guests_group.clone().upcast()]);
+        let reminders_group = self.reminders_group_widget(choices);
         let notes_group = self.notes_group();
-        page.add(&notes_group);
         let files_group = self.files_group_widget();
-        page.add(&files_group);
-        self.kind_hidden.borrow_mut().push(files_group.upcast());
-        page.add(&self.more_group());
+        self.kind_hidden.borrow_mut().push(files_group.clone().upcast());
+        let options_group = self.options_group();
+        let schedule_group = self.schedule_group();
+        let best_group = self.best_group();
+        let main = column();
+        for group in [
+            &title_group,
+            &when_group,
+            &decline_group,
+            &repeat_group,
+            &place_group,
+            &guests_group,
+            &notes_group,
+            &files_group,
+        ] {
+            main.append(group);
+        }
+        let side = column();
+        for group in [
+            &calendar_group,
+            &schedule_group,
+            &best_group,
+            &reminders_group,
+            &options_group,
+        ] {
+            side.append(group);
+        }
         title_group.set_sensitive(self.may(Part::Title));
         when_group.set_sensitive(self.may(Part::When));
         repeat_group.set_sensitive(self.may(Part::Repeat));
@@ -397,6 +717,9 @@ impl Editor {
             group.set_sensitive(self.may(Part::Guests));
         }
         self.refresh_type();
+        self.refresh_show_as();
+        self.refresh_color();
+        self.refresh_schedule();
         if !self.may(Part::When) {
             let organizer = self.organizer_words();
             when_group.set_description(Some(&fill(
@@ -404,7 +727,43 @@ impl Editor {
                 &[("organizer", &organizer)],
             )));
         }
-        page
+        let columns = gtk::Box::builder()
+            .homogeneous(true)
+            .spacing(36)
+            .margin_top(24)
+            .margin_bottom(24)
+            .margin_start(24)
+            .margin_end(24)
+            .build();
+        columns.append(&main);
+        columns.append(&side);
+        let clamp = adw::Clamp::builder()
+            .maximum_size(1160)
+            .tightening_threshold(1160)
+            .child(&columns)
+            .build();
+        let scrolled = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&clamp)
+            .build();
+        // A field reached with Tab scrolls into view, as on a preferences
+        // page.
+        if let Some(viewport) = scrolled.child().and_downcast::<gtk::Viewport>() {
+            viewport.set_scroll_to_focus(true);
+        }
+        let narrow = adw::Breakpoint::new(
+            adw::BreakpointCondition::parse(&format!("max-width: {NARROW}sp"))
+                .expect("a valid breakpoint"),
+        );
+        narrow.add_setter(&columns, "orientation", Some(&gtk::Orientation::Vertical.to_value()));
+        narrow.add_setter(&columns, "homogeneous", Some(&false.to_value()));
+        narrow.add_setter(&columns, "spacing", Some(&24.to_value()));
+        narrow.add_setter(&columns, "margin-start", Some(&12.to_value()));
+        narrow.add_setter(&columns, "margin-end", Some(&12.to_value()));
+        narrow.add_setter(&clamp, "maximum-size", Some(&600.to_value()));
+        narrow.add_setter(&clamp, "tightening-threshold", Some(&400.to_value()));
+        (scrolled.upcast(), narrow)
     }
 
     /// The name or address of whoever organizes a limited event, for the
@@ -437,7 +796,7 @@ impl Editor {
         let weak = Rc::downgrade(self);
         row.connect_entry_activated(move |_| {
             let Some(this) = weak.upgrade() else { return };
-            if this.draft.borrow().can_save() {
+            if this.may_save() {
                 this.save.emit_clicked();
             }
         });
@@ -485,6 +844,7 @@ impl Editor {
             }
             this.refresh_type();
             this.refresh_save();
+            this.refresh_schedule();
         });
         self.type_row.replace(Some(row.clone()));
         row
@@ -498,6 +858,11 @@ impl Editor {
             .get(&account)
             .copied()
             .unwrap_or(Offers::EVERYTHING)
+    }
+
+    fn account_provider(&self) -> Option<Provider> {
+        let account = self.draft.borrow().account_id;
+        self.providers.get(&account).copied()
     }
 
     /// Shows the rows the draft's type takes and hides the ones Google
@@ -571,17 +936,22 @@ impl Editor {
             row.set_subtitle(&note);
         }
         // Cloned out: `set_active` runs the all-day handler, which borrows
-        // the draft, before it returns.
+        // the draft, before it returns. Only providers with Google-style
+        // strict typed events (`offers.declines`) forbid all-day, place,
+        // guests, and Show As on Out of office; Outlook uses `showAs: "oof"`
+        // on ordinary events.
+        let strict_typed = typed && offers.declines;
         let hidden = self.kind_hidden.borrow().clone();
-        if let Some(all_day_row) = hidden
-            .first()
-            .and_then(|w| w.downcast_ref::<adw::SwitchRow>())
+        if strict_typed
+            && let Some(all_day_row) = hidden
+                .first()
+                .and_then(|w| w.downcast_ref::<adw::SwitchRow>())
             && all_day_row.is_active() != all_day
         {
             all_day_row.set_active(all_day);
         }
         for widget in hidden {
-            widget.set_visible(!typed);
+            widget.set_visible(!strict_typed);
         }
         // A type picked after the editor opened brings its own decline
         // choice and message, which the rows show. Each write runs a
@@ -589,7 +959,7 @@ impl Editor {
         let decline = self.draft.borrow().kind.decline().cloned();
         let group = self.decline_group.borrow().clone();
         if let Some((group, row, text)) = group {
-            group.set_visible(typed && offers.declines);
+            group.set_visible(strict_typed);
             if let Some(decline) = decline {
                 let index = DECLINES
                     .iter()
@@ -604,6 +974,8 @@ impl Editor {
                 text.set_sensitive(decline.meetings != Declines::Nothing);
             }
         }
+        self.refresh_meeting(strict_typed);
+        self.refresh_show_as();
     }
 
     /// Which meetings out of office or focus time declines while it runs,
@@ -669,10 +1041,10 @@ impl Editor {
             let d = self.draft.borrow();
             (d.start, d.end)
         };
-        let start_zone: Tz = self.draft.borrow().zone.parse().unwrap_or(self.view_zone);
+        let start_zone = self.draft.borrow().date_zone();
         let start_day = local_day(start, start_zone);
         let start_time = local_time(start, start_zone);
-        let end_day = local_day(end, start_zone);
+        let end_day = self.draft.borrow().end_date();
         let end_time_value = local_time(end, start_zone);
 
         let start_date = date_button(start_day, &gettext("Start date"), {
@@ -773,6 +1145,7 @@ impl Editor {
             if this.draft.borrow().reminders.is_none() {
                 this.rebuild_reminders();
             }
+            this.refresh_schedule();
         });
         start_time_drop.set_visible(!all_day.is_active());
         end_time_drop.set_visible(!all_day.is_active());
@@ -788,7 +1161,7 @@ impl Editor {
     }
 
     fn set_start_date(self: &Rc<Self>, day: NaiveDate) {
-        let zone: Tz = self.draft.borrow().zone.parse().unwrap_or(self.view_zone);
+        let zone = self.draft.borrow().date_zone();
         let time = {
             let d = self.draft.borrow();
             local_time(d.start, zone)
@@ -800,6 +1173,7 @@ impl Editor {
         // A moved start date can change which monthly ordinal the
         // Repeats row means, or take "the last <day>" off the table.
         self.refresh_repeat_row();
+        self.refresh_schedule();
     }
 
     fn set_start_time(self: &Rc<Self>, time: NaiveTime) {
@@ -811,16 +1185,23 @@ impl Editor {
         let at = layout::instant_at(day, time_to_hours(time), &zone);
         self.draft.borrow_mut().set_start(at);
         self.show_end();
+        self.refresh_schedule();
     }
 
     fn set_end_date(self: &Rc<Self>, day: NaiveDate) {
-        let zone: Tz = self.draft.borrow().zone.parse().unwrap_or(self.view_zone);
-        let time = {
-            let d = self.draft.borrow();
-            local_time(d.end, zone)
-        };
-        let at = layout::instant_at(day, time_to_hours(time), &zone);
-        self.draft.borrow_mut().set_end(at);
+        {
+            let mut draft = self.draft.borrow_mut();
+            let zone = draft.date_zone();
+            let at = if draft.all_day {
+                let last = day.max(local_day(draft.start, zone));
+                layout::instant_at(last, 24.0, &zone)
+            } else {
+                layout::instant_at(day, time_to_hours(local_time(draft.end, zone)), &zone)
+            };
+            draft.set_end(at);
+        }
+        self.show_end();
+        self.refresh_schedule();
     }
 
     fn set_end_time(self: &Rc<Self>, time: NaiveTime) {
@@ -831,13 +1212,14 @@ impl Editor {
         };
         let at = layout::instant_at(day, time_to_hours(time), &zone);
         self.draft.borrow_mut().set_end(at);
+        self.refresh_schedule();
     }
 
     /// Sets the start row's widgets from the draft without their own
     /// handlers reading the change back in.
     fn show_start(&self) {
         self.quiet.set(true);
-        let zone: Tz = self.draft.borrow().zone.parse().unwrap_or(self.view_zone);
+        let zone = self.draft.borrow().date_zone();
         let start = self.draft.borrow().start;
         let day = local_day(start, zone);
         if let Some((button, calendar)) = self.start_date.borrow().as_ref() {
@@ -877,10 +1259,9 @@ impl Editor {
     /// handlers reading the change back in.
     fn show_end(&self) {
         self.quiet.set(true);
-        let zone: Tz = self.draft.borrow().zone.parse().unwrap_or(self.view_zone);
-        let end = self.draft.borrow().end;
-        let day = local_day(end, zone);
-        let time = local_time(end, zone);
+        let draft = self.draft.borrow();
+        let day = draft.end_date();
+        let time = local_time(draft.end, draft.date_zone());
         if let Some((button, calendar)) = self.end_date.borrow().as_ref() {
             button.set_label(&format_date(day));
             crate::ui::set_calendar_date(calendar, &day_to_glib(day));
@@ -1269,10 +1650,12 @@ impl Editor {
                 };
                 let calendar = calendar.clone();
                 let account_id = *account_id;
+                let provider = this.providers.get(&account_id).copied();
                 {
                     let mut draft = this.draft.borrow_mut();
                     draft.account_id = account_id;
                     draft.calendar = calendar.id.clone();
+                    draft.provider = provider;
                     // An existing event keeps its own zone wherever it
                     // moves; only a new one takes its calendar's.
                     if is_new && !this.zone_touched.get() && calendar.zone.parse::<Tz>().is_ok() {
@@ -1284,7 +1667,10 @@ impl Editor {
                     this.rebuild_reminders();
                 }
                 this.refresh_type();
+                this.refresh_show_as();
+                this.refresh_color();
                 this.refresh_save();
+                this.refresh_schedule();
             });
             group.add(&row);
         } else {
@@ -1455,6 +1841,7 @@ impl Editor {
         *self.guest_rows.borrow_mut() = rows;
         // Whether a file says the guests can open it follows the list.
         self.rebuild_files();
+        self.refresh_schedule();
     }
 
     // ---- Reminders ----
@@ -1803,7 +2190,7 @@ impl Editor {
             .modal(true)
             .build();
         let weak = Rc::downgrade(self);
-        let parent = self.dialog.root().and_downcast::<gtk::Window>();
+        let parent = Some(self.window.clone().upcast::<gtk::Window>());
         glib::spawn_future_local(async move {
             let Ok(file) = dialog.open_future(parent.as_ref()).await else {
                 return;
@@ -1887,7 +2274,7 @@ impl Editor {
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             // An aborted upload answers an error here: Cancel, Save and the
-            // dialog closing each took it off the list already.
+            // window closing each took it off the list already.
             let Ok(answer) = handle.await else { return };
             let Some(this) = weak.upgrade() else { return };
             let Some(upload) = this.take_upload(id) else {
@@ -1942,12 +2329,14 @@ impl Editor {
         }
     }
 
-    // ---- More ----
+    // ---- Options ----
 
-    fn more_group(self: &Rc<Self>) -> adw::PreferencesGroup {
-        let group = adw::PreferencesGroup::new();
-        let more =
-            crate::ui::disclosure::row(adw::ExpanderRow::builder().title(gettext("More")).build());
+    /// The rarer choices, laid open: the time zone, show as, private, the
+    /// colour or category, and the meeting.
+    fn options_group(self: &Rc<Self>) -> adw::PreferencesGroup {
+        let group = adw::PreferencesGroup::builder()
+            .title(gettext("Options"))
+            .build();
         let all_day = self.draft.borrow().all_day;
 
         let zone_row = adw::ComboRow::builder()
@@ -1957,56 +2346,56 @@ impl Editor {
         crate::ui::name_combo_row_items(&zone_row);
         zone_row.set_visible(!all_day);
         zone_row.set_sensitive(self.may(Part::Zone));
+        let names: Vec<&str> = TZ_VARIANTS.iter().map(|tz| tz.name()).collect();
+        let expression = gtk::PropertyExpression::new(
+            gtk::StringObject::static_type(),
+            None::<gtk::Expression>,
+            "string",
+        );
+        zone_row.set_expression(Some(&expression));
+        zone_row.set_model(Some(&gtk::StringList::new(&names)));
+        let current = self.draft.borrow().zone.clone();
+        if let Some(i) = TZ_VARIANTS.iter().position(|tz| tz.name() == current) {
+            zone_row.set_selected(i as u32);
+        }
         let weak = Rc::downgrade(self);
-        let built = Cell::new(false);
-        let zone_row_for_expand = zone_row.clone();
-        more.connect_expanded_notify(move |row| {
-            if !row.is_expanded() || built.get() {
+        zone_row.connect_selected_notify(move |row| {
+            let Some(this) = weak.upgrade() else { return };
+            if this.quiet.get() {
                 return;
             }
-            built.set(true);
-            let Some(this) = weak.upgrade() else { return };
-            let names: Vec<&str> = TZ_VARIANTS.iter().map(|tz| tz.name()).collect();
-            let model = gtk::StringList::new(&names);
-            let expression = gtk::PropertyExpression::new(
-                gtk::StringObject::static_type(),
-                None::<gtk::Expression>,
-                "string",
-            );
-            zone_row_for_expand.set_expression(Some(&expression));
-            zone_row_for_expand.set_model(Some(&model));
-            let current = this.draft.borrow().zone.clone();
-            if let Some(i) = TZ_VARIANTS.iter().position(|tz| tz.name() == current) {
-                zone_row_for_expand.set_selected(i as u32);
+            if let Some(tz) = TZ_VARIANTS.get(row.selected() as usize) {
+                this.draft.borrow_mut().zone = tz.name().to_string();
+                this.zone_touched.set(true);
+                // The timeline reads the day in the event's zone.
+                this.refresh_schedule();
             }
-            let weak = Rc::downgrade(&this);
-            zone_row_for_expand.connect_selected_notify(move |row| {
-                let Some(this) = weak.upgrade() else { return };
-                if this.quiet.get() {
-                    return;
-                }
-                if let Some(tz) = TZ_VARIANTS.get(row.selected() as usize) {
-                    this.draft.borrow_mut().zone = tz.name().to_string();
-                    this.zone_touched.set(true);
-                }
-            });
         });
-        more.add_row(&zone_row);
+        group.add(&zone_row);
         *self.zone_row.borrow_mut() = Some(zone_row.clone());
 
-        let busy = adw::SwitchRow::builder()
-            .title(gettext("Show as busy"))
-            .active(self.draft.borrow().busy)
+        let show_as = adw::ComboRow::builder()
+            .title(gettext("Show as"))
             .sensitive(self.may(Part::Busy))
             .build();
+        crate::ui::name_combo_row_items(&show_as);
         let weak = Rc::downgrade(self);
-        busy.connect_active_notify(move |row| {
-            if let Some(this) = weak.upgrade() {
-                this.draft.borrow_mut().busy = row.is_active();
+        show_as.connect_selected_notify(move |row| {
+            let Some(this) = weak.upgrade() else { return };
+            if this.quiet.get() {
+                return;
             }
+            let choice = this
+                .show_as_list
+                .borrow()
+                .get(row.selected() as usize)
+                .copied()
+                .unwrap_or(Availability::Busy);
+            this.draft.borrow_mut().set_availability(choice);
         });
-        more.add_row(&busy);
-        self.kind_hidden.borrow_mut().push(busy.upcast());
+        group.add(&show_as);
+        self.show_as_row.replace(Some(show_as.clone()));
+        self.kind_hidden.borrow_mut().push(show_as.upcast());
 
         let private = adw::SwitchRow::builder()
             .title(gettext("Private"))
@@ -2022,35 +2411,18 @@ impl Editor {
                 this.draft.borrow_mut().private = row.is_active();
             }
         });
-        more.add_row(&private);
+        group.add(&private);
 
-        let colour_row = adw::ComboRow::builder()
-            .title(gettext("Color"))
-            .sensitive(self.may(Part::Color))
-            .build();
-        crate::ui::name_combo_row_items(&colour_row);
-        let names: Vec<String> = std::iter::once(gettext("Calendar color"))
-            .chain(colour_names())
-            .collect();
-        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        colour_row.set_model(Some(&gtk::StringList::new(&refs)));
-        let selected = self
-            .draft
-            .borrow()
-            .color
-            .as_deref()
-            .and_then(calendar::color_id)
-            .and_then(|id| EVENT_COLORS.iter().position(|(i, _)| *i == id))
-            .map_or(0, |i| i + 1);
-        colour_row.set_selected(selected as u32);
+        self.colour.row.set_sensitive(self.may(Part::Color));
         let weak = Rc::downgrade(self);
-        colour_row.connect_selected_notify(move |row| {
+        self.colour.row.connect_selected_notify(move |row| {
             let Some(this) = weak.upgrade() else { return };
-            let index = row.selected() as usize;
-            this.draft.borrow_mut().color =
-                (index > 0).then(|| EVENT_COLORS[index - 1].1.to_string());
+            if this.quiet.get() {
+                return;
+            }
+            this.draft.borrow_mut().color = this.colour.value_at(row.selected());
         });
-        more.add_row(&colour_row);
+        group.add(&self.colour.row);
 
         let has_conference = self
             .draft
@@ -2058,47 +2430,594 @@ impl Editor {
             .base
             .as_ref()
             .and_then(|b| b.conference.clone());
-        let in_series = self
-            .draft
-            .borrow()
-            .occurrence
-            .as_ref()
-            .is_some_and(|o| mailrs_domain::calendar::series::in_series(&o.event));
         if let Some(link) = has_conference {
             let row = ui::plain_row()
                 .title(words::conference_name(&link))
                 .subtitle(link)
                 .build();
             row.set_sensitive(self.may(Part::Meet));
-            more.add_row(&row);
+            group.add(&row);
         } else {
-            let row = adw::SwitchRow::builder()
-                .title(gettext("Add Google Meet"))
-                .active(self.draft.borrow().add_meet)
-                .build();
+            // `refresh_meeting` fills the row and decides when it shows.
+            let row = adw::ComboRow::builder().build();
+            // Before any text: a link or a plugin's error must not parse as
+            // markup.
+            row.set_use_markup(false);
+            row.set_title(&gettext("Meeting"));
+            crate::ui::name_combo_row_items(&row);
+            let spinner = adw::Spinner::builder().visible(false).build();
+            row.add_suffix(&spinner);
             row.set_sensitive(self.may(Part::Meet));
-            // A Meet request on a patch of one occurrence would add the
-            // link to that occurrence alone; offering it there would read
-            // as changing the whole series.
-            row.set_visible(!in_series);
             let weak = Rc::downgrade(self);
-            row.connect_active_notify(move |row| {
-                if let Some(this) = weak.upgrade() {
-                    this.draft.borrow_mut().add_meet = row.is_active();
+            row.connect_selected_notify(move |row| {
+                let Some(this) = weak.upgrade() else { return };
+                if this.quiet.get() {
+                    return;
                 }
+                let choice = this
+                    .meeting_list
+                    .borrow()
+                    .get(row.selected() as usize)
+                    .copied()
+                    .unwrap_or(MeetingChoice::None);
+                this.pick_meeting(choice);
             });
-            more.add_row(&row);
-            if !in_series {
-                self.kind_hidden.borrow_mut().push(row.upcast());
-            }
+            group.add(&row);
+            self.meeting_row.replace(Some((row, spinner)));
         }
-
-        // A guest opens the editor for busy and the colour, which sit
-        // here, so the rows start open for them.
-        more.set_expanded(!self.may(Part::Title));
-        group.add(&more);
         group
     }
+
+    // ---- Show as & Color/Category ----
+
+    fn refresh_show_as(&self) {
+        let Some(row) = self.show_as_row.borrow().clone() else {
+            return;
+        };
+        let provider = self.account_provider();
+        let current = self.draft.borrow().availability();
+        let mut list = draft::available_show_as(provider).to_vec();
+        if !list.contains(&current) {
+            list.push(current);
+        }
+        self.quiet.set(true);
+        if *self.show_as_list.borrow() != list {
+            let names: Vec<String> = list.iter().map(|a| a.label()).collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            row.set_model(Some(&gtk::StringList::new(&refs)));
+            self.show_as_list.replace(list.clone());
+        }
+        let index = list.iter().position(|a| *a == current).unwrap_or(0) as u32;
+        if row.selected() != index {
+            row.set_selected(index);
+        }
+        self.quiet.set(false);
+    }
+
+    /// Fills the Color row, or Category on Outlook, for the draft's
+    /// account and calendar, and shows it only where it offers a choice.
+    fn refresh_color(&self) {
+        let (account_id, calendar, current) = {
+            let draft = self.draft.borrow();
+            (draft.account_id, draft.calendar.clone(), draft.color.clone())
+        };
+        let provider = self.providers.get(&account_id).copied();
+        let categories = self
+            .categories
+            .get(&account_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let calendar_colour = self
+            .calendars
+            .get(&(account_id, calendar))
+            .map(|c| c.color.clone())
+            .unwrap_or_default();
+        self.quiet.set(true);
+        let offers = self
+            .colour
+            .fill(provider, categories, &calendar_colour, current.as_deref());
+        self.quiet.set(false);
+        self.colour.row.set_visible(offers);
+    }
+
+    // ---- Scheduling ----
+
+    /// The Scheduling group. Best times, which follows it, comes from
+    /// [`Self::best_group`].
+    fn schedule_group(self: &Rc<Self>) -> adw::PreferencesGroup {
+        self.schedule.group.clone()
+    }
+
+    fn best_group(&self) -> adw::PreferencesGroup {
+        self.schedule.best.clone()
+    }
+
+    /// Moves the event to start at `at`, as long as it was.
+    fn move_start(self: &Rc<Self>, at: EpochMillis) {
+        self.draft.borrow_mut().set_start(at);
+        self.show_start();
+        self.show_end();
+        self.refresh_repeat_row();
+        self.refresh_save();
+        self.refresh_schedule();
+    }
+
+    /// Whether the Scheduling group shows: a timed event whose time the
+    /// person may change, on an account whose server says when people
+    /// are free.
+    fn schedule_shown(&self) -> bool {
+        let (account, all_day, event) = {
+            let draft = self.draft.borrow();
+            (
+                draft.account_id,
+                draft.all_day,
+                draft.type_choice() == TypeChoice::Event,
+            )
+        };
+        self.schedules.is_some()
+            && event
+            && !all_day
+            && self.may(Part::When)
+            && self.offers.get(&account).is_some_and(|o| o.free_busy)
+    }
+
+    /// The account and every day the event touches in its own zone
+    /// ([`days_covered`]), for the timeline.
+    fn day_span(&self) -> Span {
+        let draft = self.draft.borrow();
+        let (_, from, to) = days_covered(draft.start, draft.end, draft.date_zone());
+        (draft.account_id, from, to)
+    }
+
+    /// The account and the two weeks Best times looks through: from the
+    /// start of the person's today, [`planner::HORIZON_DAYS`] days.
+    fn horizon_span(&self) -> Span {
+        let draft = self.draft.borrow();
+        let zone = self.view_zone;
+        let today = chrono::Utc::now().with_timezone(&zone).date_naive();
+        let from = layout::instant_at(today, 0.0, &zone);
+        let to = layout::instant_at(
+            today + chrono::Duration::days(planner::HORIZON_DAYS),
+            0.0,
+            &zone,
+        );
+        (draft.account_id, from, to)
+    }
+
+    /// When the event being edited sat as it was opened, and who already
+    /// had it on their calendar then, by lower-case address: the person
+    /// and each guest who had not declined it. Their calendars report
+    /// that slot as taken. `None` for a new event.
+    fn own_slot(&self) -> Option<((EpochMillis, EpochMillis), HashSet<String>)> {
+        let draft = self.draft.borrow();
+        let base = draft.base.as_ref()?;
+        let slot = draft
+            .occurrence
+            .as_ref()
+            .map_or((base.start, base.end), |o| (o.start, o.end));
+        let holders = base
+            .guests
+            .iter()
+            .filter(|g| g.answer != Some(mailrs_domain::invitation::Answer::No))
+            .map(|g| g.email.to_lowercase())
+            .collect();
+        Some((slot, holders))
+    }
+
+    /// The draft account's own address, when it has one.
+    fn own_address(&self) -> Option<String> {
+        let account = self.draft.borrow().account_id;
+        self.addresses
+            .get(&account)
+            .filter(|a| !a.is_empty())
+            .cloned()
+    }
+
+    fn answers(&self, over: Over) -> &RefCell<Answers> {
+        match over {
+            Over::Day => &self.day,
+            Over::Horizon => &self.horizon,
+        }
+    }
+
+    /// Shows the Scheduling and Best times groups for the draft's time
+    /// and guests, after asking the server about anyone not asked about
+    /// yet: over the two weeks, and over the event's own days too when
+    /// they fall outside them.
+    fn refresh_schedule(self: &Rc<Self>) {
+        let shown = self.schedule_shown();
+        self.schedule.group.set_visible(shown);
+        if !shown {
+            self.schedule.best.set_visible(false);
+            return;
+        }
+        let horizon = self.horizon_span();
+        let day = self.day_span();
+        self.ask_over(Over::Horizon, horizon);
+        if !covers(horizon, day) {
+            self.ask_over(Over::Day, day);
+        }
+        self.show_schedule();
+    }
+
+    /// Asks the account's server, over `span`, about the person and each
+    /// guest those answers hold nothing for and no ask is out for. A
+    /// reply for answers that started again since is dropped.
+    fn ask_over(self: &Rc<Self>, over: Over, span: Span) {
+        let Some(ask) = self.schedules.clone() else {
+            return;
+        };
+        let (account, from, to) = span;
+        let mut wanted: Vec<String> = self.own_address().into_iter().collect();
+        wanted.extend(self.draft.borrow().guests.iter().map(|g| g.email.clone()));
+        let (generation, asked) = {
+            let mut answers = self.answers(over).borrow_mut();
+            answers.cover(account, from, to);
+            answers.ask_for(wanted)
+        };
+        if asked.is_empty() {
+            return;
+        }
+        let handle = ask(account, asked.clone(), from, to);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let reply = handle.await.ok().flatten();
+            let Some(this) = weak.upgrade() else { return };
+            let kept = this.answers(over).borrow_mut().take(generation, &asked, reply);
+            if kept && this.schedule_shown() {
+                this.show_schedule();
+            }
+        });
+    }
+
+    /// Draws the timeline, the person first and then each guest, and the
+    /// best times over the two weeks for everyone whose calendar answered.
+    fn show_schedule(self: &Rc<Self>) {
+        let horizon_span = self.horizon_span();
+        // A reply that came after midnight is for the two weeks from the
+        // day before; ask for the new ones before showing anything.
+        // Asking covers the new span at once, so this runs only once.
+        if self.horizon.borrow().span() != Some(horizon_span) {
+            if self.schedules.is_some() {
+                self.refresh_schedule();
+            }
+            return;
+        }
+        let own = self.own_address();
+        let own_slot = self.own_slot();
+        let from_horizon = covers(horizon_span, self.day_span());
+        let draft = self.draft.borrow();
+        let horizon = self.horizon.borrow();
+        let day = self.day.borrow();
+        let timeline: &Answers = if from_horizon { &horizon } else { &day };
+        // An event being edited is itself taken time on the calendars of
+        // the person and the guests who had it. The servers say nothing of
+        // which event a stretch is, so one stretch that is the event's own
+        // slot, to the minute, goes for each of them: else every meeting
+        // would clash with itself and offer to move. A guest added since
+        // has no such stretch to lose.
+        let busy_in = |answers: &Answers, address: &str, you: bool| {
+            let key = address.to_lowercase();
+            let slot = own_slot
+                .as_ref()
+                .filter(|(_, holders)| you || holders.contains(&key))
+                .map(|(slot, _)| *slot);
+            answers
+                .get(&key)
+                .and_then(|a| a.busy.clone())
+                .map(|spans| without_slot(spans, slot))
+        };
+        // Who the event is for: the person, then each guest. An
+        // organizer's own copy lists them among the guests.
+        let mut who: Vec<(String, String, bool)> = Vec::new();
+        if let Some(own) = &own {
+            who.push((own.clone(), own.clone(), true));
+        }
+        for guest in &draft.guests {
+            if own.as_ref().is_some_and(|o| o.eq_ignore_ascii_case(&guest.email)) {
+                continue;
+            }
+            let name = guest.name.clone().unwrap_or_else(|| guest.email.clone());
+            who.push((name, guest.email.clone(), false));
+        }
+        let people: Vec<Person> = who
+            .iter()
+            .map(|(name, address, you)| Person {
+                name: name.clone(),
+                address: address.clone(),
+                you: *you,
+                busy: busy_in(timeline, address, *you),
+            })
+            .collect();
+        let zone = draft.date_zone();
+        self.schedule
+            .show(&people, (draft.start, draft.end), zone, timeline.checking());
+
+        // Best times, once there is someone to meet.
+        if !who.iter().any(|(_, _, you)| !you) {
+            self.schedule.best.set_visible(false);
+            return;
+        }
+        self.schedule.best.set_visible(true);
+        let mut taken: Vec<Weighed> = Vec::new();
+        let mut left_out = Vec::new();
+        // Someone still being asked about could be busy at any time
+        // offered, so nothing is offered until everyone has answered.
+        let waiting = who.iter().any(|(_, address, _)| horizon.get(address).is_none());
+        for (name, address, you) in &who {
+            let Some(answer) = horizon.get(address) else {
+                continue;
+            };
+            match busy_in(&horizon, address, *you) {
+                Some(busy) => {
+                    // The person's own hours come from Preferences.
+                    let hours = answer
+                        .working
+                        .as_ref()
+                        .filter(|_| !you)
+                        .and_then(|w| Some((w.hours, w.zone.parse::<Tz>().ok()?)));
+                    let shown = if *you { gettext("You") } else { name.clone() };
+                    taken.push((
+                        busy,
+                        hours,
+                        Named {
+                            name: shown,
+                            you: *you,
+                        },
+                    ));
+                }
+                None if !you => left_out.push(name.clone()),
+                None => {}
+            }
+        }
+        let calendars: Vec<planner::Calendar> = taken
+            .iter()
+            .map(|(busy, hours, _)| planner::Calendar {
+                busy: busy.as_slice(),
+                hours: *hours,
+            })
+            .collect();
+        let named: Vec<Named> = taken.iter().map(|(_, _, n)| n.clone()).collect();
+        let now = chrono::Utc::now();
+        let picks = if waiting || calendars.is_empty() {
+            Vec::new()
+        } else {
+            // The person's working hours, lunch and days are their own,
+            // on their own clock; the rows show the times in the event's.
+            planner::best_times(&planner::Wanted {
+                calendars: &calendars,
+                length: draft.end - draft.start,
+                from: now.timestamp_millis().max(horizon_span.1),
+                to: horizon_span.2,
+                zone: self.view_zone,
+                own: self.own_hours,
+                asked: draft.start,
+            })
+        };
+        let weak = Rc::downgrade(self);
+        let take: Rc<dyn Fn(EpochMillis)> = Rc::new(move |at| {
+            if let Some(this) = weak.upgrade() {
+                this.move_start(at);
+            }
+        });
+        self.schedule.show_best(
+            &picks,
+            &named,
+            zone,
+            now.with_timezone(&zone).date_naive(),
+            draft.start,
+            &left_out,
+            waiting,
+            take,
+        );
+    }
+
+    // ---- Meeting ----
+
+    /// Lists the Meeting row's choices for the draft's account and keeps
+    /// the pick the new list still holds; an own call the account cannot
+    /// make goes back to None. The row shows only when it offers more than
+    /// None, and never for out of office or focus time, which take no
+    /// call.
+    fn refresh_meeting(self: &Rc<Self>, typed: bool) {
+        let Some((row, _)) = self.meeting_row.borrow().clone() else {
+            return;
+        };
+        let list = meeting_choices(
+            self.account_offers().own_calls,
+            self.meetings.providers.len(),
+        );
+        // Read before the rebuild below, which moves the selection.
+        let was = pick_before(
+            &self.meeting_list.borrow(),
+            row.selected(),
+            &self.draft.borrow().meeting,
+        );
+        let index = if typed { 0 } else { index_of(&list, was) };
+        if index == 0 && was != MeetingChoice::None {
+            self.stop_making();
+            self.draft.borrow_mut().meeting = Meeting::None;
+        }
+        // Rebuilding the model runs the row's handler, which the quiet
+        // flag holds off.
+        self.quiet.set(true);
+        if *self.meeting_list.borrow() != list {
+            let names: Vec<String> = list
+                .iter()
+                .map(|c| meeting_words(*c, &self.meetings.providers))
+                .collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            row.set_model(Some(&gtk::StringList::new(&refs)));
+            self.meeting_list.replace(list.clone());
+        }
+        if row.selected() != index {
+            row.set_selected(index);
+        }
+        self.quiet.set(false);
+        // A call asked for on a patch of one occurrence would reach that
+        // occurrence alone; offering it there would read as changing the
+        // whole series.
+        let in_series = self
+            .draft
+            .borrow()
+            .occurrence
+            .as_ref()
+            .is_some_and(|o| mailrs_domain::calendar::series::in_series(&o.event));
+        row.set_visible(!typed && !in_series && list.len() > 1);
+        self.refresh_save();
+    }
+
+    /// Puts the Meeting row's pick in the draft. A plugin's fixed link
+    /// goes in at once; a plugin command starts making one.
+    fn pick_meeting(self: &Rc<Self>, choice: MeetingChoice) {
+        self.stop_making();
+        let meeting = match choice {
+            MeetingChoice::None => Meeting::None,
+            MeetingChoice::Own(_) => Meeting::Own,
+            MeetingChoice::Provider(index) => match &self.meetings.providers[index].link {
+                MeetingLink::Fixed(link) => {
+                    if let Some((row, _)) = self.meeting_row.borrow().as_ref() {
+                        row.set_subtitle(link);
+                    }
+                    Meeting::Link(link.clone())
+                }
+                MeetingLink::Command { .. } => {
+                    self.make_meeting(index);
+                    Meeting::None
+                }
+            },
+        };
+        self.draft.borrow_mut().meeting = meeting;
+        self.refresh_save();
+    }
+
+    /// Stops the meeting command still running and clears what the row
+    /// says about it.
+    fn stop_making(&self) {
+        if let Some((_, abort)) = self.making.take() {
+            // shortcut: a meeting the service already made stays there, since plugins have no delete command; add one when a provider leaves rooms behind that people notice.
+            abort.abort();
+        }
+        if let Some((row, spinner)) = self.meeting_row.borrow().as_ref() {
+            spinner.set_visible(false);
+            row.set_subtitle("");
+        }
+    }
+
+    /// Runs provider `index`'s command for the draft, with a spinner on the
+    /// row and Save held until it answers. An answer that arrives after
+    /// another pick, or after the window closed, is dropped.
+    fn make_meeting(self: &Rc<Self>, index: usize) {
+        let Some((row, spinner)) = self.meeting_row.borrow().clone() else {
+            return;
+        };
+        let payload = {
+            let draft = self.draft.borrow();
+            MeetingPayload {
+                title: draft.title.trim().to_string(),
+                start: draft.start,
+                end: draft.end,
+                zone: draft.zone.clone(),
+                all_day: draft.all_day,
+            }
+        };
+        let handle = (self.meetings.make)(self.meetings.providers[index].clone(), payload);
+        let id = self.next_making.get();
+        self.next_making.set(id + 1);
+        self.making.replace(Some((id, handle.abort_handle())));
+        spinner.set_visible(true);
+        row.set_subtitle(&gettext("Making a meeting link…"));
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            // An aborted command answers an error here: a new pick and the
+            // window closing each took it off already.
+            let Ok(answer) = handle.await else { return };
+            let Some(this) = weak.upgrade() else { return };
+            if this
+                .making
+                .borrow()
+                .as_ref()
+                .is_none_or(|(running, _)| *running != id)
+            {
+                return;
+            }
+            this.making.take();
+            spinner.set_visible(false);
+            match answer {
+                Ok(Some(link)) => {
+                    row.set_subtitle(&link);
+                    this.draft.borrow_mut().meeting = Meeting::Link(link);
+                }
+                failed => {
+                    let reason = failed
+                        .err()
+                        .unwrap_or_else(|| gettext("The plugin gave no meeting link"));
+                    let words = fill(
+                        &gettext("Plugin failed: {reason}"),
+                        &[("reason", &clipped(&reason))],
+                    );
+                    this.quiet.set(true);
+                    row.set_selected(0);
+                    this.quiet.set(false);
+                    row.set_subtitle(&words);
+                    row.upcast_ref::<gtk::Widget>()
+                        .announce(&words, gtk::AccessibleAnnouncementPriority::Medium);
+                }
+            }
+            this.refresh_save();
+        });
+    }
+}
+
+/// The Meeting row's choices: None, the account's own call service when
+/// it has one, then each plugin provider in order.
+fn meeting_choices(own: Option<OwnCalls>, providers: usize) -> Vec<MeetingChoice> {
+    std::iter::once(MeetingChoice::None)
+        .chain(own.map(MeetingChoice::Own))
+        .chain((0..providers).map(MeetingChoice::Provider))
+        .collect()
+}
+
+/// The Meeting row's pick before a refill: the choice it shows, or before
+/// its first fill the call a waiting event already asks for.
+fn pick_before(list: &[MeetingChoice], selected: u32, meeting: &Meeting) -> MeetingChoice {
+    match list.get(selected as usize) {
+        Some(choice) => *choice,
+        // `index_of` finds whichever own call the account makes.
+        None if *meeting == Meeting::Own => MeetingChoice::Own(OwnCalls::Meet),
+        None => MeetingChoice::None,
+    }
+}
+
+/// Where `pick` sits in `list`. An own call matches whichever service the
+/// account has, and a choice the list lost falls back to None.
+fn index_of(list: &[MeetingChoice], pick: MeetingChoice) -> u32 {
+    list.iter()
+        .position(|choice| match (choice, pick) {
+            (MeetingChoice::Own(_), MeetingChoice::Own(_)) => true,
+            (choice, pick) => *choice == pick,
+        })
+        .unwrap_or(0) as u32
+}
+
+fn meeting_words(choice: MeetingChoice, providers: &[PluginMeetingProvider]) -> String {
+    match choice {
+        MeetingChoice::None => gettext("None"),
+        // Brands, so not translated.
+        MeetingChoice::Own(OwnCalls::Meet) => "Google Meet".into(),
+        MeetingChoice::Own(OwnCalls::Teams) => "Microsoft Teams".into(),
+        MeetingChoice::Provider(index) => providers[index].name.clone(),
+    }
+}
+
+/// A plugin's reason short enough to read out: it is the last line its
+/// script printed, which can run on.
+fn clipped(reason: &str) -> String {
+    const MOST: usize = 200;
+    if reason.len() <= MOST {
+        return reason.to_string();
+    }
+    format!("{}…", &reason[..reason.floor_char_boundary(MOST)])
 }
 
 const FREQUENCIES: [Frequency; 4] = [
@@ -2177,23 +3096,6 @@ fn first_letter(word: &str) -> String {
     word.chars().next().map(String::from).unwrap_or_default()
 }
 
-/// The eleven colour names, in [`EVENT_COLORS`] order.
-fn colour_names() -> Vec<String> {
-    vec![
-        gettext("Lavender"),
-        gettext("Sage"),
-        gettext("Grape"),
-        gettext("Flamingo"),
-        gettext("Banana"),
-        gettext("Tangerine"),
-        gettext("Peacock"),
-        gettext("Graphite"),
-        gettext("Blueberry"),
-        gettext("Basil"),
-        gettext("Tomato"),
-    ]
-}
-
 /// A reminder row's title and subtitle. The drop-down beside the title
 /// shows the time, so the title names the row's role rather than saying
 /// the time again.
@@ -2260,7 +3162,7 @@ fn format_date(day: NaiveDate) -> String {
     crate::format::short_date(day, chrono::Local::now().date_naive())
 }
 
-fn time_dropdown(current: NaiveTime) -> gtk::DropDown {
+pub(super) fn time_dropdown(current: NaiveTime) -> gtk::DropDown {
     let times = draft::time_choices(current);
     let names: Vec<String> = times
         .iter()
@@ -2282,7 +3184,7 @@ fn time_dropdown(current: NaiveTime) -> gtk::DropDown {
 
 /// The time an open `gtk::DropDown` built by [`time_dropdown`] holds now,
 /// read back from its shown string.
-fn selected_time(drop: &gtk::DropDown) -> Option<NaiveTime> {
+pub(super) fn selected_time(drop: &gtk::DropDown) -> Option<NaiveTime> {
     let text = drop
         .selected_item()
         .and_downcast::<gtk::StringObject>()?
@@ -2290,7 +3192,7 @@ fn selected_time(drop: &gtk::DropDown) -> Option<NaiveTime> {
     crate::clock_format::parse_time_text(&text)
 }
 
-fn select_time(drop: &gtk::DropDown, time: NaiveTime) {
+pub(super) fn select_time(drop: &gtk::DropDown, time: NaiveTime) {
     let times = draft::time_choices(time);
     let names: Vec<String> = times
         .iter()
@@ -2419,6 +3321,27 @@ fn fill_calendar_item(item: &gtk::Widget, calendar: &Calendar, address: &str) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_event_being_edited_is_not_its_own_clash() {
+        let taken = |start, end| BusySpan {
+            start,
+            end,
+            kind: calendar::BusyKind::Busy,
+        };
+        let spans = vec![taken(10, 20), taken(10, 25), taken(30, 40)];
+        assert_eq!(
+            without_slot(spans.clone(), Some((10, 20))),
+            vec![taken(10, 25), taken(30, 40)],
+            "only the stretch that is the event's own slot goes"
+        );
+        assert_eq!(without_slot(spans.clone(), None), spans, "a new event keeps them all");
+        assert_eq!(
+            without_slot(vec![taken(10, 20), taken(10, 20)], Some((10, 20))),
+            vec![taken(10, 20)],
+            "a second booking at the same times is a real clash"
+        );
+    }
+
     fn calendar(id: &str, name: &str) -> Calendar {
         Calendar {
             id: id.into(),
@@ -2485,6 +3408,62 @@ mod tests {
         let key = calendar_key(1, "family");
         let (account, _, found) = calendar_entry(&entries, &key).expect("the key names an entry");
         assert_eq!((*account, found.name.as_str()), (1, "Family"));
+    }
+
+    #[test]
+    fn the_meeting_row_keeps_its_pick_across_accounts() {
+        use MeetingChoice::{None, Own, Provider};
+        let google = meeting_choices(Some(OwnCalls::Meet), 2);
+        assert_eq!(
+            google,
+            [None, Own(OwnCalls::Meet), Provider(0), Provider(1)]
+        );
+        let outlook = meeting_choices(Option::None, 2);
+        let work = meeting_choices(Some(OwnCalls::Teams), 2);
+        assert_eq!(outlook, [None, Provider(0), Provider(1)]);
+        assert_eq!(
+            index_of(&outlook, Own(OwnCalls::Meet)),
+            0,
+            "Outlook.com makes no call of its own"
+        );
+        assert_eq!(
+            work[index_of(&work, Own(OwnCalls::Meet)) as usize],
+            Own(OwnCalls::Teams),
+            "Microsoft 365 makes Teams instead"
+        );
+        assert_eq!(
+            outlook[index_of(&outlook, Provider(1)) as usize],
+            Provider(1)
+        );
+        assert_eq!(google[index_of(&google, Provider(1)) as usize], Provider(1));
+        assert_eq!(index_of(&google, None), 0);
+        assert_eq!(index_of(&meeting_choices(Option::None, 0), Provider(0)), 0);
+    }
+
+    #[test]
+    fn the_meeting_row_opens_on_the_call_a_waiting_event_asks_for() {
+        let work = meeting_choices(Some(OwnCalls::Teams), 1);
+        let unfilled = gtk::INVALID_LIST_POSITION;
+        let first = pick_before(&[], unfilled, &Meeting::Own);
+        assert_eq!(
+            work[index_of(&work, first) as usize],
+            MeetingChoice::Own(OwnCalls::Teams)
+        );
+        assert_eq!(
+            pick_before(&[], unfilled, &Meeting::None),
+            MeetingChoice::None
+        );
+        // Once filled, the row's own pick counts.
+        assert_eq!(pick_before(&work, 0, &Meeting::Own), MeetingChoice::None);
+    }
+
+    #[test]
+    fn a_long_plugin_reason_is_clipped_on_a_character() {
+        assert_eq!(clipped("no token"), "no token");
+        let long = "é".repeat(150);
+        let short = clipped(&long);
+        assert!(short.len() <= 200 + '…'.len_utf8());
+        assert!(short.ends_with("é…"));
     }
 
     #[test]

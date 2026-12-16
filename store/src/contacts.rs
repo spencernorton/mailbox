@@ -126,6 +126,17 @@ pub fn suggestions(conn: &Connection) -> Result<Vec<Suggestion>> {
     Ok(all)
 }
 
+/// Whether a full name is already known as a person. The caller supplies
+/// trimmed, folded text, as in the store's search conditions.
+pub fn knows_name(conn: &Connection, name: &str) -> Result<bool> {
+    let fold = crate::query::FOLD;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM contacts WHERE {fold}(name) = ?1 \
+         UNION ALL SELECT 1 FROM correspondents WHERE {fold}(name) = ?1)"
+    ))?;
+    Ok(stmt.query_row([name], |row| row.get(0))?)
+}
+
 /// Every correspondent across all accounts, best first. Leaves out the
 /// accounts' own addresses and automated senders.
 ///

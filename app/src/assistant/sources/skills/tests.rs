@@ -222,21 +222,6 @@ async fn the_skills_source_lists_itself_and_hands_out_its_text() {
     assert!(Skills::new(Vec::new()).prompt().is_none());
 }
 
-/// Bubblewrap, or `None` with a note when this computer has none that
-/// works, in which case the sandbox tests prove nothing and say so.
-fn bwrap() -> Option<PathBuf> {
-    match sandbox::check() {
-        Ok(path) => Some(path),
-        Err(reason) => {
-            eprintln!("skipping the sandbox test: {reason}");
-            if std::env::var_os("PENGUIN_MAIL_REQUIRE_SANDBOX").is_some() {
-                panic!("PENGUIN_MAIL_REQUIRE_SANDBOX is set and the sandbox does not work");
-            }
-            None
-        }
-    }
-}
-
 struct Dirs {
     _home: tempfile::TempDir,
     skill: PathBuf,
@@ -271,7 +256,7 @@ async fn run_in(dirs: &Dirs, bwrap: &Path, command: &str, limits: Limits) -> san
 
 #[tokio::test]
 async fn the_sandbox_sees_the_system_and_the_skill_but_not_the_home_folder() {
-    let Some(bwrap) = bwrap() else { return };
+    let Some(bwrap) = sandbox::for_tests() else { return };
     let dirs = sandbox_dirs();
     let limits = Limits::DEFAULT;
 
@@ -405,7 +390,7 @@ print('python ran')
 
 #[tokio::test]
 async fn the_work_folder_lasts_across_calls_in_one_chat() {
-    let Some(bwrap) = bwrap() else { return };
+    let Some(bwrap) = sandbox::for_tests() else { return };
     let dirs = sandbox_dirs();
     let skill = skill_at(&dirs.skill, "s", true);
     let shell = Shell::with(
@@ -471,7 +456,7 @@ async fn the_work_folder_lasts_across_calls_in_one_chat() {
 
 #[tokio::test]
 async fn the_network_is_off_unless_the_skill_allows_it() {
-    let Some(bwrap) = bwrap() else { return };
+    let Some(bwrap) = sandbox::for_tests() else { return };
     let dirs = sandbox_dirs();
     let connect = "exec 3<>/dev/tcp/1.1.1.1/53 && echo connected";
     let cut_off = run_in(&dirs, &bwrap, connect, Limits::DEFAULT).await;
@@ -491,7 +476,7 @@ async fn the_network_is_off_unless_the_skill_allows_it() {
 
 #[tokio::test]
 async fn the_time_limit_kills_everything_the_command_started() {
-    let Some(bwrap) = bwrap() else { return };
+    let Some(bwrap) = sandbox::for_tests() else { return };
     let dirs = sandbox_dirs();
     let limits = Limits {
         time: Duration::from_secs(2),
@@ -540,7 +525,7 @@ fn still_running(marker: &str) -> bool {
 
 #[tokio::test]
 async fn output_past_the_limit_is_cut_and_says_so() {
-    let Some(bwrap) = bwrap() else { return };
+    let Some(bwrap) = sandbox::for_tests() else { return };
     let dirs = sandbox_dirs();
     let limits = Limits {
         time: Duration::from_secs(30),
@@ -588,6 +573,100 @@ fn network_only_brings_the_files_a_lookup_needs() {
     for flag in ["--die-with-parent", "--new-session", "--clearenv"] {
         assert!(off.contains(&flag.to_string()), "{flag}");
     }
+}
+
+#[test]
+fn the_network_filter_names_this_processors_calls() {
+    let filter = sandbox::network_filter().expect("a filter for this processor");
+    assert_eq!(filter.len(), 17 * 8);
+    let k = |op: usize| u32::from_ne_bytes(filter[op * 8 + 4..op * 8 + 8].try_into().unwrap());
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!((k(1), k(4), k(5), k(6)), (0xc000_003e, 425, 41, 53));
+    #[cfg(target_arch = "aarch64")]
+    assert_eq!((k(1), k(4), k(5), k(6)), (0xc000_00b7, 425, 198, 199));
+}
+
+/// A command allowed the network shares the computer's, where the display
+/// server listens on an abstract Unix socket like the ones bound here. It
+/// must not open a Unix socket at all, nor a datagram pair, whose end
+/// could send to the datagram one, and Linux makes a raw pair a datagram
+/// one, while stream and seqpacket pairs and internet sockets still work;
+/// a command without the network keeps Unix sockets.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_networked_sandbox_cannot_open_a_unix_socket() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener};
+    let Some(bwrap) = sandbox::for_tests() else { return };
+    let dirs = sandbox_dirs();
+    let name = format!("penguin-mail-test-{}", std::process::id());
+    let _display = UnixListener::bind_addr(&SocketAddr::from_abstract_name(&name).unwrap())
+        .expect("bind an abstract socket");
+    let datagrams = format!("{name}-datagrams");
+    let _service = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(&datagrams).unwrap())
+        .expect("bind an abstract datagram socket");
+    write(
+        &dirs.skill.join("unix.py"),
+        r#"import socket, sys
+try:
+    unix = socket.socket(socket.AF_UNIX)
+except OSError as err:
+    print('no unix socket', err.errno)
+else:
+    try:
+        unix.connect('\0' + sys.argv[1])
+        print('reached the listener')
+    except OSError:
+        print('unix socket')
+for kind in [socket.SOCK_DGRAM, socket.SOCK_RAW]:
+    try:
+        a, b = socket.socketpair(socket.AF_UNIX, kind)
+    except OSError as err:
+        print('no datagram pair', err.errno)
+    else:
+        try:
+            a.sendto(b'x', '\0' + sys.argv[1] + '-datagrams')
+            print('reached the datagram socket')
+        except OSError:
+            print('datagram pair')
+a, b = socket.socketpair()
+a.sendall(b'x')
+assert b.recv(1) == b'x'
+socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+socket.socket(socket.AF_INET, socket.SOCK_STREAM).close()
+print('pair and tcp')
+"#,
+    );
+    let command = format!("python3 /skill/unix.py {name}");
+    for (network, expected) in [
+        (
+            true,
+            "no unix socket 97\nno datagram pair 97\nno datagram pair 97\npair and tcp\n",
+        ),
+        (false, "unix socket\ndatagram pair\ndatagram pair\npair and tcp\n"),
+    ] {
+        let jail = Jail {
+            bwrap: &bwrap,
+            skill: &dirs.skill,
+            work: &dirs.work,
+            network,
+        };
+        let run = sandbox::run(&jail, &command, None, Limits::DEFAULT)
+            .await
+            .expect("bwrap starts");
+        if run.exit_code == Some(127) {
+            eprintln!("skipping the Unix socket test: no python3 in the sandbox");
+            return;
+        }
+        assert_eq!(run.output, expected, "network: {network}");
+    }
+    // The filter's file went with its run.
+    let mut left: Vec<_> = std::fs::read_dir(dirs.work.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["skill", "work"]);
 }
 
 /// A toolbox over one shell with the skill `s`, and the keys of the

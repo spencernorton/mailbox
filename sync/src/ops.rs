@@ -41,7 +41,8 @@ pub enum MailOp {
 /// every account for the unified Inbox. A whole conversation moved on a
 /// folder account carries only its messages there; see
 /// [`drop_protected`]. `MovedFrom::nowhere()` names no place, as a
-/// search, a smart mailbox or a flag colour lists mail from anywhere.
+/// search, a smart mailbox's conditions or a flag colour list mail from
+/// anywhere. A smart folder names each account's folder of its name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MovedFrom {
     each: BTreeMap<AccountId, MailSet>,
@@ -181,6 +182,27 @@ pub fn ops_for(
     })
 }
 
+/// What Archive or Mute does besides on a label account when the mail was
+/// picked from the Trash or Spam: take it out of there too, as the move
+/// does on a folder account. Taking out only the inbox, as Gmail's own
+/// archive does, left the mail in the Trash or Spam it was archived from.
+pub fn leaves_bin(
+    action: &TriageAction,
+    caps: &MailCapabilities,
+    roles: &Roles,
+    from: Option<&MailSet>,
+) -> Option<MailOp> {
+    if !caps.labels || !matches!(action, TriageAction::Archive | TriageAction::Mute) {
+        return None;
+    }
+    match from? {
+        MailSet::Role(role @ (Role::Trash | Role::Junk)) => {
+            roles.get(role).cloned().map(MailOp::RemoveFromMailbox)
+        }
+        _ => None,
+    }
+}
+
 /// The operation that puts messages in `set` (`on`) or takes them out.
 /// Being in `MailSet::Unseen` is lacking `$seen`, so adding it clears the
 /// keyword.
@@ -256,13 +278,13 @@ fn move_op(set: &MailSet, tags: &Tags) -> Option<MailOp> {
 /// out of: a conversation opened from Work and archived leaves its
 /// message in Travel where it is.
 ///
-/// Without a `from`, as from a search or a smart mailbox, or for a thread
-/// that holds nothing in it any more, the roles decide: a message that
-/// sits only in Sent, Drafts, Trash or Junk stays there unless `ops`
-/// moves mail into or out of that same place, so a change aimed
-/// elsewhere cannot pull a sent reply out of Sent or an old message out
-/// of Trash. `whole_thread` maps each id a thread target picked up on its
-/// own to its thread; an id a person named by hand always moves.
+/// Without a `from`, as from a search or a smart mailbox's conditions,
+/// or for a thread that holds nothing in it any more, the roles decide: a
+/// message that sits only in Sent, Drafts, Trash or Junk stays there
+/// unless `ops` moves mail into or out of that same place, so a change
+/// aimed elsewhere cannot pull a sent reply out of Sent or an old message
+/// out of Trash. `whole_thread` maps each id a thread target picked up
+/// on its own to its thread; an id a person named by hand always moves.
 pub fn drop_protected(
     ids: Vec<String>,
     whole_thread: &HashMap<String, String>,
@@ -841,6 +863,33 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// Archive and Mute picked from the Trash or Spam take a label
+    /// account's mail out of there; a folder account's move already does,
+    /// and mail picked anywhere else keeps its other labels.
+    #[test]
+    fn archiving_from_the_trash_or_spam_takes_a_label_accounts_mail_out() {
+        let roles = gmail_roles();
+        let (trash, junk) = (MailSet::Role(Role::Trash), MailSet::Role(Role::Junk));
+        let leaves = |action: &TriageAction, caps: &MailCapabilities, from: &MailSet| {
+            leaves_bin(action, caps, &roles, Some(from))
+        };
+        for action in [TriageAction::Archive, TriageAction::Mute] {
+            assert_eq!(
+                leaves(&action, &label_account(), &trash),
+                Some(MailOp::RemoveFromMailbox("TRASH".into()))
+            );
+            assert_eq!(
+                leaves(&action, &label_account(), &junk),
+                Some(MailOp::RemoveFromMailbox("SPAM".into()))
+            );
+            assert_eq!(leaves(&action, &folder_account(), &trash), None);
+            let work = MailSet::Mailbox("Label_5".into());
+            assert_eq!(leaves(&action, &label_account(), &work), None);
+            assert_eq!(leaves_bin(&action, &label_account(), &roles, None), None);
+        }
+        assert_eq!(leaves(&TriageAction::MarkRead, &label_account(), &trash), None);
     }
 
     #[test]

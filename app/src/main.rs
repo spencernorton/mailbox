@@ -19,6 +19,7 @@ mod demo;
 mod diff;
 #[cfg(all(target_os = "macos", debug_assertions))]
 mod drive;
+mod embed_model;
 mod event_reminders;
 mod exe;
 mod format;
@@ -33,6 +34,8 @@ mod language_names;
 mod link_safety;
 mod locale_time;
 mod logging;
+mod mail_colors;
+mod meeting;
 mod notify;
 mod offered;
 mod old_id;
@@ -42,6 +45,7 @@ mod packaging;
 mod permission;
 mod pgp;
 mod photos;
+mod plugins;
 mod protection;
 mod quoted;
 mod recent;
@@ -51,6 +55,7 @@ mod route_choice;
 mod rules;
 mod sanitize;
 mod search;
+mod sender_logos;
 mod servers;
 mod settings;
 mod smime;
@@ -84,8 +89,13 @@ use settings::Settings;
 /// a Flatpak may own only names under its own ID, so the Flatpak is
 /// `io.github.c9dev.penguin-mail` while every other package keeps the ID
 /// people's launchers, login items and mail handlers already name.
+/// The NorviTech build, Mailbox, is `com.norvitech.Mailbox`; `old_id`
+/// carries over the choices made under `dev.norvi.PenguinMail`, the ID it
+/// had before.
 /// `scripts/stage.sh` installs the files under the same ID.
-pub const APP_ID: &str = if cfg!(feature = "packaging-flatpak") {
+pub const APP_ID: &str = if cfg!(feature = "packaging-norvi") {
+    "com.norvitech.Mailbox"
+} else if cfg!(feature = "packaging-flatpak") {
     "io.github.c9dev.penguin-mail"
 } else {
     "io.github.c9dev.PenguinMail"
@@ -93,7 +103,9 @@ pub const APP_ID: &str = if cfg!(feature = "packaging-flatpak") {
 
 /// The demo's own ID, so `--demo` runs beside a real copy. It sits under
 /// `APP_ID`, as a Flatpak requires of every name it owns.
-const DEMO_ID: &str = if cfg!(feature = "packaging-flatpak") {
+const DEMO_ID: &str = if cfg!(feature = "packaging-norvi") {
+    "com.norvitech.Mailbox.Demo"
+} else if cfg!(feature = "packaging-flatpak") {
     "io.github.c9dev.penguin-mail.Demo"
 } else {
     "io.github.c9dev.PenguinMail.Demo"
@@ -113,6 +125,9 @@ fn usage() -> String {
 }
 
 fn main() -> glib::ExitCode {
+    // Before any word is translated, so every one of them carries the name.
+    #[cfg(feature = "packaging-norvi")]
+    mailrs_domain::brand::set(packaging::NORVI_BRAND);
     #[cfg(feature = "packaging-appimage")]
     appimage::prepare().expect("could not prepare the AppImage");
     #[cfg(target_os = "macos")]
@@ -229,26 +244,25 @@ fn main() -> glib::ExitCode {
         .and_then(|here| named_file(&raw_args, &here));
     let demo = args.iter().any(|a| a == "--demo");
     let background = args.iter().any(|a| a == "--background");
-    if !demo {
-        old_id::carry_over_on_start();
-    }
-
     // Wayland and X11 name the window after the program; matching the
     // desktop entry lets the dock show the right icon.
     glib::set_prgname(Some(if demo { DEMO_ID } else { APP_ID }));
     #[cfg(target_os = "macos")]
     glib::set_application_name(&gettext("Penguin Mail"));
-    // Linux starts GTK only when a window is needed. macOS needs
-    // GtkApplication to own the native menu and route its actions.
-    #[cfg(target_os = "macos")]
-    let gio_app: gio::Application = gtk::Application::builder()
-        .application_id(if demo { DEMO_ID } else { APP_ID })
-        .build()
-        .upcast();
-    #[cfg(not(target_os = "macos"))]
-    let gio_app = gio::Application::builder()
-        .application_id(if demo { DEMO_ID } else { APP_ID })
-        .build();
+    // GtkApplication carries the desktop's activation token to an existing
+    // process, so presenting a window finishes the shell's launch sequence.
+    // A tray-only start without a display can still use the mail engine.
+    let id = if demo { DEMO_ID } else { APP_ID };
+    let has_display =
+        std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
+    let gio_app: gio::Application = if cfg!(target_os = "macos") || !background || has_display {
+        gtk::Application::builder()
+            .application_id(id)
+            .build()
+            .upcast()
+    } else {
+        gio::Application::builder().application_id(id).build()
+    };
     // A second launch with --compose or a calendar file hands the request
     // to the running copy; the check waits until the handlers below are
     // connected, since registering emits `startup` for a copy that turns
@@ -269,6 +283,9 @@ fn main() -> glib::ExitCode {
     let started = Rc::clone(&state);
     let finished = Rc::clone(&state);
     gio_app.connect_startup(move |gio_app| {
+        if !demo {
+            old_id::carry_over_on_start();
+        }
         gio::resources_register_include!("penguin-mail.gresource")
             .expect("the resources are built into the binary");
         #[cfg(feature = "packaging-appimage")]
@@ -451,6 +468,19 @@ pub fn ensure_gtk() {
             &css,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+        #[cfg(feature = "packaging-norvi")]
+        {
+            // The desktop's user stylesheet fills navigation lists. The
+            // Norvi chrome owns those backgrounds as one focused pane,
+            // while its colours still come from the desktop's theme.
+            let chrome = gtk::CssProvider::new();
+            chrome.load_from_string(include_str!("../data/norvi/chrome.css"));
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &chrome,
+                gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
+            );
+        }
         // The view colour style.css gives the windows, under the name
         // libadwaita gives its own, so the conversation page can ask
         // which colour is in force: the app's, or a GTK theme's loaded

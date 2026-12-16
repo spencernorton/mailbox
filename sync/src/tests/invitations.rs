@@ -1392,6 +1392,38 @@ async fn an_event_the_account_is_not_a_guest_of_does_not_wait() {
 }
 
 #[tokio::test]
+async fn an_event_the_account_organized_does_not_wait_for_its_own_answer() {
+    let h = harness().await;
+    read_copy(
+        &h,
+        vec![
+            Ev {
+                organizer: Some("me@example.com".into()),
+                guests: vec![Guest {
+                    me: true,
+                    organizer: true,
+                    email: "me@example.com".into(),
+                    ..Guest::default()
+                }],
+                rules: vec!["RRULE:FREQ=YEARLY;INTERVAL=1".into()],
+                ..on_copy("ev-org-flag", TENTH)
+            },
+            Ev {
+                organizer: Some("ME@EXAMPLE.COM".into()),
+                guests: vec![me_guest()],
+                ..on_copy("ev-org-email", TENTH)
+            },
+        ],
+    )
+    .await;
+    let found = invitations(&h)
+        .waiting_for_answer(&[h.account_id], MARCH)
+        .await
+        .unwrap();
+    assert_eq!(found, Vec::new());
+}
+
+#[tokio::test]
 async fn a_cancelled_invitation_does_not_wait() {
     let h = harness().await;
     read_copy(

@@ -36,6 +36,7 @@ const LOOSE_ACTIONS: &[&str] = &[
     "message-forward",
     "message-export",
     "message-copy-address",
+    "message-colors",
 ];
 
 /// The actions among [`LOOSE_ACTIONS`] that send something out, turned
@@ -69,6 +70,7 @@ impl MainWindow {
             view.set_filter(filter);
         }
         view.set_zoom(self.settings_with(|s| s.text_size.zoom()));
+        view.set_mail_colors(self.settings_with(|s| s.mail_colors));
         view.set_toolbar(self.settings_with(|s| s.toolbar.clone()).as_deref());
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&view.page));

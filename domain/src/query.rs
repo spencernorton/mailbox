@@ -85,6 +85,34 @@ pub fn plain(text: &str) -> String {
         .to_string()
 }
 
+/// Free text can be ranked by its participants or by meaning. Quoted
+/// phrases and search operators already say what the words should match.
+pub fn is_free_text(text: &str) -> bool {
+    !text.trim().is_empty()
+        && !text.contains([':', '"', '(', ')', '{', '}'])
+        && text
+            .split_whitespace()
+            .all(|word| !word.starts_with('-') && !matches!(word, "AND" | "OR"))
+}
+
+/// Whether an address names the person being searched for. Match name
+/// words and the part before @ so a shared domain cannot look like a person.
+/// `text` has already been trimmed and folded to lower case.
+pub fn names_person(address: &crate::Address, text: &str) -> bool {
+    let email = address.email.to_lowercase();
+    if text.contains('@') {
+        return email == text;
+    }
+    let name = address.name.as_deref().unwrap_or_default().to_lowercase();
+    name == text
+        || name
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| word == text)
+        || email.split_once('@').is_some_and(|(local, _)| {
+            local == text || local.split(['.', '_', '-', '+']).any(|word| word == text)
+        })
+}
+
 /// `query`'s conditions in plain English words, comma-joined, such as
 /// "from ana, unread, last 7 days". Written for an account that reads no
 /// search syntax of its own, so a person or a model can tell what it

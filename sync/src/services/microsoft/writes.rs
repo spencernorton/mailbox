@@ -297,12 +297,18 @@ impl<G: GraphApi> Microsoft<G> {
             .set_category_color(&graph_id, preset)
             .await
             .map_err(backend)?;
+        let resolved = super::folders::preset_color(preset);
+        if let Some(hex) = &resolved {
+            self.known()
+                .category_colors
+                .insert(name.to_lowercase(), hex.clone());
+        }
         Ok(RemoteMailbox {
             id: id.to_string(),
             name: name.to_string(),
             kind: MailboxKind::Tag,
             role: None,
-            color: super::folders::preset_color(preset),
+            color: resolved,
             hidden: false,
         })
     }

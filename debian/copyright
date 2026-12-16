@@ -1,0 +1,38 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Mailbox
+Upstream-Contact: https://github.com/spencernorton/mailbox/issues
+Source: https://github.com/spencernorton/mailbox
+Comment: Mailbox is NorviTech's build of Penguin Mail,
+ https://github.com/c9dev/penguin-mail.
+
+Files: *
+Copyright: 2026 The Penguin Mail authors
+           2026 NorviTech
+License: GPL-3.0+
+
+Files: vendor/ksni/*
+Copyright: The ksni authors
+License: Unlicense
+
+License: GPL-3.0+
+ This program is free software: you can redistribute it and/or modify it
+ under the terms of the GNU General Public License as published by the Free
+ Software Foundation, either version 3 of the License, or (at your option)
+ any later version.
+ .
+ This program is distributed in the hope that it will be useful, but WITHOUT
+ ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+ more details.
+ .
+ On Debian systems, the full text of the GNU General Public License version
+ 3 can be found in /usr/share/common-licenses/GPL-3.
+
+License: Unlicense
+ This is free and unencumbered software released into the public domain.
+ .
+ Anyone is free to copy, modify, publish, use, compile, sell, or distribute
+ this software, either in source code form or as a compiled binary, for any
+ purpose, commercial or non-commercial, and by any means.
+ .
+ The full text is in vendor/ksni/UNLICENSE in the source.

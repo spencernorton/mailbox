@@ -16,7 +16,7 @@ use crate::unsubscribe_page::{Adviser, Outcome, PageBrowser, finish, model_advis
 use mailrs_domain::translate::{fill, gettext};
 
 /// How leaving a list without a page ended in the window.
-enum Left {
+pub(super) enum Left {
     Ended(Outcome),
     /// The request mail waits in the Outbox, so the list has not heard
     /// yet.
@@ -196,7 +196,7 @@ impl MainWindow {
     /// Keeps that the person left the list `sender` writes from, so its
     /// conversations stop offering Unsubscribe. The list let go either
     /// way, so a store that would not take the note goes to the log.
-    async fn keep_left(&self, account_id: mailrs_domain::AccountId, sender: String, how: How) {
+    pub(super) async fn keep_left(&self, account_id: mailrs_domain::AccountId, sender: String, how: How) {
         if sender.is_empty() {
             return;
         }
@@ -212,7 +212,7 @@ impl MainWindow {
 
     /// Toasts `said` with a button that opens `url` in the person's own
     /// browser.
-    fn toast_opening(self: &Rc<Self>, said: &str, url: &str) {
+    pub(super) fn toast_opening(self: &Rc<Self>, said: &str, url: &str) {
         let toast = adw::Toast::builder()
             .title(glib::markup_escape_text(said))
             .button_label(gettext("Open Page"))
@@ -237,7 +237,7 @@ impl MainWindow {
     /// `mailrs_sync` leaves to the app: sending the request from `from`,
     /// the address the list writes to, and waiting for the outbox to send
     /// it. A page comes back for the caller to open.
-    async fn leave_list(
+    pub(super) async fn leave_list(
         self: &Rc<Self>,
         account_id: mailrs_domain::AccountId,
         how: Unsubscribe,
@@ -274,7 +274,8 @@ impl MainWindow {
         };
         let (account_id, email) = (target.account_id, sender.email.clone());
         // Read now: the list on screen may change while the question is up.
-        let from = self.mailbox_of(&view).moved_from();
+        let listed = self.mailbox_of(&view);
+        let from = self.moved_from(&listed);
         let question = confirm(
             &fill(&gettext("Block {sender}?"), &[("sender", sender.display())]),
             &fill(
@@ -313,6 +314,7 @@ impl MainWindow {
                         History::Record,
                         Some(fill(&gettext("Blocked {sender}"), &[("sender", &email)])),
                         from,
+                        Some(&listed),
                     );
                 }
                 Ok(Permitted::NeedsPermission) => {

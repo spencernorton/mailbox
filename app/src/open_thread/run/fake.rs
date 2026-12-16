@@ -579,6 +579,7 @@ impl FakeWindow {
             summarize: false,
             colors: None,
             font: String::new(),
+            adapt_mail: true,
         };
         self.with(
             |screen| match screen.open.as_mut().map(|open| open.page(&theme)) {

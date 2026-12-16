@@ -828,9 +828,10 @@ def walk_calendar(keys):
         print("The main menu in the calendar had no Show Declined Events.", file=sys.stderr)
         sys.exit(2)
 
-    # New Event, the editor and its Custom Repeat page. The button stays
-    # put across every view visited above, so this comes last rather than
-    # once per view.
+    # New Event, the editor's window and its Custom Repeat page. The
+    # button stays put across every view visited above, so this comes
+    # last rather than once per view. The window lays its options open,
+    # so there is no row to expand before the walk.
     new_event = button_named(r"^New Event$")
     if new_event is None or not activate(new_event):
         print("No 'New Event' button on the calendar page.", file=sys.stderr)
@@ -842,14 +843,12 @@ def walk_calendar(keys):
         is not None,
         5.0,
     ):
-        print("The New Event dialog never reached the accessibility bus.", file=sys.stderr)
+        print("The New Event window never reached the accessibility bus.", file=sys.stderr)
         sys.exit(2)
     settle()
-    more = find_first(lambda role, name: role in ACTS and name == "More")
-    if more is None or not activate(more):
-        print("No 'More' row in the editor.", file=sys.stderr)
+    if find_first(lambda role, name: role in ACTS and name.startswith("Time zone")) is None:
+        print("No 'Time zone' row among the editor's options.", file=sys.stderr)
         sys.exit(2)
-    settle()
     walk_view("Editor")
     repeats = find_first(lambda role, name: role in ACTS and name.startswith("Repeats"))
     if repeats is None or not activate(repeats):

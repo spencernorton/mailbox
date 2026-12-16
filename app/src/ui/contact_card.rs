@@ -37,7 +37,12 @@ pub enum Choice {
 }
 
 /// Shows the card over `parent`.
-pub fn present(parent: &impl IsA<gtk::Widget>, person: Person, chose: impl Fn(Choice) + 'static) {
+pub fn present(
+    parent: &impl IsA<gtk::Widget>,
+    person: Person,
+    logos: Option<Rc<crate::sender_logos::SenderLogos>>,
+    chose: impl Fn(Choice) + 'static,
+) {
     let chose = Rc::new(chose);
     let dialog = adw::Dialog::builder()
         .title(gettext("Contact"))
@@ -85,6 +90,30 @@ pub fn present(parent: &impl IsA<gtk::Widget>, person: Person, chose: impl Fn(Ch
                 });
             }
         }
+    } else if let Some(logos) = logos {
+        if let Some(logo) = logos.texture(&person.email) {
+            avatar.set_custom_image(Some(&logo));
+        } else {
+            let weak_avatar = avatar.downgrade();
+            let weak_logos = Rc::downgrade(&logos);
+            let email = person.email.clone();
+            logos.on_texture(move |domains| {
+                let (Some(avatar), Some(logos)) = (weak_avatar.upgrade(), weak_logos.upgrade())
+                else {
+                    return false;
+                };
+                if !crate::sender_logos::SenderLogos::matches_domains(&email, domains) {
+                    return true;
+                }
+                if let Some(logo) = logos.texture(&email) {
+                    avatar.set_custom_image(Some(&logo));
+                    return false;
+                }
+                true
+            });
+        }
+    } else if let Some(logo) = super::sender_logo::texture(&person.email) {
+        avatar.set_custom_image(Some(&logo));
     }
     content.append(&avatar);
 

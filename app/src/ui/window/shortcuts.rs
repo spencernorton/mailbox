@@ -548,7 +548,17 @@ pub(super) static SHORTCUTS: &[Shortcut] = &[
     Shortcut {
         section: Section::Calendar,
         description: || gettext("Edit the event"),
-        keys: &[calendar("Return")],
+        keys: &[calendar("Return"), calendar("<Primary>e")],
+    },
+    Shortcut {
+        section: Section::Calendar,
+        description: || gettext("Duplicate the event"),
+        keys: &[calendar("<Primary>d")],
+    },
+    Shortcut {
+        section: Section::Calendar,
+        description: || gettext("Open the menu of the event in focus"),
+        keys: &[calendar(MENU_KEYS[0]), calendar(MENU_KEYS[1])],
     },
     Shortcut {
         section: Section::Calendar,
@@ -667,6 +677,8 @@ pub(super) enum CalendarKey {
     Previous,
     Next,
     Search,
+    Edit,
+    Duplicate,
     Delete,
     NewEvent,
     GoToDate,
@@ -688,6 +700,8 @@ pub(super) fn calendar_key(pressed: gdk::Key, modifiers: gdk::ModifierType) -> O
         "Left" => CalendarKey::Previous,
         "Right" => CalendarKey::Next,
         "<Primary>f" => CalendarKey::Search,
+        "<Primary>e" => CalendarKey::Edit,
+        "<Primary>d" => CalendarKey::Duplicate,
         "Delete" | "KP_Delete" => CalendarKey::Delete,
         "n" => CalendarKey::NewEvent,
         "g" => CalendarKey::GoToDate,
@@ -958,6 +972,7 @@ pub(super) static MESSAGE_ACTIONS: &[(&str, MessageRun)] = &[
     ("message-copy-address", |win, view, id| {
         win.copy_sender_address(view, id)
     }),
+    ("message-colors", |_, view, id| view.toggle_original_colors(id)),
 ];
 
 impl MainWindow {
@@ -998,6 +1013,23 @@ impl MainWindow {
             }
         });
         group.add_action(&categorize);
+        // Plugin menu items act on this view's conversation, so separate
+        // windows have them too.
+        let plugin = gio::SimpleAction::new(
+            "plugin-action",
+            Some(&glib::VariantType::new("(ss)").expect("valid type")),
+        );
+        let (win, target) = (Rc::downgrade(self), Rc::downgrade(view));
+        plugin.connect_activate(move |_, parameter| {
+            if let (Some(win), Some(view), Some((plugin_id, action_id))) = (
+                win.upgrade(),
+                target.upgrade(),
+                parameter.and_then(|p| p.get::<(String, String)>()),
+            ) {
+                win.invoke_plugin_action(&view, &plugin_id, &action_id);
+            }
+        });
+        group.add_action(&plugin);
     }
 
     /// Adds those of [`VIEW_ACTIONS`] and [`MESSAGE_ACTIONS`] named in
@@ -1280,8 +1312,12 @@ mod tests {
             // A focused event block is a button, and GTK activates a
             // button on Enter or Space, so the calendar leaves both
             // alone: `EventBlock`'s own capture-phase controller answers
-            // Enter, and Space still falls through to the button.
-            if key.trigger == "Return" || key.trigger == "space" {
+            // Enter and the menu keys, `AgendaView` answers the menu
+            // keys for rows, and Space still falls through to the button.
+            if key.trigger == "Return"
+                || key.trigger == "space"
+                || MENU_KEYS.contains(&key.trigger)
+            {
                 assert_eq!(command, None);
                 continue;
             }
@@ -1316,7 +1352,7 @@ mod tests {
             );
             answered.push(command);
         }
-        assert_eq!(answered.len(), 22);
+        assert_eq!(answered.len(), 24);
     }
 
     #[test]

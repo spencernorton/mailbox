@@ -116,7 +116,7 @@ impl Pane for ListPane {
             .collect();
         win.list.set_empty_description(&listing.empty.description);
         win.list
-            .set_rows(rows, &listing.empty.title, listing.empty.icon);
+            .set_rows(rows, &listing.empty.title, &listing.empty.icon);
         win.follow_selection();
         win.list.set_title(&listing.title, &listing.subtitle);
     }

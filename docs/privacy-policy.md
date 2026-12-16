@@ -100,6 +100,19 @@ desktop's keyring, as described below.
   those images from wherever the sender hosted them. When you click
   Unsubscribe, Penguin Mail contacts the address the mailing list gave for
   that purpose.
+- When **Automatic Company Logos** is on under Preferences → Appearance, your
+  computer looks up a brand mark automatically as messages appear in the
+  message list, open conversations, or contact cards, independent of the
+  setting for remote images inside message bodies. Only the sender's canonical
+  company domain is queried (never the part before the @ or anything from the
+  message body). Personal mailbox providers, privacy alias services, shared
+  bulk mail relays, and private or local hosts are skipped. Mailbox checks the
+  domain's BIMI DNS TXT record and its HTTPS website first; only if direct
+  lookup finds no usable mark and DNS confirms a public host does it ask
+  DuckDuckGo Icons or Google's favicon service for that domain. Results are
+  cached locally in your user cache folder so each domain is checked rarely.
+  Turning the switch off immediately cancels pending lookups and stops all
+  domain logo requests.
 - When you add an account from a provider other than Google or Microsoft, Penguin Mail
   looks for its mail servers using the part of your address after the @,
   never the whole address. For a provider it knows, such as Fastmail or

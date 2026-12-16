@@ -237,6 +237,7 @@ fn import(
     let Some(uid) = card.with_showing(|showing| showing.invitation.uid.clone()) else {
         return;
     };
+    let events = crate::meeting::importable(events);
     let calendar = app.core.calendar();
     let (core, app) = (Rc::clone(&app.core), Rc::clone(app));
     let (card, toasts) = (Rc::downgrade(card), toasts.downgrade());

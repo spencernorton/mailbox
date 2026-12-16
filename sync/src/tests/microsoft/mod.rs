@@ -16,7 +16,7 @@ use mailrs_domain::{ChangeEvent, Memberships};
 use mailrs_store::{Db, accounts, messages};
 
 use crate::fake::FakeGraph;
-use crate::{AccountServices, AccountSync};
+use crate::{AccountServices, AccountSync, MicrosoftSettings};
 
 pub(crate) struct Outlook {
     pub fake: Arc<FakeGraph>,
@@ -28,6 +28,12 @@ pub(crate) struct Outlook {
 }
 
 pub(crate) async fn outlook() -> Outlook {
+    outlook_named("Outlook").await
+}
+
+/// The harness for an account whose provider is `provider_name`:
+/// "Outlook" for Outlook.com, "Microsoft 365" for an organization's.
+pub(crate) async fn outlook_named(provider_name: &str) -> Outlook {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(&dir.path().join("mail.db")).unwrap();
     let account_id = db
@@ -38,7 +44,15 @@ pub(crate) async fn outlook() -> Outlook {
     let (sender, events) = async_channel::unbounded();
     let sync = Arc::new(AccountSync::new(
         account_id,
-        AccountServices::fake_microsoft(Arc::clone(&fake)),
+        AccountServices::microsoft(
+            Arc::clone(&fake),
+            MicrosoftSettings {
+                shared: false,
+                address: "me@outlook.com".into(),
+                provider_name: provider_name.into(),
+                window_days: crate::DEFAULT_WINDOW_DAYS,
+            },
+        ),
         db.clone(),
         sender,
     ));

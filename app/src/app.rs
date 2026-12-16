@@ -23,7 +23,7 @@ use crate::notify;
 use crate::permission::{Occasion, Permission};
 use crate::settings::{Change, ColorScheme, Effect, Effects, Settings};
 use crate::tray::{AccountUnread, MailTray, TrayCommand};
-use crate::ui::autocomplete::Contacts;
+use crate::ui::autocomplete::{Contacts, Lookup};
 use crate::ui::composer::spell;
 use crate::ui::window::{MainWindow, Notice, Reveal};
 use crate::unread::{Ask, Counted, Counter, Unread};
@@ -138,6 +138,8 @@ pub struct App {
     /// Contact photos, read from disk as rows and conversations ask. The
     /// files on disk are known whenever the suggestions load.
     photos: Rc<crate::photos::ContactPhotos>,
+    /// Automatic company logos resolved by sender domain and cached on disk.
+    logos: Rc<crate::sender_logos::SenderLogos>,
     /// Messages waiting out the Undo Send delay.
     pending_sends: Cell<usize>,
     /// Hunspell dictionaries already read, by the languages they cover.
@@ -157,6 +159,7 @@ pub struct App {
     /// Finds and installs newer releases. None in the demo and in a cargo
     /// build, which never update.
     updater: Option<Rc<crate::update::Updater>>,
+    plugins: RefCell<crate::plugins::PluginRegistry>,
     _hold: gio::ApplicationHoldGuard,
 }
 
@@ -185,6 +188,11 @@ impl App {
         let app_id = gio_app
             .application_id()
             .map_or_else(|| crate::APP_ID.to_string(), |id| id.to_string());
+        let logo_cache = glib::user_cache_dir()
+            .join(mailrs_sync::config::DIR_NAME)
+            .join("sender-logos");
+        let logos_enabled = !core_demo && opened.settings.company_logos;
+        let logos = crate::sender_logos::SenderLogos::new(logo_cache, Rc::clone(&core), logos_enabled);
         let app = Rc::new(App {
             gio: gio_app.clone(),
             core,
@@ -230,6 +238,7 @@ impl App {
             contacts_stale: Cell::new(true),
             calendar_api_off_told: Cell::new(false),
             photos: Rc::new(crate::photos::ContactPhotos::new()),
+            logos,
             pending_sends: Cell::new(0),
             dictionaries: dictionaries::Shared::default(),
             installed_dictionaries: RefCell::new(None),
@@ -238,10 +247,14 @@ impl App {
             reminder_wake: RefCell::new(None),
             reminders_running: Cell::new(false),
             updater: crate::update::Updater::for_this_copy(core_demo).map(Rc::new),
+            plugins: RefCell::new(crate::plugins::PluginRegistry::new()),
             _hold: gio_app.hold(),
         });
         crate::locale_time::set_week_start_setting(app.settings.borrow().week_start);
         crate::clock_format::set_preference(app.settings.borrow().calendar_clock);
+        if app.settings.borrow().semantic_search {
+            app.core.set_semantic_search(true);
+        }
         app.install_actions();
         app.listen();
         app.count_unread();
@@ -269,12 +282,15 @@ impl App {
         }
         let weak = Rc::downgrade(&app);
         let monitor = gio::NetworkMonitor::default();
-        app.core.set_network(monitor.is_network_available());
+        let available = monitor.is_network_available();
+        app.core.set_network(available);
+        app.logos.set_online(available);
         monitor.connect_network_available_notify(move |monitor| {
             let Some(app) = weak.upgrade() else { return };
             let available = monitor.is_network_available();
             // The engine pauses or wakes each account's loop itself.
             app.core.set_network(available);
+            app.logos.set_online(available);
             if let Some(window) = app.window() {
                 window.calendar.network_changed();
                 if available {
@@ -300,6 +316,26 @@ impl App {
         app.watch_calendars();
         app.watch_rules();
         app.start_update_checks();
+        // Once per process and never on activate or a new window, where a run may be under way: a run ends with its process, so an item still "processing" now was cut off by a quit or a crash.
+        let (core, stopped) = (Rc::clone(&app.core), gettext("Stopped before it finished"));
+        let weak = Rc::downgrade(&app);
+        glib::spawn_future_local(async move {
+            let id = crate::plugins::auto_unsubscribe::ID;
+            let failed =
+                core.write(move |c| mailrs_store::plugins::fail_unfinished(c, id, &stopped));
+            match failed.await {
+                Ok(0) => {}
+                // A window that listed the folder before this write shows them as still running.
+                Ok(_) => {
+                    if let Some(window) = weak.upgrade().and_then(|app| app.window()) {
+                        window.refresh_plugin_views();
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not fail the unsubscribes a quit cut off");
+                }
+            }
+        });
         if !app.core.demo {
             crate::assistant::preload_keys();
             crate::assistant::sources::skills::shell::clear_leftovers();
@@ -349,6 +385,26 @@ impl App {
         read(&self.settings.borrow())
     }
 
+    /// Reads the live plugin registry without cloning it.
+    pub fn plugins_with<R>(&self, read: impl FnOnce(&crate::plugins::PluginRegistry) -> R) -> R {
+        read(&self.plugins.borrow())
+    }
+
+    /// Re-scans external plugins from disk and refreshes the window sidebar
+    /// and thread menus. Returns total loaded plugins.
+    pub fn reload_plugins(self: &Rc<Self>) -> usize {
+        let count = {
+            let mut registry = self.plugins.borrow_mut();
+            registry.reload_external();
+            registry.all().count()
+        };
+        let mut effects = Effects::default();
+        effects.add(Effect::Accounts);
+        effects.add(Effect::Plugins);
+        self.tell_window(Notice::SettingsChanged(&effects));
+        count
+    }
+
     /// Makes a named change, saves it, and applies its effects on screen.
     pub fn change_settings(self: &Rc<Self>, change: Change) -> Effects {
         let before = self.settings();
@@ -368,8 +424,18 @@ impl App {
             return Effects::default();
         }
         self.settings_saver.save(&after);
+        let semantic = after.semantic_search;
+        let semantic_changed = semantic != before.semantic_search;
+        let company_logos = after.company_logos && !self.core.demo;
+        let logos_changed = after.company_logos != before.company_logos;
         *self.settings.borrow_mut() = after;
+        if logos_changed {
+            self.logos.set_enabled(company_logos);
+        }
         self.apply_effects(&effects);
+        if semantic_changed {
+            self.core.set_semantic_search(semantic);
+        }
         effects
     }
 
@@ -1079,6 +1145,33 @@ impl App {
         Rc::clone(&self.contacts)
     }
 
+    pub(crate) fn look_up_people(
+        self: &Rc<Self>,
+        only: impl Fn() -> Option<AccountId> + 'static,
+    ) -> Lookup {
+        let weak = Rc::downgrade(self);
+        Rc::new(move |text| {
+            let app = weak.upgrade();
+            let only = only();
+            Box::pin(async move {
+                let Some(app) = app else { return Vec::new() };
+                let core = Rc::clone(&app.core);
+                let accounts: Vec<_> = app
+                    .mail_accounts()
+                    .into_iter()
+                    .filter(|a| only.is_none_or(|id| a.id == id))
+                    .collect();
+                drop(app);
+                let book = core.contacts();
+                core.call(async move {
+                    Ok::<_, anyhow::Error>(book.find_in_mail(&accounts, &text).await)
+                })
+                .await
+                .unwrap_or_default()
+            })
+        })
+    }
+
     /// Loads the suggestions again after the person added contacts.
     pub fn contacts_added(self: &Rc<Self>) {
         self.contacts_stale.set(true);
@@ -1116,23 +1209,31 @@ impl App {
         Rc::clone(&self.photos)
     }
 
-    /// The photo of `email`, when a contact has one on this computer.
-    pub fn photo(&self, email: &str) -> Option<PathBuf> {
-        self.photos.path(email)
+    /// Automatic company logos for sender domains without a contact photo.
+    pub(crate) fn logos(&self) -> Rc<crate::sender_logos::SenderLogos> {
+        Rc::clone(&self.logos)
     }
 
-    /// The contact photos of `addresses` already in memory, as `data:`
-    /// URIs by lower-case address. The conversation page loads nothing
-    /// from disk or the network, so a photo travels inline or not at all.
-    /// The rest are read off the main thread, and the window hears when
-    /// they arrive.
+    /// The photo of `email`, when a contact photo or cached company logo exists
+    /// on this computer.
+    pub fn photo(&self, email: &str) -> Option<PathBuf> {
+        self.photos.path(email).or_else(|| self.logos.path(email))
+    }
+
+    /// The sender pictures of `addresses` already in memory, as `data:` URIs
+    /// by lower-case address: saved contact photos first, then bundled or
+    /// cached company logos. The conversation page loads nothing from disk or
+    /// the network, so a picture travels inline or arrives on a redraw.
     pub fn sender_photos(
         &self,
         addresses: impl Iterator<Item = String>,
     ) -> HashMap<String, Rc<str>> {
         addresses
             .filter_map(|address| {
-                let uri = self.photos.uri(&address)?;
+                let uri = self
+                    .photos
+                    .uri(&address)
+                    .or_else(|| self.logos.uri(&address))?;
                 Some((address.trim().to_lowercase(), uri))
             })
             .collect()

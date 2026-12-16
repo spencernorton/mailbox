@@ -1,10 +1,10 @@
 //! What dragging mail onto a mailbox does. Moves follow Apple Mail: the
 //! mail gains the mailbox it lands on and leaves the one it came from.
 
-use mailrs_sync::TriageAction;
+use mailrs_sync::{MovedFrom, TriageAction};
 
 use mailrs_domain::translate::gettext;
-use mailrs_domain::{Folder, MailSet, Role};
+use mailrs_domain::{AccountId, Folder, MailSet, Role};
 
 use super::{Mailbox, Standard};
 
@@ -33,6 +33,32 @@ fn destination(mailbox: &Mailbox) -> Option<MailSet> {
 
 fn relabel(add: Vec<MailSet>, remove: Vec<MailSet>) -> TriageAction {
     TriageAction::Relabel { add, remove }
+}
+
+/// [`move_action`] for mail listed in `shown`, all of it in `account_id`,
+/// where `places` names the window's place for the list in each account.
+/// A smart folder that lists a folder by name is that account's own
+/// folder of the name, so the mail leaves it as it leaves that folder; an
+/// account with none, or mail of several accounts, has no source.
+pub fn move_listed(
+    shown: &Mailbox,
+    places: &MovedFrom,
+    account_id: Option<AccountId>,
+    to: &Mailbox,
+) -> Result<TriageAction, String> {
+    if let Mailbox::Smart(smart) = shown
+        && let Some(name) = smart.lists_folder()
+        && let Some(account_id) = account_id
+        && let Some(MailSet::Mailbox(label_id)) = places.of(account_id)
+    {
+        let own = Mailbox::Label {
+            account_id,
+            label_id: label_id.clone(),
+            name: name.to_string(),
+        };
+        return move_action(&own, to);
+    }
+    move_action(shown, to)
 }
 
 /// The change that moves mail shown in `from` into `to`, or why it cannot.

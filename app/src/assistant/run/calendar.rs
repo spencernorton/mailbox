@@ -168,7 +168,7 @@ fn event_json(occurrence: &model::Occurrence, calendar_name: &HashMap<String, St
         "busy": event.blocks_time(),
         "cancelled": event.status == model::Status::Cancelled,
         // The video call's address, so the model can hand it over.
-        "link": event.conference,
+        "link": crate::meeting::join(event).map(|j| j.url),
         "calendar": calendar_name.get(&event.calendar).cloned().unwrap_or_else(|| event.calendar.clone()),
         "pending": event.pending,
     })

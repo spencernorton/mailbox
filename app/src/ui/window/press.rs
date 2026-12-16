@@ -11,7 +11,7 @@
 //! reads the same table to word the Delete button in each mailbox.
 
 use mailrs_domain::translate::{fill, fill_plural, gettext};
-use mailrs_domain::{Account, AccountId, FlagColor, Target};
+use mailrs_domain::{Account, AccountId, FlagColor, MailSet, Role, Target};
 use mailrs_sync::{History, MailAction, MovedFrom, Offers, TriageAction};
 
 use super::aftermath;
@@ -19,7 +19,7 @@ use super::reach::Reach;
 use super::triage::{Cancel, Decision, decide};
 use crate::ui::Mailbox;
 use crate::ui::conversation::Action;
-use crate::ui::moving::move_action;
+use crate::ui::moving::move_listed;
 use crate::wanted::Answer;
 
 /// A mail button, and the keys and menu items that stand for one.
@@ -73,6 +73,10 @@ pub(super) enum Press {
     Move { folder: String, name: String },
     /// Rows dragged onto a mailbox in the sidebar.
     Drop(Mailbox),
+    /// Mail a plugin moves into an account's folder: a drop there that
+    /// also leaves the Inbox wherever the mail was picked, as Gmail's own
+    /// Move to does.
+    File(Mailbox),
     /// A flag in this colour, or no flag.
     Flag(Option<FlagColor>),
     /// Dismiss Follow-Up from the menu.
@@ -155,6 +159,10 @@ pub(super) struct Pressed {
     pub threaded: bool,
     /// The accounts the targets belong to, from [`reached`].
     pub accounts: Vec<Reached>,
+    /// Where the mail the reach's mailbox lists sits, a drag's rows
+    /// included. The window reads it, since a smart folder's place is each
+    /// account's folder of its name.
+    pub from: MovedFrom,
 }
 
 /// The question before a step nothing brings back.
@@ -216,11 +224,9 @@ pub(super) fn plan(pressed: Pressed) -> Plan {
         flag_color,
         threaded,
         accounts,
+        from,
     } = pressed;
     let mut targets = reach.targets;
-    // What the list shows is where the mail was picked from, a drag's
-    // rows included.
-    let from = reach.mailbox.moved_from();
     if targets.is_empty() {
         return Plan {
             targets,
@@ -229,12 +235,17 @@ pub(super) fn plan(pressed: Pressed) -> Plan {
         };
     }
     let mailbox = &reach.mailbox;
+    // A plugin's own move keeps its item, so the reader stays on the row
+    // in its folder.
+    let keeps_rows = matches!(mailbox, Mailbox::Plugin(_)) && matches!(press, Press::File(_));
     let act = |action: MailAction, history: History, words: Option<String>| {
-        let move_on = match scope {
-            Scope::Shown => true,
-            Scope::Carried { open } => open,
-            Scope::Message { alone } => alone,
-        } && aftermath::leaves(&action, mailbox);
+        let move_on = !keeps_rows
+            && match scope {
+                Scope::Shown => true,
+                Scope::Carried { open } => open,
+                Scope::Message { alone } => alone,
+            }
+            && aftermath::leaves(&action, mailbox);
         Step::Act {
             action,
             history,
@@ -313,7 +324,8 @@ pub(super) fn plan(pressed: Pressed) -> Plan {
         ),
         Press::Flag(color) => act(MailAction::Flag(color), History::Record, None),
         Press::DismissFollowUp => act(MailAction::DismissFollowUp, History::Record, None),
-        Press::Drop(to) => dropped(&targets, mailbox, &to, &accounts, act),
+        Press::Drop(to) => dropped(&targets, mailbox, &from, &to, &accounts, false, act),
+        Press::File(to) => dropped(&targets, mailbox, &from, &to, &accounts, true, act),
     };
     Plan {
         targets,
@@ -322,13 +334,17 @@ pub(super) fn plan(pressed: Pressed) -> Plan {
     }
 }
 
-/// What dropping `targets`, listed in `from`, on `to` comes to. `accounts`
-/// are the accounts the targets belong to.
+/// What dropping `targets`, listed in `from`, on `to` comes to. `places`
+/// names where `from`'s mail sits in each account, and `accounts` are the
+/// accounts the targets belong to. `filed` is a plugin's move
+/// ([`Press::File`]).
 fn dropped(
     targets: &[Target],
     from: &Mailbox,
+    places: &MovedFrom,
     to: &Mailbox,
     accounts: &[Reached],
+    filed: bool,
     act: impl Fn(MailAction, History, Option<String>) -> Step,
 ) -> Step {
     if let Some(account_id) = to.account()
@@ -350,7 +366,12 @@ fn dropped(
     if let Mailbox::Flag(color) = to {
         return act(MailAction::Flag(Some(*color)), History::Record, None);
     }
-    let triage = match move_action(from, to) {
+    // shortcut: mail of several accounts dropped on a unified mailbox leaves no smart folder's folder, as one action cannot name each account's; press once per account, as drop_into_named does, if mixed drags out of a smart folder matter.
+    let account = targets
+        .first()
+        .map(|t| t.account_id)
+        .filter(|id| targets.iter().all(|t| t.account_id == *id));
+    let triage = match move_listed(from, places, account, to) {
         Ok(triage) => triage,
         Err(reason) => return Step::Refuse(reason),
     };
@@ -370,6 +391,17 @@ fn dropped(
             .any(|a| a.account_id == *account_id && a.moves) =>
         {
             TriageAction::MoveTo(label_id.clone())
+        }
+        // A drop from a search or a smart mailbox only adds the label, and
+        // mail a plugin files there would stay in the inbox.
+        (TriageAction::Relabel { add, mut remove }, _) if filed => {
+            // A plugin's move keeps the mute, as it did before and as a folder account does.
+            remove.retain(|set| *set != MailSet::muted());
+            let inbox = MailSet::Role(Role::Inbox);
+            if !add.contains(&inbox) && !remove.contains(&inbox) {
+                remove.push(inbox);
+            }
+            TriageAction::Relabel { add, remove }
         }
         (triage, _) => triage,
     };
@@ -587,6 +619,7 @@ mod tests {
     fn pressed(press: Press, mailbox: Mailbox, scope: Scope) -> Pressed {
         Pressed {
             press,
+            from: mailbox.moved_from(),
             reach: Reach {
                 targets: vec![Target::thread(1, "t1"), Target::thread(1, "t2")],
                 marks: Marks::default(),
@@ -650,6 +683,44 @@ mod tests {
                 words: None,
                 said: None,
             }
+        );
+    }
+
+    /// In a plugin's folder the reader steps past only the rows that leave
+    /// it: mail a person takes out, not a mute or a plugin's own move,
+    /// which keep the plugin's item.
+    #[test]
+    fn a_plugins_folder_moves_on_only_from_rows_that_leave_it() {
+        let plugin = Mailbox::Plugin(mailrs_sync::PluginMailbox {
+            plugin_id: "paperless".into(),
+            folder_id: "receipts".into(),
+            name: "Receipts".into(),
+            icon: String::new(),
+            linked_folder: None,
+            empty_title: String::new(),
+            empty_description: String::new(),
+            accepts_drop: true,
+        });
+        let archive = || Press::Button(Button::Archive);
+        let folders = Reached {
+            moves: true,
+            ..gmail(1)
+        };
+        let filed = Pressed {
+            accounts: vec![folders],
+            ..pressed(
+                Press::File(label("Receipts")),
+                plugin.clone(),
+                Scope::Carried { open: true },
+            )
+        };
+        assert!(moves_on(&step(archive(), plugin.clone(), Scope::Shown)));
+        assert!(!moves_on(&step(Press::Mute, plugin.clone(), Scope::Shown)));
+        assert!(!moves_on(&plan(filed).step), "a plugin's own move");
+        let only = Scope::Message { alone: true };
+        assert!(
+            moves_on(&step(archive(), plugin, only)),
+            "the only message takes its conversation"
         );
     }
 
@@ -724,6 +795,154 @@ mod tests {
             );
             assert_eq!(words.as_deref(), Some("Moved to Receipts"));
         }
+    }
+
+    /// Mail rescued from the Trash onto a label leaves the Trash, as a
+    /// smart folder's drop on each account's own folder relies on.
+    #[test]
+    fn mail_dropped_from_the_trash_on_a_label_leaves_the_trash() {
+        let Step::Act { action, words, .. } = step(
+            Press::Drop(label("Receipts")),
+            folder(Folder::Trash),
+            Scope::Carried { open: false },
+        ) else {
+            panic!("the drop is taken");
+        };
+        assert_eq!(
+            action,
+            MailAction::Triage(TriageAction::Relabel {
+                add: vec![MailSet::Mailbox("Receipts".into())],
+                remove: vec![MailSet::Role(mailrs_domain::Role::Trash)],
+            })
+        );
+        assert_eq!(words.as_deref(), Some("Moved to Receipts"));
+    }
+
+    /// A plugin files mail as Gmail's own Move to does: where a drop from
+    /// a search only adds the label, the mail leaves the Inbox too, and
+    /// where a drop off Muted unmutes, the mail stays muted.
+    #[test]
+    fn mail_a_plugin_files_leaves_the_inbox_wherever_it_was_picked() {
+        let search = Mailbox::Search {
+            query: "x".into(),
+            account_id: None,
+        };
+        let inbox_set = MailSet::Role(Role::Inbox);
+        for (from, left) in [
+            (search, vec![inbox_set.clone()]),
+            (inbox(), vec![inbox_set.clone()]),
+            (
+                label("Work"),
+                vec![MailSet::Mailbox("Work".into()), inbox_set.clone()],
+            ),
+            (
+                folder(Folder::Trash),
+                vec![MailSet::Role(Role::Trash), inbox_set.clone()],
+            ),
+            (Mailbox::Unified(Standard::Muted), vec![inbox_set.clone()]),
+        ] {
+            let Step::Act { action, words, .. } = step(
+                Press::File(label("Receipts")),
+                from.clone(),
+                Scope::Carried { open: false },
+            ) else {
+                panic!("the move from {from:?} is taken");
+            };
+            assert_eq!(
+                action,
+                MailAction::Triage(TriageAction::Relabel {
+                    add: vec![MailSet::Mailbox("Receipts".into())],
+                    remove: left,
+                }),
+                "from {from:?}"
+            );
+            assert_eq!(words.as_deref(), Some("Moved to Receipts"));
+        }
+        let Step::Act { action, .. } = step(
+            Press::Drop(label("Receipts")),
+            Mailbox::Unified(Standard::Muted),
+            Scope::Carried { open: false },
+        ) else {
+            panic!("the drop off Muted is taken");
+        };
+        assert_eq!(
+            action,
+            MailAction::Triage(TriageAction::Relabel {
+                add: vec![MailSet::Mailbox("Receipts".into())],
+                remove: vec![MailSet::muted()],
+            }),
+            "a drop off Muted still unmutes"
+        );
+    }
+
+    /// A drop from the smart folder `nl`, which the window names as account
+    /// 1's own folder `nl`, on `to`, carrying `targets`.
+    fn from_smart_folder(to: Mailbox, targets: Vec<Target>) -> Step {
+        let smart = Mailbox::Smart(mailrs_domain::SmartMailbox {
+            id: "nl".into(),
+            name: "Newsletters".into(),
+            folder: Some("nl".into()),
+            account: None,
+            match_all: true,
+            conditions: Vec::new(),
+            unread_count: Default::default(),
+            trash_sent_without_asking: false,
+        });
+        let mut drop = pressed(Press::Drop(to), smart, Scope::Carried { open: false });
+        drop.from = MovedFrom::one(1, MailSet::Mailbox("nl".into()));
+        drop.reach.targets = targets;
+        plan(drop).step
+    }
+
+    /// Mail dropped out of a smart folder leaves its account's own folder
+    /// of the name, as a drop from that folder does, and only an account
+    /// the window names a folder for has one to leave.
+    #[test]
+    fn mail_dropped_out_of_a_smart_folder_leaves_its_accounts_folder() {
+        let one = vec![Target::thread(1, "t1")];
+        let nl = MailSet::Mailbox("nl".into());
+        let Step::Act { action, words, .. } = from_smart_folder(label("Receipts"), one.clone())
+        else {
+            panic!("the drop is taken");
+        };
+        assert_eq!(
+            action,
+            MailAction::Triage(TriageAction::Relabel {
+                add: vec![MailSet::Mailbox("Receipts".into())],
+                remove: vec![nl.clone()],
+            })
+        );
+        assert_eq!(words.as_deref(), Some("Moved to Receipts"));
+        let archived = |targets| match from_smart_folder(folder(Folder::Archive), targets) {
+            Step::Act { action, .. } => action,
+            step => panic!("the archive takes the drop: {step:?}"),
+        };
+        assert_eq!(
+            archived(one),
+            MailAction::Triage(TriageAction::Relabel {
+                add: vec![],
+                remove: vec![nl, MailSet::Role(mailrs_domain::Role::Inbox)],
+            }),
+            "one account's mail on the unified Archive leaves its folder too"
+        );
+        assert_eq!(
+            archived(vec![Target::thread(2, "t2")]),
+            MailAction::Triage(TriageAction::Archive),
+            "an account with no folder of the name has none to leave"
+        );
+        assert_eq!(
+            archived(vec![Target::thread(1, "t1"), Target::thread(2, "t2")]),
+            MailAction::Triage(TriageAction::Archive),
+            "one action for two accounts names neither account's folder"
+        );
+    }
+
+    #[test]
+    fn mail_dropped_from_a_smart_folder_on_its_own_folder_is_refused() {
+        assert_eq!(
+            from_smart_folder(label("nl"), vec![Target::thread(1, "t1")]),
+            Step::Refuse("The mail is already there".into())
+        );
     }
 
     #[test]

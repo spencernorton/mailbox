@@ -292,41 +292,19 @@ pub fn more_guests_words(count: usize) -> String {
     )
 }
 
-/// The full-width "Join" button's label: Google Meet gets its own name,
-/// any other conference link a plain one.
-pub fn join_words(link: &str) -> String {
-    if is_meet(link) {
-        gettext("Join with Google Meet")
-    } else {
-        gettext("Join Call")
+/// The "Join" button's label: a known service by its name, any other
+/// call a plain one.
+pub fn join_words(join: &crate::meeting::Join) -> String {
+    match join.service {
+        Some(service) => fill(&gettext("Join with {service}"), &[("service", service)]),
+        None => gettext("Join Call"),
     }
 }
 
-/// The name of the service a conference link opens, for the editor's row:
-/// Google Meet, Microsoft Teams or Zoom by the link's host, and a plain
-/// "Video Call" for any other.
+/// The name of the service a conference link opens, for the editor's row,
+/// and a plain "Video Call" for a host the list does not know.
 pub fn conference_name(link: &str) -> String {
-    let host = url::Url::parse(link)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_ascii_lowercase));
-    let on = |domain: &str| {
-        host.as_deref()
-            .is_some_and(|host| host == domain || host.ends_with(&format!(".{domain}")))
-    };
-    if on("meet.google.com") {
-        gettext("Google Meet")
-    } else if on("teams.microsoft.com") || on("teams.live.com") {
-        gettext("Microsoft Teams")
-    } else if on("zoom.us") || on("zoomgov.com") {
-        gettext("Zoom")
-    } else {
-        gettext("Video Call")
-    }
-}
-
-/// Whether `link` is a Google Meet call.
-pub fn is_meet(link: &str) -> bool {
-    link.contains("meet.google.com")
+    crate::meeting::service_of(link).map_or_else(|| gettext("Video Call"), str::to_string)
 }
 
 /// What the popover's place row says it does: it opens the place in a
@@ -981,12 +959,14 @@ mod tests {
     }
 
     #[test]
-    fn join_words_names_google_meet_apart_from_any_other_call() {
+    fn join_words_names_a_known_service_apart_from_any_other_call() {
+        let join = |link: &str| join_words(&crate::meeting::join_of(Some(link), "", "").unwrap());
         assert_eq!(
-            join_words("https://meet.google.com/abc-defg-hij"),
+            join("https://meet.google.com/abc-defg-hij"),
             "Join with Google Meet"
         );
-        assert_eq!(join_words("https://zoom.example/call/1"), "Join Call");
+        assert_eq!(join("https://zoom.us/j/1"), "Join with Zoom");
+        assert_eq!(join("https://zoom.example/call/1"), "Join Call");
     }
 
     #[test]
@@ -1008,19 +988,17 @@ mod tests {
             "Zoom"
         );
         assert_eq!(conference_name("https://zoom.us/j/123456789"), "Zoom");
-        assert_eq!(conference_name("https://whereby.com/team"), "Video Call");
+        assert_eq!(conference_name("https://whereby.com/team"), "Whereby");
+        assert_eq!(
+            conference_name("https://video.example.org/team"),
+            "Video Call"
+        );
         // A host that only mentions a service's name is not that service.
         assert_eq!(
             conference_name("https://zoom.us.example.com/j/1"),
             "Video Call"
         );
         assert_eq!(conference_name("not a link"), "Video Call");
-    }
-
-    #[test]
-    fn is_meet_reads_a_google_meet_link() {
-        assert!(is_meet("https://meet.google.com/abc-defg-hij"));
-        assert!(!is_meet("https://zoom.example/meet/1"));
     }
 
     #[test]

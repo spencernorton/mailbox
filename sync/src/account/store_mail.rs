@@ -334,6 +334,33 @@ impl StoreMail {
         self.refs_as_stored(found).await
     }
 
+    /// One page of the mail older than the window, with its words, for the
+    /// search index. Only servers that keep a message's id when it moves
+    /// page it, so its ids are the store's.
+    pub(crate) async fn older_mail(
+        &self,
+        days: i64,
+        cursor: Option<&str>,
+    ) -> Result<crate::OlderMail, BackendError> {
+        if self.renames {
+            return Err(BackendError::Unsupported);
+        }
+        self.mail.older_mail(days, cursor).await
+    }
+
+    /// The plain text of stored messages, for the search index. As with
+    /// [`Self::older_mail`], only a server that keeps a message's id when
+    /// it moves is asked, so its ids are the store's.
+    pub(crate) async fn texts_of(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<(String, String)>, BackendError> {
+        if self.renames {
+            return Err(BackendError::Unsupported);
+        }
+        self.mail.texts_of(ids).await
+    }
+
     /// One page of an explicit server mailbox, under store ids. The
     /// cursor stays in server names even when a moved message's id does not.
     pub(crate) async fn mailbox_page(

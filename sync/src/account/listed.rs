@@ -168,7 +168,13 @@ impl AccountSync {
             .map(|label| label.name)
             .collect();
         let tree = resolve_names(parse(text), &names);
-        let mut refs = self.stored_matches(&tree, limit).await?;
+        // Free text reads the search index, best match first, which also
+        // holds mail the sync window let go; operators keep their exact
+        // meaning over the store.
+        let mut refs = match mailrs_domain::query::is_free_text(text) {
+            true => self.indexed_matches(text, limit).await?,
+            false => self.stored_matches(&tree, limit).await?,
+        };
         let past = match self.search_tree(&tree, limit).await {
             Ok(past) => past,
             Err(err) => {
@@ -205,6 +211,24 @@ impl AccountSync {
             .read(move |c| mailrs_store::query::matching(c, account_id, &tree, &now, limit))
             .await?;
         Ok(matched
+            .into_iter()
+            .map(|hit| RemoteRef {
+                id: hit.message_id,
+                thread_id: hit.thread_id,
+            })
+            .collect())
+    }
+
+    /// The search index's matches for free `text`, best first, at most
+    /// `limit`, by store id and thread. Some may be mail the store no
+    /// longer holds, which the listing fetches from the server.
+    async fn indexed_matches(&self, text: &str, limit: usize) -> Result<Vec<RemoteRef>, SyncError> {
+        let (account_id, terms) = (self.account_id, mailrs_store::search::terms(text));
+        let hits = self
+            .db
+            .read(move |c| mailrs_store::search::lexical(c, account_id, &terms, None, limit))
+            .await?;
+        Ok(hits
             .into_iter()
             .map(|hit| RemoteRef {
                 id: hit.message_id,
@@ -288,6 +312,14 @@ impl AccountSync {
             .map(Want::from)
             .collect();
         let mut fetched = self.fetch(wants).await?;
+        if !fetched.gone.is_empty() {
+            // A search can name mail only the search index still holds;
+            // the server no longer has it, so the index lets it go.
+            let gone = fetched.gone.clone();
+            self.db
+                .write(move |c| mailrs_store::search::forget(c, account_id, &gone))
+                .await?;
+        }
         // Graph search can return REST ids even when sync uses immutable
         // ids. The metadata fetch resolves them, so merge by its returned ids.
         fetched.metas.retain(|meta| held.insert(meta.id.clone()));

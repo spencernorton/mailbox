@@ -80,6 +80,7 @@ pub struct View {
     pub kind: ViewKind,
     pub day: NaiveDate,
     pub today: NaiveDate,
+    pub now: EpochMillis,
     /// The carousel's pages, the one on screen first.
     pub pages: Vec<(PageId, Range)>,
     pub showing_list: bool,
@@ -190,6 +191,7 @@ impl FakeWindow {
                 kind,
                 day,
                 today: day,
+                now: 0,
                 pages,
                 showing_list: false,
                 search_text: String::new(),
@@ -408,7 +410,7 @@ impl Desk for FakeWindow {
     }
 
     fn now(&self) -> EpochMillis {
-        0
+        self.view.borrow().now
     }
 
     fn network(&self) -> bool {

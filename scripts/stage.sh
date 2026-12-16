@@ -7,11 +7,9 @@
 #
 #   scripts/stage.sh <dir> [app-id]
 #
-# app-id names the installed desktop file, icons and metainfo, and every
-# mention of the ID inside them. Only the Flatpak passes one: Flathub
-# wants io.github.c9dev.penguin-mail, from the repository's name, while
-# every other package keeps io.github.c9dev.PenguinMail. The binary must
-# be built with the same ID (the packaging-flatpak feature).
+# app-id names the installed desktop file, icons and metainfo. Flatpak
+# uses the ID Flathub requires, and Mailbox, NorviTech's build, uses
+# com.norvitech.Mailbox with its own artwork. The binary must be built with the matching feature.
 set -euo pipefail
 # Packages must not inherit a group-writable umask from whoever builds them.
 umask 022
@@ -24,22 +22,28 @@ bin=${CARGO_TARGET_DIR:-target}/release
 
 install -Dm755 "$bin/penguin-mail" "$dir/bin/penguin-mail"
 install -Dm755 "$bin/penguin-mail-cli" "$dir/bin/penguin-mail-cli"
-install -Dm644 "app/data/icons/scalable/apps/$id.svg" \
-    "$dir/share/icons/hicolor/scalable/apps/$to.svg"
-install -Dm644 "app/data/icons/scalable/apps/$id-symbolic.svg" \
+icons=app/data/icons
+icon_id=$id
+if [ "$to" = com.norvitech.Mailbox ]; then
+    icons=app/data/norvi/icons
+    icon_id=$to
+else
+    install -Dm644 "$icons/scalable/apps/$icon_id.svg" \
+        "$dir/share/icons/hicolor/scalable/apps/$to.svg"
+fi
+
+# Stage each native PNG size, including the HiDPI launcher artwork.
+for png in "$icons"/*/apps/"$icon_id.png"; do
+    size_dir=$(basename "$(dirname "$(dirname "$png")")")
+    install -Dm644 "$png" "$dir/share/icons/hicolor/$size_dir/apps/$to.png"
+done
+
+install -Dm644 "$icons/scalable/apps/$icon_id-symbolic.svg" \
     "$dir/share/icons/hicolor/symbolic/apps/$to-symbolic.svg"
-# The tray's glyph while mail is unread: the envelope with a dot.
-install -Dm644 "app/data/icons/scalable/apps/$id-unread-symbolic.svg" \
+install -Dm644 "$icons/scalable/apps/$icon_id-unread-symbolic.svg" \
     "$dir/share/icons/hicolor/symbolic/apps/$to-unread-symbolic.svg"
-# A complete color icon keeps the unread dot orange without an overlay.
-install -Dm644 "app/data/icons/scalable/apps/$id-unread.svg" \
+install -Dm644 "$icons/scalable/apps/$icon_id-unread.svg" \
     "$dir/share/icons/hicolor/scalable/apps/$to-unread.svg"
-# A drawing of its own for 16 px, on whole pixels, so menus and lists show a
-# sharp icon rather than the large one scaled down to a blur. A size folder
-# takes a PNG, rendered from the SVG beside it with
-# `rsvg-convert -w 16 -h 16`; Flathub's linter refuses an SVG there.
-install -Dm644 "app/data/icons/16x16/apps/$id.png" \
-    "$dir/share/icons/hicolor/16x16/apps/$to.png"
 mkdir -p "$dir/share/applications" "$dir/share/metainfo"
 metainfo="$dir/share/metainfo/$to.metainfo.xml"
 

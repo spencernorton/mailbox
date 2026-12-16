@@ -7,6 +7,7 @@ use adw::prelude::*;
 
 use mailrs_domain::smart::{Condition, Field, MailboxChoice, SmartMailbox, UnreadCount};
 use mailrs_domain::translate::gettext;
+use mailrs_domain::{Account, Label, LabelKind};
 
 struct ConditionRow {
     row: adw::ActionRow,
@@ -15,17 +16,46 @@ struct ConditionRow {
     _choices: Rc<Vec<(MailboxChoice, gtk::CheckButton)>>,
 }
 
-/// Shows the editor. `accounts` lists addresses for the scope menu;
-/// `on_save` receives the finished mailbox.
+/// Each account's address with the names of its own folders or labels.
+type Folders = Vec<(String, Vec<String>)>;
+
+/// The editor's two folder lists, read from `accounts`, which answers
+/// every mail account's folders, hidden ones too when asked. The folder in
+/// every account leaves hidden folders out, since a smart folder never
+/// lists them; a folder condition is a search that still reaches them.
+pub fn folder_lists(accounts: impl Fn(bool) -> Vec<(Account, Vec<Label>)>) -> (Folders, Folders) {
+    (user_folders(accounts(false)), user_folders(accounts(true)))
+}
+
+fn user_folders(accounts: Vec<(Account, Vec<Label>)>) -> Folders {
+    accounts
+        .into_iter()
+        .map(|(account, labels)| {
+            let names = labels
+                .into_iter()
+                .filter(|label| label.kind == LabelKind::User)
+                .map(|label| label.name)
+                .collect();
+            (account.email, names)
+        })
+        .collect()
+}
+
+/// Shows the editor. `accounts` lists addresses for the scope menu.
+/// `folders`, from [`folder_lists`], offers the folder in every account,
+/// and `mailboxes` the folders a folder condition can choose, hidden ones
+/// included. `on_save` receives the finished mailbox.
 pub fn present(
     parent: &impl IsA<gtk::Widget>,
     existing: Option<SmartMailbox>,
     accounts: Vec<String>,
+    folders: Vec<(String, Vec<String>)>,
     mailboxes: Vec<(String, Vec<String>)>,
     on_save: impl Fn(SmartMailbox) + 'static,
 ) {
     let editing = existing.is_some();
     let mailbox = existing.unwrap_or_else(|| SmartMailbox {
+        folder: None,
         trash_sent_without_asking: false,
         unread_count: Default::default(),
         id: format!("smart-{}", mailrs_gmail::random_token(6)),
@@ -54,6 +84,33 @@ pub fn present(
                 .map_or(0, |i| i as u32 + 1),
         )
         .build();
+    let folder_names = folder_names(&folders, mailbox.folder.as_deref());
+    let none = gettext("None");
+    let folder_refs: Vec<&str> = std::iter::once(none.as_str())
+        .chain(folder_names.iter().map(String::as_str))
+        .collect();
+    let folder_row = adw::ComboRow::builder()
+        .title(gettext("Folder in Every Account"))
+        .subtitle(gettext(
+            "Lists the folder with this name in each account. Mail dropped here moves into it when the mailbox has no other conditions and covers all accounts.",
+        ))
+        .model(&gtk::StringList::new(&folder_refs))
+        .expression(gtk::PropertyExpression::new(
+            gtk::StringObject::static_type(),
+            None::<gtk::Expression>,
+            "string",
+        ))
+        .enable_search(true)
+        .selected(
+            mailbox
+                .folder
+                .as_deref()
+                .and_then(|saved| folder_names.iter().position(|f| f.eq_ignore_ascii_case(saved)))
+                .map_or(0, |i| i as u32 + 1),
+        )
+        .build();
+    crate::ui::name(&folder_row, &gettext("Folder in Every Account"));
+    crate::ui::name_combo_row_items(&folder_row);
     let matching = adw::ComboRow::builder()
         .title(gettext("Match"))
         .model(&gtk::StringList::new(&[
@@ -94,6 +151,7 @@ pub fn present(
     let about = adw::PreferencesGroup::new();
     about.add(&name);
     about.add(&scope);
+    about.add(&folder_row);
     about.add(&matching);
     about.add(&unread);
     about.add(&trash_sent);
@@ -121,27 +179,7 @@ pub fn present(
         ("role:trash".to_string(), gettext("Trash")),
         ("role:all".to_string(), gettext("All Mail")),
     ];
-    let mut choices = Vec::new();
-    for (account, folders) in mailboxes {
-        for (key, title) in &roles {
-            choices.push((
-                MailboxChoice::InAccount {
-                    account: account.clone(),
-                    mailbox: key.clone(),
-                },
-                title.clone(),
-            ));
-        }
-        for folder in folders {
-            let choice = MailboxChoice::InAccount {
-                account: account.clone(),
-                mailbox: format!("label:{folder}"),
-            };
-            if !choices.iter().any(|(known, _)| known == &choice) {
-                choices.push((choice, folder));
-            }
-        }
-    }
+    let choices = mailbox_choices(&mailboxes, &roles);
     let add_row = {
         let (conditions, rows) = (conditions.clone(), Rc::clone(&rows));
         let choices = choices.clone();
@@ -350,6 +388,13 @@ pub fn present(
     let closer = dialog.clone();
     save.connect_clicked(move |_| {
         let result = SmartMailbox {
+            folder: (folder_row.selected() > 0)
+                .then(|| {
+                    folder_names
+                        .get(folder_row.selected() as usize - 1)
+                        .cloned()
+                })
+                .flatten(),
             trash_sent_without_asking: trash_sent.is_active(),
             unread_count: match unread.selected() {
                 1 => UnreadCount::Local,
@@ -383,4 +428,90 @@ pub fn present(
         on_save(result);
     });
     dialog.present(Some(parent));
+}
+
+/// Every account's folder names once each, ignoring case, as a smart
+/// folder matches them. A `saved` name no account has now stays offered.
+fn folder_names(folders: &[(String, Vec<String>)], saved: Option<&str>) -> Vec<String> {
+    let mut names: Vec<String> = folders
+        .iter()
+        .flat_map(|(_, names)| names.iter().cloned())
+        .chain(saved.map(str::to_string))
+        .collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    names
+}
+
+/// What a folder condition offers in each account of `mailboxes`: the
+/// role mailboxes in `roles`, keyed and titled, then each folder once.
+fn mailbox_choices(
+    mailboxes: &[(String, Vec<String>)],
+    roles: &[(String, String)],
+) -> Vec<(MailboxChoice, String)> {
+    let mut choices = Vec::new();
+    for (account, folders) in mailboxes {
+        for (key, title) in roles {
+            choices.push((
+                MailboxChoice::InAccount {
+                    account: account.clone(),
+                    mailbox: key.clone(),
+                },
+                title.clone(),
+            ));
+        }
+        for folder in folders {
+            let choice = MailboxChoice::InAccount {
+                account: account.clone(),
+                mailbox: format!("label:{folder}"),
+            };
+            if !choices.iter().any(|(known, _)| known == &choice) {
+                choices.push((choice, folder.clone()));
+            }
+        }
+    }
+    choices
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use mailrs_domain::{AccountState, Provider};
+
+    use super::*;
+    use crate::plugins::without_hidden;
+
+    /// A hidden folder stays a choice for a folder condition, whose search
+    /// still reaches it, but is no folder in every account, which a smart
+    /// folder would never list.
+    #[test]
+    fn a_hidden_folder_is_offered_to_a_condition_but_not_as_every_accounts_folder() {
+        let account = Account {
+            id: 1,
+            email: "ana@example.com".into(),
+            state: AccountState::Ok,
+            provider: Provider::Imap,
+            provider_name: None,
+        };
+        let folder = |name: &str| Label {
+            account_id: 1,
+            id: name.into(),
+            name: name.into(),
+            kind: LabelKind::User,
+            role: None,
+            color: None,
+        };
+        let accounts = vec![(account, vec![folder("Archive/2019"), folder("Lists")])];
+        let hidden = |_| BTreeSet::from(["Archive/2019".to_string()]);
+        let (shown, all) = folder_lists(|keep_hidden| match keep_hidden {
+            true => accounts.clone(),
+            false => without_hidden(accounts.clone(), hidden),
+        });
+
+        assert_eq!(folder_names(&shown, None), ["Lists"]);
+        let choices = mailbox_choices(&all, &[]);
+        let offered: Vec<&str> = choices.iter().map(|(choice, _)| choice.mailbox()).collect();
+        assert_eq!(offered, ["label:Archive/2019", "label:Lists"]);
+    }
 }

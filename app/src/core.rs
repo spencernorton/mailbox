@@ -128,6 +128,10 @@ pub struct Core {
     /// The sync settings and, for accounts added through the old setup
     /// page, their own Google client.
     config: RefCell<Config>,
+    /// The embedder slot the engine and the listings share, filled when
+    /// search by meaning is on and the model has loaded.
+    embedder: Arc<std::sync::Mutex<Option<Arc<dyn mailrs_sync::embed::Embedder>>>>,
+    embedder_request: Cell<u64>,
     /// The person's own gpg, found once at startup. With none, every
     /// OpenPGP control stays out of the window rather than failing later.
     pgp: Option<Pgp>,
@@ -184,7 +188,7 @@ pub struct Core {
 }
 
 /// Counts a user operation until its task finishes, even if nobody awaits it.
-struct InFlight(Arc<AtomicUsize>);
+pub(crate) struct InFlight(Arc<AtomicUsize>);
 
 impl InFlight {
     fn new(counter: &Arc<AtomicUsize>) -> Self {
@@ -330,6 +334,8 @@ impl Core {
             outbox,
             rules,
             config: RefCell::new(config),
+            embedder: Arc::new(std::sync::Mutex::new(None)),
+            embedder_request: Cell::new(0),
             pgp: Pgp::find().ok(),
             smime: Smime::find().ok(),
             verdicts: RefCell::default(),
@@ -535,7 +541,9 @@ impl Core {
 
     fn start_engine(&self) {
         let config = self.config.borrow().clone();
-        let (engine, engine_events) = SyncEngine::new(self.db.clone(), config.engine_config());
+        let mut engine_config = config.engine_config();
+        engine_config.embedder = Arc::clone(&self.embedder);
+        let (engine, engine_events) = SyncEngine::new(self.db.clone(), engine_config);
         let engine = Arc::new(engine);
         engine.set_network(self.network.get());
         engine.set_window_open(self.window_open.get());
@@ -736,6 +744,12 @@ impl Core {
         self.in_flight.load(Ordering::SeqCst) > 0
     }
 
+    /// Counts as a user operation until dropped, for work that waits off
+    /// the core, as a hidden unsubscribe page or the model does.
+    pub(crate) fn hold_busy(&self) -> InFlight {
+        InFlight::new(&self.in_flight)
+    }
+
     /// Runs a read query on the store's reader pool.
     pub async fn read<T, F>(&self, query: F) -> Result<T>
     where
@@ -800,6 +814,36 @@ impl Core {
     /// threads a change event named. See `mailrs_sync::Mailboxes`.
     pub fn lists(&self) -> Arc<Lists> {
         Arc::clone(&self.lists)
+    }
+
+    /// Turns search by meaning on or off. On loads the model in the
+    /// background (downloading it once) and shares it with the listings
+    /// and every account loop when it is ready; off withdraws it at
+    /// once. A model that will not load leaves search keyword-only.
+    pub fn set_semantic_search(self: &Rc<Self>, on: bool) {
+        let request = self.embedder_request.get().wrapping_add(1);
+        self.embedder_request.set(request);
+        if !on || self.demo {
+            *self.embedder.lock().expect("embedder poisoned") = None;
+            self.lists.set_embedder(None);
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let load = self.runtime.spawn_blocking(|| {
+            let dir = mailrs_sync::config::data_dir()
+                .map(|dir| dir.join("models"))
+                .unwrap_or_else(|_| PathBuf::from("models"));
+            crate::embed_model::load(dir)
+        });
+        gtk::glib::spawn_future_local(async move {
+            if let Ok(Some(model)) = load.await
+                && let Some(core) = weak.upgrade()
+                && core.embedder_request.get() == request
+            {
+                *core.embedder.lock().expect("embedder poisoned") = Some(Arc::clone(&model));
+                core.lists.set_embedder(Some(model));
+            }
+        });
     }
 
     /// The Gmail settings of every account: automatic replies, rules,
@@ -934,6 +978,15 @@ impl Core {
         }
     }
 
+    /// Wakes every running sync loop for a quick look (used when the window
+    /// regains focus so new mail arrives immediately without forcing a slow
+    /// sweep of every non-Inbox folder).
+    pub fn wake_all(&self) {
+        if let Some(engine) = self.engine.current() {
+            engine.wake_all();
+        }
+    }
+
     /// Tells sync whether the computer has a network, so the accounts wait
     /// while it is gone and check for mail as soon as it returns. The
     /// demo's accounts read a sample mailbox and ignore the network.
@@ -971,6 +1024,16 @@ impl Core {
     /// the next listing asks Gmail again.
     pub fn forget_remote(&self) {
         self.lists.forget_remote();
+    }
+
+    /// The Gmail behind a demo Gmail account, for a check that holds one
+    /// of its calls open.
+    #[cfg(test)]
+    pub(crate) fn demo_gmail(
+        &self,
+        account_id: AccountId,
+    ) -> Option<Arc<mailrs_sync::fake::FakeGmail>> {
+        self.demo_mail.as_ref()?.gmail(account_id)
     }
 
     /// Runs `browser`'s sign-in, keeps the account and its refresh token,

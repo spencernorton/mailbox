@@ -93,8 +93,9 @@ pub fn set_enabled(path: &Path, exe: &Path, flags: &[&str], enabled: bool) -> st
     std::fs::write(
         path,
         format!(
-            "[Desktop Entry]\nType=Application\nName=Penguin Mail\nComment=Keeps Gmail in sync from the system tray\n\
+            "[Desktop Entry]\nType=Application\nName={}\nComment=Keeps Gmail in sync from the system tray\n\
              Exec={}{} --background\nIcon={}\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n",
+            mailrs_domain::brand::name(),
             exec_argument(exe),
             flags
                 .iter()

@@ -436,25 +436,43 @@ fn clause_words(clause: &str) -> String {
 
 fn matches_search(m: &FakeMessage, kql: &str) -> bool {
     let from = m.message.from.as_ref().map(|f| &f.email_address);
-    let haystack = [
-        m.message.subject.as_deref(),
+    let sender = [
         from.and_then(|f| f.address.as_deref()),
         from.and_then(|f| f.name.as_deref()),
+    ];
+    let haystack = [
+        m.message.subject.as_deref(),
         m.message.body_preview.as_deref(),
     ]
     .into_iter()
+    .chain(sender)
     .flatten()
     .collect::<Vec<_>>()
     .join("\n")
     .to_lowercase();
-    kql.split(" AND ").all(|clause| {
-        let lower = clause.to_lowercase();
-        // The fake keeps no sizes to compare and checks no dates here.
-        if lower.contains("received") || lower.contains("size") {
-            return true;
-        }
-        let words = clause_words(clause);
-        words.is_empty() || haystack.contains(&words)
+    kql.split(" AND ").all(|part| {
+        part.split(" OR ").any(|clause| {
+            let lower = clause.trim_matches(['(', ')']).to_lowercase();
+            // The fake keeps no sizes to compare and checks no dates here.
+            if lower.contains("received") || lower.contains("size") {
+                return true;
+            }
+            let words = clause_words(&lower);
+            if words.is_empty() {
+                return true;
+            }
+            let holds = |text: &str| text.to_lowercase().contains(&words);
+            if lower.starts_with("from:") {
+                sender.into_iter().flatten().any(holds)
+            } else if lower.starts_with("to:") {
+                m.message.to_recipients.iter().any(|to| {
+                    let a = &to.email_address;
+                    a.address.as_deref().is_some_and(holds) || a.name.as_deref().is_some_and(holds)
+                })
+            } else {
+                haystack.contains(&words)
+            }
+        })
     })
 }
 
@@ -491,11 +509,13 @@ pub(super) fn list_messages(
         });
     }
     let since = listing.received_since.as_deref().map(millis);
+    let before = listing.received_before.as_deref().map(millis);
     let mut found: Vec<&FakeMessage> = s
         .messages
         .values()
         .filter(|m| listing.folder.as_ref().is_none_or(|f| &m.folder == f))
         .filter(|m| since.is_none_or(|t| m.message.received_millis().unwrap_or(0) >= t))
+        .filter(|m| before.is_none_or(|t| m.message.received_millis().unwrap_or(0) < t))
         .filter(|m| {
             listing
                 .conversation
@@ -533,6 +553,14 @@ pub(super) fn list_messages(
             if listing.search.is_some() && s.search_rest_ids {
                 message.id = format!("rest:{}", message.id);
             }
+            if listing.fields == mailrs_graph::Fields::Text {
+                // Graph renders the body as text; the raw message's
+                // words stand in for that here.
+                message.body = Some(mailrs_graph::ItemBody {
+                    content_type: "text".into(),
+                    content: String::from_utf8_lossy(&m.raw).into_owned(),
+                });
+            }
             message
         })
         .collect();
@@ -551,6 +579,9 @@ pub(super) fn list_messages(
 
 pub(super) fn messages(s: &mut GraphState, ids: &[String]) -> Answer<Vec<Answer<Message>>> {
     s.refuses(Area::Mail)?;
+    if let Some(err) = s.fail_next_messages.take() {
+        return Err(err);
+    }
     s.meta_fetches.push(ids.to_vec());
     Ok(ids
         .iter()
@@ -589,6 +620,33 @@ pub(super) fn body(s: &mut GraphState, id: &str) -> Answer<MessageBody> {
         },
         attachments: held.files.iter().map(|(info, _)| info.clone()).collect(),
     })
+}
+
+/// Each message's text as the body request reads it, in the order of
+/// `ids`; a message the mailbox does not hold answers `NotFound`.
+pub(super) fn texts(s: &mut GraphState, ids: &[String]) -> Answer<Vec<Answer<String>>> {
+    s.refuses(Area::Mail)?;
+    s.text_fetches.push(ids.to_vec());
+    let found = ids
+        .iter()
+        .map(|id| held(s, id).map(|_| ()))
+        .collect::<Vec<_>>();
+    Ok(ids
+        .iter()
+        .zip(found)
+        .map(|(id, held)| {
+            held.and_then(|()| {
+                if let Some(&status) = s.refused_texts.get(id) {
+                    return Err(GraphError::Http {
+                        status,
+                        code: "ErrorInvalidRequest".into(),
+                        message: "refused".into(),
+                    });
+                }
+                body(s, id).map(|b| b.body.content)
+            })
+        })
+        .collect())
 }
 
 pub(super) fn attachment(

@@ -448,6 +448,37 @@ async fn organizing_mail_listed_from_a_folder_moves_only_what_sits_there() {
     assert_eq!(places(&h, &travel).await, ["Travel"]);
 }
 
+/// A smart folder that lists Work from every account names Work as the
+/// place too, as the window does: the follow-up in Travel stays there.
+#[tokio::test]
+async fn organizing_mail_listed_from_a_smart_folder_moves_only_what_its_folder_holds() {
+    let (h, thread, work, travel) = work_and_travel().await;
+    let all_work = mailrs_domain::smart::SmartMailbox {
+        id: "all-work".into(),
+        name: "All Work".into(),
+        account: None,
+        match_all: true,
+        conditions: Vec::new(),
+        unread_count: Default::default(),
+        trash_sent_without_asking: false,
+        folder: Some("Work".into()),
+    };
+    h.desk.0.borrow_mut().settings.smart_mailboxes = vec![all_work];
+
+    h.ok(
+        "organize",
+        json!({
+            "targets": [target(&thread)],
+            "action": "archive",
+            "from": {"mailbox": "smart", "name": "All Work"}
+        }),
+    )
+    .await;
+
+    assert_eq!(places(&h, &work).await, ["Archive"]);
+    assert_eq!(places(&h, &travel).await, ["Travel"]);
+}
+
 /// Mail found with no one folder behind it keeps the role rule, and the
 /// whole conversation goes.
 #[tokio::test]

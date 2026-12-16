@@ -1,0 +1,18 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+    # Upstream's own .deb ships an apt entry as a conffile. When this
+    # package replaces it, dpkg keeps that file, but the keyring it signs by
+    # went with the package, so the entry would leave `apt update` failing.
+    entry=/etc/apt/sources.list.d/penguin-mail.sources
+    if [ -f "$entry" ] && [ ! -e /usr/share/keyrings/penguin-mail-archive-keyring.gpg ] &&
+        [ "$(dpkg-query -W -f='${db:Status-Status}' penguin-mail 2>/dev/null)" != installed ]; then
+        rm -f "$entry"
+    fi
+    # A tarball install under /usr can leave an upstream-named launcher.
+    rm -f /usr/share/applications/dev.penguinmail.PenguinMail.desktop \
+        /usr/share/applications/io.github.c9dev.PenguinMail.desktop
+fi
+
+#DEBHELPER#

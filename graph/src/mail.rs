@@ -18,6 +18,11 @@ const IDS_FIELDS: &str = "id,conversationId,parentFolderId,receivedDateTime";
 const META_FIELDS: &str = "id,conversationId,internetMessageId,parentFolderId,subject,bodyPreview,\
      receivedDateTime,from,toRecipients,ccRecipients,hasAttachments,isRead,isDraft,flag,categories,\
      inferenceClassification,internetMessageHeaders";
+const TEXT_FIELDS: &str =
+    "id,conversationId,parentFolderId,subject,receivedDateTime,from,toRecipients,ccRecipients,body";
+/// Asks Graph for message bodies as plain text, which it renders from
+/// the HTML server-side, so the search index gets words without markup.
+const TEXT_BODIES: &str = "outlook.body-content-type=\"text\"";
 const EXPAND_SIZE: &str = "singleValueExtendedProperties($filter=id eq 'Integer 0x0E08')";
 const PAGE_PREFER: &str = "odata.maxpagesize=50";
 
@@ -96,6 +101,8 @@ pub struct Message {
     pub inference_classification: Option<String>,
     pub internet_message_headers: Option<Vec<Header>>,
     pub single_value_extended_properties: Option<Vec<ExtendedProperty>>,
+    /// The body, only from a listing that asks for [`Fields::Text`].
+    pub body: Option<crate::model::ItemBody>,
     #[serde(rename = "@removed")]
     pub removed: Option<Removed>,
 }
@@ -168,6 +175,17 @@ pub enum Fields {
     Ids,
     /// Everything the store keeps.
     Meta,
+    /// What the search index keeps of mail the store does not: who, when,
+    /// the subject and the body as plain text.
+    Text,
+}
+
+/// One folder's delta query inside [`Graph::message_deltas`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeltaQuery {
+    pub folder: String,
+    pub link: Option<String>,
+    pub received_since: Option<String>,
 }
 
 /// One listing of messages: in one folder or the whole mailbox, received
@@ -180,6 +198,8 @@ pub struct Listing {
     pub folder: Option<String>,
     /// An RFC 3339 instant.
     pub received_since: Option<String>,
+    /// An RFC 3339 instant: only mail received before it.
+    pub received_before: Option<String>,
     pub conversation: Option<String>,
     /// With its angle brackets, as Graph keeps it.
     pub internet_message_id: Option<String>,
@@ -372,13 +392,73 @@ impl Graph {
         .await
     }
 
+    /// Reads one delta page for each query in `queries`, batching multiple
+    /// folders into Graph `$batch` calls of up to 20 sub-requests so multi-folder
+    /// syncs pay one HTTP round-trip instead of one per folder.
+    pub async fn message_deltas(
+        &self,
+        queries: &[DeltaQuery],
+    ) -> Result<Vec<Result<DeltaPage<Message>, GraphError>>, GraphError> {
+        match queries {
+            [] => Ok(Vec::new()),
+            [only] => Ok(vec![
+                self.message_delta(
+                    &only.folder,
+                    only.link.as_deref(),
+                    only.received_since.as_deref(),
+                )
+                .await,
+            ]),
+            many => {
+                let mut requests = Vec::with_capacity(many.len());
+                for item in many {
+                    let url = match item.link.as_deref() {
+                        Some(link) => self.relative(link)?,
+                        None => {
+                            let filter = item
+                                .received_since
+                                .as_deref()
+                                .map(|since| format!("receivedDateTime ge {since}"));
+                            let mut params = vec![("$select", DELTA_FIELDS)];
+                            if let Some(filter) = &filter {
+                                params.push(("$filter", filter));
+                            }
+                            with_query(
+                                &format!("me/mailFolders/{}/messages/delta", item.folder),
+                                &params,
+                            )
+                        }
+                    };
+                    requests.push(BatchRequest::get(url).header("Prefer", PAGE_PREFER));
+                }
+                Ok(self
+                    .batch(&requests)
+                    .await?
+                    .into_iter()
+                    .map(|answer| {
+                        answer
+                            .into_json::<DeltaPage<Message>>()
+                            .and_then(|page| {
+                                page.ok_or_else(|| GraphError::Decode("empty delta page".into()))
+                            })
+                    })
+                    .collect())
+            }
+        }
+    }
+
     pub async fn list_messages(
         &self,
         listing: &Listing,
         next: Option<&str>,
     ) -> Result<Page<Message>, GraphError> {
+        // A text listing asks for plain bodies, on its next links too.
+        let prefer: &[&str] = match listing.fields {
+            Fields::Text => &[TEXT_BODIES],
+            _ => &[],
+        };
         if let Some(link) = next {
-            return self.follow(link, &[]).await;
+            return self.follow(link, prefer).await;
         }
         let path = match &listing.folder {
             Some(folder) => format!("me/mailFolders/{folder}/messages"),
@@ -388,6 +468,7 @@ impl Graph {
         let fields = match listing.fields {
             Fields::Ids => IDS_FIELDS,
             Fields::Meta => META_FIELDS,
+            Fields::Text => TEXT_FIELDS,
         };
         let mut query: Vec<(&str, String)> = vec![("$top", top), ("$select", fields.to_string())];
         if listing.fields == Fields::Meta {
@@ -404,6 +485,9 @@ impl Graph {
                 let mut filters = Vec::new();
                 if let Some(since) = &listing.received_since {
                     filters.push(format!("receivedDateTime ge {since}"));
+                }
+                if let Some(before) = &listing.received_before {
+                    filters.push(format!("receivedDateTime lt {before}"));
                 }
                 if let Some(conversation) = &listing.conversation {
                     filters.push(format!(
@@ -427,13 +511,16 @@ impl Graph {
                     query.push(("$filter", filters.join(" and ")));
                 }
                 // Graph orders only by a property the filter names first.
-                if listing.received_since.is_some() || filters.is_empty() {
+                if listing.received_since.is_some()
+                    || listing.received_before.is_some()
+                    || filters.is_empty()
+                {
                     query.push(("$orderby", "receivedDateTime desc".to_string()));
                 }
             }
         }
         let pairs: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        self.get(&path, &pairs).await
+        self.get_with(&path, &pairs, prefer).await
     }
 
     /// Each message's metadata, in `$batch` calls of 20, one answer per id
@@ -460,6 +547,36 @@ impl Graph {
                 answer
                     .into_json::<Message>()
                     .and_then(|m| m.ok_or(GraphError::NotFound))
+            })
+            .collect())
+    }
+
+    /// Each message's body as plain text, which Graph renders from the
+    /// HTML server-side, in the order of `ids`, for the search index. One
+    /// `$batch` entry each.
+    pub async fn texts(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<Result<String, GraphError>>, GraphError> {
+        let requests: Vec<BatchRequest> = ids
+            .iter()
+            .map(|id| {
+                BatchRequest::get(with_query(
+                    &format!("me/messages/{id}"),
+                    &[("$select", "id,body")],
+                ))
+                .header("Prefer", TEXT_BODIES)
+            })
+            .collect();
+        Ok(self
+            .batch(&requests)
+            .await?
+            .into_iter()
+            .map(|answer| {
+                answer
+                    .into_json::<Message>()
+                    .and_then(|m| m.ok_or(GraphError::NotFound))
+                    .map(|m| m.body.map(|b| b.content).unwrap_or_default())
             })
             .collect())
     }

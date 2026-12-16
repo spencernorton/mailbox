@@ -314,15 +314,15 @@ impl AccountSync {
     /// asked nothing; a mailbox already followed is asked nothing either,
     /// since the slow poll covers it after its first successful load.
     pub async fn follow_mailbox(&self, mailbox: &str) -> Result<(), SyncError> {
-        if !self.renames() || self.mail.capabilities().labels {
+        if self.mail.capabilities().labels {
             return Ok(());
-        }
-        if !self.network_available() {
-            return Err(BackendError::Offline(String::new()).into());
         }
         let Some(following) = self.mail.follow(mailbox).await else {
             return Ok(());
         };
+        if !self.network_available() {
+            return Err(BackendError::Offline(String::new()).into());
+        }
         let listed = self
             .mail
             .window_ids(self.window_days, Some(mailbox))
@@ -331,10 +331,13 @@ impl AccountSync {
             .fetch(listed.into_iter().map(Want::from).collect())
             .await?;
         let account_id = self.account_id;
+        let renames = self.renames();
         let mailbox = mailbox.to_string();
         let touched = following
             .store(&self.db, move |c| {
-                fetched.remap_renumbered(c, account_id, &mailbox)?;
+                if renames {
+                    fetched.remap_renumbered(c, account_id, &mailbox)?;
+                }
                 let generation = accounts::sync_cursor(c, account_id)?.sync_gen;
                 store_fetched(
                     c,

@@ -28,6 +28,9 @@ pub fn prune_window(
             .collect::<rusqlite::Result<_>>()?
     };
     for id in &ids {
+        // The server still holds the thread; only this computer lets it
+        // go, so search goes on finding it.
+        crate::search::keep_thread(conn, account_id, id)?;
         deletion::delete_thread(conn, account_id, id, Cause::Sync)?;
     }
     Ok(ids)

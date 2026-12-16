@@ -322,7 +322,13 @@ fn event_of(
         my_answer,
         reminders: reminders_of(ical, comp),
         conference: text_of(comp, ICalendarProperty::Conference)
-            .or_else(|| text_of(comp, ICalendarProperty::Other("X-GOOGLE-CONFERENCE".into()))),
+            .or_else(|| text_of(comp, ICalendarProperty::Other("X-GOOGLE-CONFERENCE".into())))
+            .or_else(|| {
+                text_of(
+                    comp,
+                    ICalendarProperty::Other("X-MICROSOFT-SKYPETEAMSMEETINGURL".into()),
+                )
+            }),
         rules,
         sequence: comp
             .property(&ICalendarProperty::Sequence)
@@ -612,11 +618,13 @@ fn alarm_text(reminder: &Reminder) -> String {
 }
 
 /// Writes what `event` changes onto the VEVENT at `at`, compared with
-/// `before`, a read of that VEVENT. Answers whether anything changed.
+/// `before`, a read of that VEVENT. `notes` are the notes the edit started
+/// from. Answers whether anything changed.
 fn patch(
     ical: &mut ICalendar,
     at: usize,
     before: &Event,
+    notes: &str,
     event: &Event,
     me: &[String],
 ) -> Result<bool, DavError> {
@@ -652,12 +660,20 @@ fn patch(
         &before.place,
         &event.place,
     )?;
+    // DESCRIPTION holds plain text, so notes typed here go in as their
+    // lines; any other description, and notes nobody changed, go in as
+    // they came.
+    let typed = event.description != notes && mailrs_mime::notes::is_typed_html(&event.description);
+    let description = match typed {
+        true => mailrs_mime::notes::text(&event.description),
+        false => event.description.clone(),
+    };
     text(
         ical,
         ICalendarProperty::Description,
         "DESCRIPTION",
         &before.description,
-        &event.description,
+        &description,
     )?;
     if (before.start, before.end, &before.zone, before.all_day)
         != (event.start, event.end, &event.zone, event.all_day)
@@ -939,7 +955,8 @@ pub fn write_event_notifying(
     };
     let zones = Zones::of(&ical);
     let master = master_of(&ical, &zones, me).map(|(_, m)| m);
-    let at = match find(&ical, &zones, event) {
+    let found = find(&ical, &zones, event);
+    let at = match found {
         Some(at) => at,
         None => add_vevent(&mut ical, event, master.as_ref())?,
     };
@@ -950,7 +967,12 @@ pub fn write_event_notifying(
         busy: true,
         ..Event::default()
     });
-    let mut changed = patch(&mut ical, at, &before, event, me)?;
+    // An occurrence's new VEVENT starts from the series' notes.
+    let notes = match (found, &master) {
+        (None, Some(master)) => &master.description,
+        _ => &before.description,
+    };
+    let mut changed = patch(&mut ical, at, &before, notes, event, me)?;
     if notify == Notify::Nobody {
         // After the patch, which may have renumbered the components.
         let at = find_again(&ical, event)?;

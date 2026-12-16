@@ -226,6 +226,44 @@ async fn archiving_from_every_inbox_takes_only_the_inbox_message() {
     assert_eq!(places(&h, &ids["travel"]).await, ["Travel"]);
 }
 
+/// A smart folder listing Work names each account's Work folder as where
+/// its mail sits, so deleting a conversation there trashes the Work
+/// message and leaves the reply that came to the Inbox where it is.
+#[tokio::test]
+async fn deleting_from_a_smart_folder_leaves_the_inbox_message_alone() {
+    let (h, thread, ids) = work_and_travel().await;
+    h.imap.deliver_flagged(
+        "INBOX",
+        &raw_message("i", "Re: Kites", days_ago(0), Some("w")),
+        &[],
+        days_ago(0),
+    );
+    h.sync.incremental().await.unwrap();
+    let inbox = h
+        .ids()
+        .await
+        .into_iter()
+        .find(|id| id.starts_with("INBOX/"))
+        .expect("the Inbox message is stored");
+    assert_eq!(h.thread_of(&inbox).await.as_deref(), Some(thread.as_str()));
+
+    // What the window names for the smart folder "work" on this account.
+    let smart_folder = MovedFrom::one(h.account_id, MailSet::Mailbox("Work".into()));
+    run(
+        &h,
+        &thread,
+        MailAction::Triage(TriageAction::Trash),
+        smart_folder,
+    )
+    .await;
+
+    assert_eq!(places(&h, &ids["work"]).await, ["Trash"]);
+    assert_eq!(on_server(&h, &ids["work"]).await, "Trash");
+    assert_eq!(places(&h, &inbox).await, ["INBOX"], "the Inbox keeps its reply");
+    assert_eq!(on_server(&h, &inbox).await, "INBOX");
+    assert_eq!(places(&h, &ids["travel"]).await, ["Travel"]);
+}
+
 /// Calling a reminder off from the Remind Me list, which shows mail from
 /// every account and folder, brings back what Remind Me archived.
 #[tokio::test]
@@ -282,6 +320,7 @@ async fn smart_trash_only_includes_matching_sent_messages_after_consent_and_undo
     use mailrs_domain::smart::{Condition, Field, SmartMailbox};
     let (h, thread, ids) = work_and_travel().await;
     let smart = SmartMailbox {
+        folder: None,
         id: "combined".into(),
         name: "Work and Sent".into(),
         account: None,
@@ -400,6 +439,7 @@ async fn smart_trash_consent_does_not_include_a_sent_reply_that_arrived_later() 
     use mailrs_domain::smart::{Condition, Field, SmartMailbox};
     let (h, thread, ids) = work_and_travel().await;
     let smart = SmartMailbox {
+        folder: None,
         id: "combined".into(),
         name: "Work and Sent".into(),
         account: None,

@@ -37,7 +37,7 @@ pub use api::GraphApi;
 pub(crate) use errors::backend;
 
 use super::{
-    Backfill, Changes, Found, IdentityService, KeywordsPage, MailBackend, MailCapabilities,
+    Backfill, OlderMail, Changes, Found, IdentityService, KeywordsPage, MailBackend, MailCapabilities,
     RawMessage, Refused, Relocated, RemoteRef, SearchQuery, SendAsAddress, SyncState, Unapplied,
     Want, Withheld,
 };
@@ -73,6 +73,13 @@ pub struct MicrosoftSettings {
     /// "Outlook" or "Microsoft 365".
     pub provider_name: String,
     pub window_days: i64,
+}
+
+impl MicrosoftSettings {
+    /// An organization's Microsoft 365, not a personal Outlook.com account.
+    pub fn work(&self) -> bool {
+        self.provider_name == mailrs_graph::Tenant::Work.provider_name()
+    }
 }
 
 /// The services the organization refused this run, each learned from a
@@ -116,15 +123,32 @@ pub(super) struct Known {
     pub names: HashMap<String, String>,
     /// A folder's id to the messages Graph says it holds.
     pub totals: HashMap<String, u64>,
+    /// A folder's id to the unread messages Graph says it holds.
+    pub unreads: HashMap<String, u64>,
     /// A category's name to its tag id.
     pub tags: BTreeMap<String, String>,
     /// A category's name to Graph's id for it, which a colour change names.
     pub category_ids: BTreeMap<String, String>,
+    /// A lower-cased category name to its `#rrggbb` colour from
+    /// `/me/outlook/masterCategories`, used for both mail tags and calendar
+    /// event colours.
+    pub category_colors: BTreeMap<String, String>,
+    /// Ordered `(displayName, #rrggbb)` pairs from
+    /// `/me/outlook/masterCategories` for mapping a chosen colour back to an
+    /// Outlook category name when writing events.
+    pub category_entries: Vec<(String, String)>,
+    /// Whether `/me/outlook/masterCategories` has been read in this run.
+    pub categories_loaded: bool,
     /// Folders a person opened, which the feed follows beside the roles.
     pub followed: BTreeSet<String>,
     pub listed: bool,
     pub window_open: bool,
     pub last_slow: Option<Instant>,
+    /// When top-level folder counts were last probed between slow polls.
+    pub last_count_probe: Option<Instant>,
+    /// Consecutive Graph throttle responses; widens poll cadence temporarily
+    /// and decays back to zero on clean polls.
+    pub throttle_level: u32,
     /// Engine pokes (Check for Mail, a send, a saved draft, the network
     /// coming back) counted, and the last one a look at every synced
     /// folder answered; they differ while one is waiting.
@@ -198,6 +222,30 @@ pub(super) fn tag_name(id: &str) -> Option<&str> {
     id.strip_prefix("category:")
 }
 
+pub(super) fn category_color_map(
+    categories: &[mailrs_graph::MasterCategory],
+) -> BTreeMap<String, String> {
+    categories
+        .iter()
+        .filter_map(|category| {
+            let color = folders::preset_color(&category.color)?;
+            Some((category.display_name.to_lowercase(), color))
+        })
+        .collect()
+}
+
+pub(super) fn category_color_entries(
+    categories: &[mailrs_graph::MasterCategory],
+) -> Vec<(String, String)> {
+    categories
+        .iter()
+        .filter_map(|category| {
+            let color = folders::preset_color(&category.color)?;
+            Some((category.display_name.clone(), color))
+        })
+        .collect()
+}
+
 impl<G: GraphApi> Microsoft<G> {
     pub fn new(graph: Arc<G>, settings: MicrosoftSettings) -> Self {
         Microsoft {
@@ -222,8 +270,48 @@ impl<G: GraphApi> Microsoft<G> {
         &self.settings
     }
 
+    pub(crate) fn is_shared(&self) -> bool {
+        self.settings.shared
+    }
+
     pub(super) fn known(&self) -> MutexGuard<'_, Known> {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Replaces the cached Outlook master-category colour map (`displayName`
+    /// lower-cased -> `#rrggbb`) from `categories`.
+    pub(super) fn remember_category_colors(&self, categories: &[mailrs_graph::MasterCategory]) {
+        let colors = category_color_map(categories);
+        let entries = category_color_entries(categories);
+        let mut known = self.known();
+        known.category_colors = colors;
+        known.category_entries = entries;
+        known.categories_loaded = true;
+    }
+
+    /// The `#rrggbb` colour of the first category in `categories` that carries
+    /// a preset colour in the account's Outlook master categories.
+    pub(super) fn category_color(&self, categories: &[String]) -> Option<String> {
+        if categories.is_empty() {
+            return None;
+        }
+        let known = self.known();
+        categories.iter().find_map(|name| {
+            known
+                .category_colors
+                .get(&name.to_lowercase())
+                .cloned()
+        })
+    }
+
+    /// The display name of the first Outlook master category whose preset
+    /// colour matches `hex` (`#rrggbb`, case-insensitive).
+    pub(super) fn category_name_for_color(&self, hex: &str) -> Option<String> {
+        self.known()
+            .category_entries
+            .iter()
+            .find(|(_, color)| color.eq_ignore_ascii_case(hex))
+            .map(|(name, _)| name.clone())
     }
 
     /// What the account's consent leaves out.
@@ -372,7 +460,15 @@ impl<G: GraphApi> MailBackend for Microsoft<G> {
     }
 
     fn follow(&self, mailbox: &str) -> bool {
-        self.known().followed.insert(mailbox.to_string())
+        let added = self.known().followed.insert(mailbox.to_string());
+        if added {
+            self.check_every_folder();
+        }
+        added
+    }
+
+    fn reset_follow(&self, mailbox: &str) {
+        self.known().followed.remove(mailbox);
     }
 
     fn set_window_open(&self, open: bool) {
@@ -412,6 +508,14 @@ impl<G: GraphApi> MailBackend for Microsoft<G> {
 
     async fn backfill(&self, days: i64, cursor: Option<&str>) -> Result<Backfill, BackendError> {
         self.backfill_page(days, cursor).await
+    }
+
+    async fn older_mail(&self, days: i64, cursor: Option<&str>) -> Result<OlderMail, BackendError> {
+        self.older_page(days, cursor).await
+    }
+
+    async fn texts_of(&self, ids: &[String]) -> Result<Vec<(String, String)>, BackendError> {
+        self.plain_texts(ids).await
     }
 
     async fn window_ids(

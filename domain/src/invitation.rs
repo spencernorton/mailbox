@@ -67,7 +67,7 @@ pub enum Answer {
 }
 
 impl Answer {
-    pub const ALL: [Answer; 3] = [Answer::Yes, Answer::No, Answer::Maybe];
+    pub const ALL: [Answer; 3] = [Answer::Yes, Answer::Maybe, Answer::No];
 
     /// The stored form, and the one the card's buttons carry.
     pub fn as_str(self) -> &'static str {
@@ -221,6 +221,9 @@ pub struct Invitation {
     pub when: Option<When>,
     pub location: Option<String>,
     pub description: Option<String>,
+    /// The call link: `CONFERENCE`, Google's `X-GOOGLE-CONFERENCE` or
+    /// Exchange's `X-MICROSOFT-SKYPETEAMSMEETINGURL`.
+    pub conference: Option<String>,
     pub organizer: Option<Address>,
     pub guests: Vec<Guest>,
     /// How the event repeats, in words: "Every Monday until 30 June".
@@ -293,6 +296,7 @@ impl Invitation {
             title: self.summary.clone(),
             place: self.location.clone().unwrap_or_default(),
             description: self.description.clone().unwrap_or_default(),
+            conference: self.conference.clone(),
             busy: true,
             rules: self.rules.clone(),
             sequence: self.sequence,
@@ -368,6 +372,7 @@ pub fn from_occurrence(found: &crate::calendar::Occurrence, sequence: i64) -> In
         when: Some(when),
         location: Some(event.place.clone()).filter(|p| !p.is_empty()),
         description: None,
+        conference: event.conference.clone(),
         organizer,
         guests: event
             .guests
@@ -455,6 +460,9 @@ fn invitation_of(event: &Block<'_>, method: Method, zones: &Zones) -> Invitation
         when,
         location: text_of(event, "LOCATION"),
         description: text_of(event, "DESCRIPTION"),
+        conference: text_of(event, "CONFERENCE")
+            .or_else(|| text_of(event, "X-GOOGLE-CONFERENCE"))
+            .or_else(|| text_of(event, "X-MICROSOFT-SKYPETEAMSMEETINGURL")),
         organizer,
         guests,
         repeats: event

@@ -97,7 +97,9 @@ impl MainWindow {
                 account_id,
                 recipients,
             } => self.sent(said, account_id, recipients),
-            Notice::OutboxChanged => self.scheduled_changed(),
+            Notice::OutboxChanged => {
+                self.scheduled_changed();
+            }
             Notice::StorageChanged => self.rebuild_storage_banners(),
             Notice::Toast(text) => self.toast(&text),
             Notice::RuleRefused(words) => self.toast(&fill(

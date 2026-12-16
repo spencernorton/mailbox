@@ -4,7 +4,8 @@
 //! and shaped as `mailrs_graph::Graph` names it.
 
 use mailrs_graph::{
-    AutomaticReplies, ContactFolder, DeltaPage, Granted, Graph, GraphCalendar, GraphContact,
+    AutomaticReplies, ContactFolder, DeltaPage, DeltaQuery, Granted, Graph, GraphCalendar,
+    GraphContact,
     GraphError, GraphEvent, Listing, MailFolder, MasterCategory, Me, Message, MessageBody,
     MessageRule, Override, Page, Response, Write,
 };
@@ -34,6 +35,10 @@ pub trait GraphApi: Send + Sync + 'static {
         link: Option<&str>,
         received_since: Option<&str>,
     ) -> impl Future<Output = Answer<DeltaPage<Message>>> + Send;
+    fn message_deltas(
+        &self,
+        queries: &[DeltaQuery],
+    ) -> impl Future<Output = Answer<Vec<Answer<DeltaPage<Message>>>>> + Send;
     fn list_messages(
         &self,
         listing: &Listing,
@@ -41,6 +46,7 @@ pub trait GraphApi: Send + Sync + 'static {
     ) -> impl Future<Output = Answer<Page<Message>>> + Send;
     fn messages(&self, ids: &[String])
     -> impl Future<Output = Answer<Vec<Answer<Message>>>> + Send;
+    fn texts(&self, ids: &[String]) -> impl Future<Output = Answer<Vec<Answer<String>>>> + Send;
     fn raw(&self, id: &str, limit: usize) -> impl Future<Output = Answer<Vec<u8>>> + Send;
     fn body(&self, id: &str) -> impl Future<Output = Answer<MessageBody>> + Send;
     fn attachment(
@@ -134,6 +140,12 @@ pub trait GraphApi: Send + Sync + 'static {
         response: Response,
         comment: Option<&str>,
     ) -> impl Future<Output = Answer<()>> + Send;
+    fn schedules(
+        &self,
+        addresses: &[String],
+        start: &str,
+        end: &str,
+    ) -> impl Future<Output = Answer<Vec<mailrs_graph::ScheduleInformation>>> + Send;
     fn calendar_view_of(
         &self,
         calendar: &str,
@@ -221,12 +233,20 @@ impl GraphApi for Graph {
         Graph::message_delta(self, folder, link, received_since).await
     }
 
+    async fn message_deltas(&self, queries: &[DeltaQuery]) -> Answer<Vec<Answer<DeltaPage<Message>>>> {
+        Graph::message_deltas(self, queries).await
+    }
+
     async fn list_messages(&self, listing: &Listing, next: Option<&str>) -> Answer<Page<Message>> {
         Graph::list_messages(self, listing, next).await
     }
 
     async fn messages(&self, ids: &[String]) -> Answer<Vec<Answer<Message>>> {
         Graph::messages(self, ids).await
+    }
+
+    async fn texts(&self, ids: &[String]) -> Answer<Vec<Answer<String>>> {
+        Graph::texts(self, ids).await
     }
 
     async fn raw(&self, id: &str, limit: usize) -> Answer<Vec<u8>> {
@@ -344,6 +364,15 @@ impl GraphApi for Graph {
 
     async fn respond(&self, id: &str, response: Response, comment: Option<&str>) -> Answer<()> {
         Graph::respond(self, id, response, comment).await
+    }
+
+    async fn schedules(
+        &self,
+        addresses: &[String],
+        start: &str,
+        end: &str,
+    ) -> Answer<Vec<mailrs_graph::ScheduleInformation>> {
+        Graph::schedules(self, addresses, start, end).await
     }
 
     async fn calendar_view_of(

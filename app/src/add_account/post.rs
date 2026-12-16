@@ -63,7 +63,7 @@ impl Band {
     pub fn described(self, provider: Option<&str>) -> String {
         let state = match self {
             // A brand, so it is not translated.
-            Band::Idle => "Penguin Mail".to_string(),
+            Band::Idle => mailrs_domain::brand::name().to_string(),
             Band::Stamped => gettext("Ready to sign in"),
             Band::Browser => gettext("Waiting for your browser"),
             Band::Lookup => gettext("Looking for your mail servers"),

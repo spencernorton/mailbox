@@ -62,6 +62,46 @@ const PANEL_SHARE: f64 = 0.3;
 /// The panel grows no wider than this, however wide the window.
 const PANEL_WIDEST: i32 = 460;
 
+/// Fits preferred `pref_mailboxes` and `pref_messages` widths into `available`
+/// pixels by trimming proportionally from each column's surplus above its
+/// minimum before the window ever folds the sidebar away.
+pub fn fit_columns(
+    available: i32,
+    pref_mailboxes: i32,
+    min_mailboxes: i32,
+    pref_messages: i32,
+    min_messages: i32,
+) -> (i32, i32) {
+    let min_mb = min_mailboxes.min(pref_mailboxes);
+    let min_msg = min_messages.min(pref_messages);
+    let pref_sum = pref_mailboxes.saturating_add(pref_messages);
+    if pref_sum <= available {
+        return (pref_mailboxes, pref_messages);
+    }
+    let min_sum = min_mb.saturating_add(min_msg);
+    if available <= min_sum {
+        return (min_mb, min_msg);
+    }
+    let overshoot = pref_sum - available;
+    let s_mb = pref_mailboxes - min_mb;
+    let s_msg = pref_messages - min_msg;
+    let surplus = s_mb + s_msg;
+    if surplus <= 0 {
+        return (min_mb, min_msg);
+    }
+    let trim_mb = ((i64::from(overshoot) * i64::from(s_mb)) / i64::from(surplus)) as i32;
+    let trim_mb = trim_mb.clamp(0, s_mb);
+    let trim_msg = (overshoot - trim_mb).clamp(0, s_msg);
+    let trim_mb = (overshoot - trim_msg).clamp(0, s_mb);
+    (pref_mailboxes - trim_mb, pref_messages - trim_msg)
+}
+
+/// Fits a single preferred column width into `available` pixels down to `min`.
+pub fn fit_single(available: i32, pref: i32, min: i32) -> i32 {
+    let floor = min.min(pref);
+    pref.min(available).max(floor)
+}
+
 /// Arranges a window `width` pixels wide. While the panel is closed, the
 /// answer still says how it would open, so it opens in place rather than
 /// opening beside the space and then jumping over it.
@@ -100,8 +140,17 @@ pub fn arrange(width: i32, panel_open: bool, needs: Needs) -> Arrangement {
     }
 }
 
-type Decide = Box<dyn Fn(i32) -> Arrangement>;
-type Apply = Box<dyn Fn(Arrangement)>;
+/// A window arrangement together with any fitted preferred widths for the
+/// mailbox sidebar and message list columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plan {
+    pub arranged: Arrangement,
+    pub mailboxes_width: Option<i32>,
+    pub messages_width: Option<i32>,
+}
+
+type Decide = Box<dyn Fn(i32) -> Plan>;
+type Apply = Box<dyn Fn(Plan)>;
 
 mod imp {
     use super::*;
@@ -114,7 +163,7 @@ mod imp {
         /// The width GTK last handed over.
         pub(super) width: Cell<i32>,
         /// What the last decision was, applied or waiting to be.
-        pub(super) arranged: Cell<Option<Arrangement>>,
+        pub(super) planned: Cell<Option<Plan>>,
         pub(super) queued: Cell<bool>,
     }
 
@@ -177,11 +226,10 @@ mod imp {
             if width <= 0 {
                 return;
             }
-            let Some(arranged) = self.decide.borrow().as_ref().map(|decide| decide(width)) else {
+            let Some(planned) = self.decide.borrow().as_ref().map(|decide| decide(width)) else {
                 return;
             };
-            if self.arranged.replace(Some(arranged)) == Some(arranged) || self.queued.replace(true)
-            {
+            if self.planned.replace(Some(planned)) == Some(planned) || self.queued.replace(true) {
                 return;
             }
             let room = self.obj().downgrade();
@@ -189,14 +237,14 @@ mod imp {
                 let Some(room) = room.upgrade() else { return };
                 let imp = room.imp();
                 imp.queued.set(false);
-                let Some(arranged) = imp.arranged.get() else {
+                let Some(planned) = imp.planned.get() else {
                     return;
                 };
                 // Applying can close the panel, which asks for a decision
                 // of its own; no borrow may be held across it.
                 let apply = imp.apply.take();
                 if let Some(apply) = &apply {
-                    apply(arranged);
+                    apply(planned);
                 }
                 imp.apply.replace(apply);
             });
@@ -217,8 +265,8 @@ impl Room {
     /// a new one on screen.
     pub fn new(
         child: &impl IsA<gtk::Widget>,
-        decide: impl Fn(i32) -> Arrangement + 'static,
-        apply: impl Fn(Arrangement) + 'static,
+        decide: impl Fn(i32) -> Plan + 'static,
+        apply: impl Fn(Plan) + 'static,
     ) -> Room {
         let room: Room = glib::Object::new();
         child.set_parent(&room);
@@ -339,6 +387,25 @@ mod tests {
             ..MAIL
         };
         assert!(!arrange(900, false, wide_calendar).columns_fold);
+    }
+
+    #[test]
+    fn preferred_columns_yield_proportionally_before_folding_sidebar() {
+        // Reproduces saved wide columns (353 + 560) inside a 1320 px window
+        // once a conversation toolbar (~460 + 108 controls) is open: 752 px
+        // remains for both columns, which comfortably fits above 220 + 300.
+        let (mb, msg) = fit_columns(752, 353, 220, 560, 300);
+        assert_eq!(mb + msg, 752);
+        assert!((220..=353).contains(&mb));
+        assert!((300..=560).contains(&msg));
+        // When the window widens back out, preferred widths restore intact.
+        assert_eq!(fit_columns(1000, 353, 220, 560, 300), (353, 560));
+        // Below minimums, clamp at minimums.
+        assert_eq!(fit_columns(480, 353, 220, 560, 300), (220, 300));
+        // Single column fitting (e.g. Calendar sidebar or collapsed-sidebar list).
+        assert_eq!(fit_single(400, 560, 300), 400);
+        assert_eq!(fit_single(600, 560, 300), 560);
+        assert_eq!(fit_single(250, 560, 300), 300);
     }
 
     #[test]

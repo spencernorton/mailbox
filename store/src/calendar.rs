@@ -462,7 +462,10 @@ pub fn sweep(
 const COLUMNS: &str = "e.account_id, e.calendar, e.id, e.uid, e.etag, e.starts_at, e.ends_at, e.zone, \
     e.all_day, e.title, e.place, e.description, e.color, e.busy, e.status, e.private, e.organizer, \
     e.my_answer, e.reminders, e.conference, e.rules, e.series, e.original_start, e.pending, e.sequence, e.kind, \
-    e.attachments";
+    e.attachments, \
+    CASE WHEN e.pending THEN (SELECT q.body ->> '$.meet_request' FROM calendar_changes q \
+        WHERE q.account_id = e.account_id AND q.calendar = e.calendar AND q.event = e.id \
+        AND q.kind IN ('create', 'save')) END";
 
 pub fn event(
     conn: &Connection,
@@ -842,10 +845,11 @@ pub fn series_with_uid(
 /// The invitations on the accounts' shown calendars that still want the
 /// account's own answer, each at its next occurrence that has not ended
 /// by `now`, nearest first, at most `limit` of them. An invitation is a
-/// row with a guest marked `me`, no answer of the account's, not
-/// cancelled, and not over. The query filters in SQL before it caps, so
-/// a calendar full of other events cannot push an invitation out, and it
-/// expands only the rows it keeps, never a year of every series.
+/// row with a guest marked `me` (and not the organizer), no answer of
+/// the account's, not cancelled, and not over. The query filters in SQL
+/// before it caps, so a calendar full of other events cannot push an
+/// invitation out, and it expands only the rows it keeps, never a year
+/// of every series.
 ///
 /// A series and the occurrences someone changed share a uid, so one
 /// invitation keeps one row: the one whose occurrence comes first.
@@ -865,7 +869,8 @@ pub fn waiting(
              JOIN calendars c ON c.account_id = e.account_id AND c.id = e.calendar \
              WHERE e.account_id = ?1 AND c.shown = 1 AND e.my_answer IS NULL AND e.status <> 'cancelled' \
                AND EXISTS (SELECT 1 FROM event_guests g WHERE g.account_id = e.account_id \
-                   AND g.calendar = e.calendar AND g.event = e.id AND g.me = 1) \
+                   AND g.calendar = e.calendar AND g.event = e.id AND g.me = 1 AND g.organizer = 0 \
+                   AND (e.organizer IS NULL OR e.organizer = '' OR lower(e.organizer) <> lower(g.email))) \
                AND ((e.rules = '' AND (e.ends_at > ?2 OR (e.ends_at = e.starts_at AND e.starts_at >= ?2))) \
                  OR (e.rules <> '' AND (e.series_end IS NULL OR e.series_end > ?2))) \
              ORDER BY MAX(e.starts_at, ?2), e.title LIMIT ?3"
@@ -1143,9 +1148,10 @@ fn read_event(row: &Row) -> rusqlite::Result<Event> {
         pending: row.get(23)?,
         sequence: row.get(24)?,
         guests: Vec::new(),
-        // A Meet request lives only in a queued write, never in a row
-        // the store reads back.
-        meet_request: None,
+        // A call request lives only in a queued create or save; the copy
+        // of an event still waiting carries it, so an edit keeps or drops
+        // the call on purpose.
+        meet_request: row.get(27)?,
         kind: row
             .get::<_, Option<String>>(25)?
             .map(|k| parse(&k))
@@ -3238,6 +3244,84 @@ mod tests {
             held[0].body.as_ref().map(|e| e.title.as_str()),
             Some("Lunch with Ana")
         );
+    }
+
+    /// A new event waiting to go out, as the copy holds it: its row, and
+    /// its create asking for a call.
+    fn waiting_with_a_call(conn: &Connection, id: AccountId) -> Event {
+        let lunch = Event {
+            etag: String::new(),
+            pending: true,
+            meet_request: Some("r1".into()),
+            ..event("primary", "lunch", MONDAY, 1)
+        };
+        save_events(conn, id, std::slice::from_ref(&lunch), 0).unwrap();
+        enqueue(conn, id, ChangeKind::Create, &lunch).unwrap();
+        lunch
+    }
+
+    #[test]
+    fn an_edit_before_a_send_keeps_the_call_its_create_asks_for() {
+        let (conn, id) = store();
+        waiting_with_a_call(&conn, id);
+        // Every read the editor, a drag, the views and the assistant start
+        // from carries the call.
+        let read = super::event(&conn, id, "primary", "lunch")
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.meet_request.as_deref(), Some("r1"));
+        let found = find_event(&conn, id, "lunch").unwrap().unwrap();
+        assert_eq!(found.meet_request.as_deref(), Some("r1"));
+        let shown = occurrences(&conn, &[id], MONDAY, MONDAY + DAY, CalendarScope::All).unwrap();
+        assert_eq!(shown[0].event.meet_request.as_deref(), Some("r1"));
+        let edited = Event {
+            title: "Lunch with Ana".into(),
+            ..read
+        };
+        enqueue(&conn, id, ChangeKind::Save, &edited).unwrap();
+        let held = queued(&conn, id).unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].kind, ChangeKind::Create);
+        let body = held[0].body.as_ref().unwrap();
+        assert_eq!(body.title, "Lunch with Ana");
+        assert_eq!(body.meet_request.as_deref(), Some("r1"));
+        // Once the create went out, the copy holds Google's event and its
+        // link, and asks for no call again.
+        assert!(finish_change(&conn, id, held[0].seq, body, "\"2\"").unwrap());
+        let answer = Event {
+            etag: "\"2\"".into(),
+            conference: Some("https://meet.google.com/abc-defg-hij".into()),
+            meet_request: None,
+            pending: false,
+            ..body.clone()
+        };
+        save_events(&conn, id, &[answer], 1).unwrap();
+        let read = super::event(&conn, id, "primary", "lunch")
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.meet_request, None);
+    }
+
+    /// An edit that picked a link of the person's own, or no call, takes
+    /// the queued request off rather than keeping it beside the link.
+    #[test]
+    fn an_edit_without_the_call_takes_it_off_the_queued_create() {
+        let (conn, id) = store();
+        let lunch = waiting_with_a_call(&conn, id);
+        let linked = Event {
+            place: "https://zoom.us/j/1".into(),
+            meet_request: None,
+            ..lunch
+        };
+        enqueue(&conn, id, ChangeKind::Save, &linked).unwrap();
+        let held = queued(&conn, id).unwrap();
+        let body = held[0].body.as_ref().unwrap();
+        assert_eq!(body.meet_request, None);
+        assert_eq!(body.place, "https://zoom.us/j/1");
+        let read = super::event(&conn, id, "primary", "lunch")
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.meet_request, None);
     }
 
     /// Removing an event this computer made

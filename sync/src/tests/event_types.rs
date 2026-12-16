@@ -8,7 +8,7 @@ use mailrs_dav::fake::FakeDav;
 
 use crate::fake::{FakeGmail, FakeGraph, FakeImap, FakeSmtp};
 use crate::services::CalDav;
-use crate::{AccountServices, AnyCalendar, ImapSettings, Offers};
+use crate::{AccountServices, AnyCalendar, ImapSettings, MicrosoftSettings, Offers, OwnCalls};
 
 fn google(address: &str) -> Offers {
     let fake = Arc::new(FakeGmail::new());
@@ -100,4 +100,34 @@ fn an_account_with_no_calendar_stores_no_types() {
     let offers =
         AccountServices::fake_imap(Arc::new(FakeImap::new()), Arc::new(FakeSmtp::new())).offers();
     assert!(!offers.out_of_office && !offers.focus_time && !offers.declines);
+}
+
+#[test]
+fn only_google_and_microsoft_365_make_their_own_calls() {
+    assert_eq!(google("dana@gmail.com").own_calls, Some(OwnCalls::Meet));
+    assert_eq!(
+        google("dana@fernwood.example").own_calls,
+        Some(OwnCalls::Meet)
+    );
+    let outlook = AccountServices::fake_microsoft(Arc::new(FakeGraph::new())).offers();
+    assert_eq!(
+        outlook.own_calls, None,
+        "Graph's Teams link is unreliable on Outlook.com"
+    );
+    let work = MicrosoftSettings {
+        shared: false,
+        address: "dana@fernwood.example".into(),
+        provider_name: "Microsoft 365".into(),
+        window_days: crate::DEFAULT_WINDOW_DAYS,
+    };
+    let work = AccountServices::microsoft(Arc::new(FakeGraph::new()), work).offers();
+    assert_eq!(work.own_calls, Some(OwnCalls::Teams));
+    let (imap, smtp) = (Arc::new(FakeImap::new()), Arc::new(FakeSmtp::new()));
+    let services = AccountServices::imap(imap, smtp, imap_settings("dana@fernwood.example"));
+    let mail = services.mail.clone();
+    let dav = Arc::new(crate::AnyDav::from(Arc::new(FakeDav::new())));
+    let caldav = services
+        .with_calendar(AnyCalendar::Dav(CalDav::new(dav, mail, vec![])))
+        .offers();
+    assert_eq!(caldav.own_calls, None);
 }

@@ -143,6 +143,7 @@ pub(crate) async fn tell_organizer<M: MailBackend>(
         when,
         location: None,
         description: None,
+        conference: None,
         organizer: Some(organizer.clone()),
         guests: Vec::new(),
         repeats: None,

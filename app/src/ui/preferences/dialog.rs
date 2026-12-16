@@ -456,7 +456,7 @@ pub(in crate::ui) fn explain(widget: &impl IsA<gtk::Widget>, explanation: &str) 
     }
 }
 
-fn descendants(root: &gtk::Widget) -> Vec<gtk::Widget> {
+pub(crate) fn descendants(root: &gtk::Widget) -> Vec<gtk::Widget> {
     let mut widgets = Vec::new();
     let mut child = root.first_child();
     while let Some(widget) = child {

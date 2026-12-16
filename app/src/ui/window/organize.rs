@@ -12,8 +12,10 @@ use super::press::{Press, Scope};
 use super::reach::Reach;
 use super::{MainWindow, Target};
 use crate::offered::Filing;
+use crate::plugins::{PluginHostAction, missing_folder, move_by_name};
 use crate::ui::Mailbox;
 use crate::ui::confirm::{Tone, confirm};
+use crate::ui::conversation::ConversationView;
 use crate::ui::sidebar::LabelDrop;
 use crate::ui::sidebar::tree::{self, Placement, Refusal, label_rows};
 use mailrs_domain::translate::{fill, gettext};
@@ -29,6 +31,14 @@ impl MainWindow {
             return false;
         }
         let targets: Vec<Target> = rows.iter().map(|row| Target::from_row(row)).collect();
+        if let Mailbox::Plugin(plugin_mailbox) = mailbox {
+            return self.drop_on_plugin(plugin_mailbox, targets);
+        }
+        if let Mailbox::Smart(smart) = &mailbox
+            && let Some(name) = smart.lists_folder()
+        {
+            return self.drop_into_named(name, &targets);
+        }
         let open = self.conversation.read(|o| o.among(&targets)) == Some(true);
         let reach = Reach {
             targets,
@@ -38,6 +48,55 @@ impl MainWindow {
         };
         let view = Rc::clone(&self.conversation);
         self.press_on(&view, reach, Scope::Carried { open }, Press::Drop(mailbox))
+    }
+
+    /// Drops each account's mail on that account's own folder called
+    /// `name`, as a smart folder lists it, so it moves the way a drop on
+    /// that folder moves it, out of the Trash or Spam included, and names
+    /// each account that has none. Hidden folders are left out, since the
+    /// smart folder never lists them.
+    fn drop_into_named(self: &Rc<Self>, name: &str, targets: &[Target]) -> bool {
+        let accounts = self.accounts_with_labels(false);
+        let (moves, unmoved) = move_by_name(targets, &accounts, name);
+        let view = Rc::clone(&self.conversation);
+        let taken = self.in_flight.one_press(|| {
+            let mut taken = false;
+            for (targets, folder) in named_drops(moves, name) {
+                taken |= self.drop_in_folder(&view, self.shown(), targets, Press::Drop(folder));
+            }
+            taken
+        });
+        for (account_id, _) in &unmoved {
+            if let Some((account, _)) = accounts.iter().find(|(a, _)| a.id == *account_id)
+                && let PluginHostAction::Toast(said) = missing_folder(account, name)
+            {
+                self.toast(&said);
+            }
+        }
+        taken
+    }
+
+    /// Carries out `drop`, a [`Press::Drop`] or [`Press::File`] of
+    /// `targets`, listed in `mailbox` and reached from `view`, on their own
+    /// account's folder, as one account's share of a move by name. True
+    /// when it was taken.
+    pub(super) fn drop_in_folder(
+        self: &Rc<Self>,
+        view: &Rc<ConversationView>,
+        mailbox: Mailbox,
+        targets: Vec<Target>,
+        drop: Press,
+    ) -> bool {
+        // A script answers late, so the open conversation counts only while its view still shows `mailbox`.
+        let open = same_list(&self.mailbox_of(view), &mailbox)
+            && view.read(|o| o.among(&targets)) == Some(true);
+        let reach = Reach {
+            targets,
+            marks: Default::default(),
+            muted: false,
+            mailbox,
+        };
+        self.press_on(view, reach, Scope::Carried { open }, drop)
     }
 
     /// Asks for a name and creates a label in `account_id`, or a folder on
@@ -334,7 +393,8 @@ impl MainWindow {
         let reach = self.reach(&self.conversation);
         // On a folder account the label is a folder the mail moves into,
         // out of the list it was picked from.
-        let (targets, from) = (reach.targets, reach.mailbox.moved_from());
+        let from = self.moved_from(&reach.mailbox);
+        let targets = reach.targets;
         if targets.is_empty() {
             return;
         }
@@ -351,7 +411,7 @@ impl MainWindow {
             create,
         };
         if plan.is_empty() {
-            return self.perform_from(targets, label(true), History::Record, None, from);
+            return self.perform_from(targets, label(true), History::Record, None, from, None);
         }
         let kept = plan.kept(&targets);
         let emails: HashMap<AccountId, String> = self
@@ -369,7 +429,7 @@ impl MainWindow {
             let create = question.ask(&this.window).await;
             let targets = if create { targets } else { kept };
             let action = label(create);
-            this.perform_from(targets, action, History::Record, None, from);
+            this.perform_from(targets, action, History::Record, None, from, None);
         });
     }
 
@@ -404,6 +464,42 @@ fn focus_when_shown(entry: &gtk::Entry) {
     });
 }
 
+/// The moves [`move_by_name`] finds for mail dropped on a smart folder
+/// listing `name`, each as its group of mail and the account's folder of
+/// that name to drop it on. Every folder carries `name`, which an account
+/// may spell in another case, so each drop's toast says the same and they
+/// share one toast and its Undo.
+fn named_drops(moves: Vec<PluginHostAction>, name: &str) -> Vec<(Vec<Target>, Mailbox)> {
+    moves
+        .into_iter()
+        .filter_map(|action| match action {
+            PluginHostAction::MoveToAccountFolder {
+                account_id,
+                folder_id,
+                targets,
+                ..
+            } => Some((
+                targets,
+                Mailbox::Label {
+                    account_id,
+                    label_id: folder_id,
+                    name: name.to_string(),
+                },
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `a` and `b` are one list: a smart mailbox saved since holds
+/// new conditions, and is still the one on screen.
+fn same_list(a: &Mailbox, b: &Mailbox) -> bool {
+    match (a, b) {
+        (Mailbox::Smart(a), Mailbox::Smart(b)) => a.id == b.id,
+        _ => a == b,
+    }
+}
+
 /// The most folders a search in the move picker lists. An account can
 /// hold hundreds, and each is a row built as the popover opens.
 const MOST_FOUND: usize = 50;
@@ -427,13 +523,321 @@ pub(super) fn picked<'a>(
         .collect()
 }
 
+/// In a demo window, a smart folder stands for each account's own folder
+/// of its name: a press there names that folder as where the mail sits,
+/// a drop from it on that folder is refused as one already there, mail
+/// dropped on it from the Trash leaves the Trash, as a drop on that
+/// folder does, and one Ctrl+Z takes a drop across two accounts back,
+/// leaving the drop before it for the next.
+#[cfg(test)]
+pub(crate) async fn check_smart_folder() {
+    use mailrs_domain::{Folder, MailSet, SmartMailbox};
+    use mailrs_sync::{MovedFrom, TriageAction};
+
+    let core = crate::core::Core::open(true).expect("isolated demo core");
+    let gio = gtk::gio::Application::builder()
+        .application_id("io.github.c9dev.PenguinMail.SmartFolderTest")
+        .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    gio.register(gtk::gio::Cancellable::NONE).unwrap();
+    let app = crate::app::App::new(&gio, core, true, None, None);
+    let account_id = app
+        .reload_accounts()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(account, _)| account.email == "dana.reyes@example.com")
+        .expect("the demo's Gmail account with a Work label")
+        .0
+        .id;
+    let win = MainWindow::new(&app);
+    let work = Mailbox::Smart(SmartMailbox {
+        id: "work".into(),
+        name: "Work".into(),
+        folder: Some("Work".into()),
+        account: None,
+        match_all: true,
+        conditions: Vec::new(),
+        unread_count: Default::default(),
+        trash_sent_without_asking: false,
+    });
+    assert_eq!(
+        win.moved_from(&work),
+        MovedFrom::one(account_id, MailSet::Mailbox("Label_work".into())),
+        "a press in the smart folder Work names the account's own Work"
+    );
+    let own_work = Mailbox::Label {
+        account_id,
+        label_id: "Label_work".into(),
+        name: "Work".into(),
+    };
+    let listed = Reach {
+        targets: vec![Target::thread(account_id, "t-recipe")],
+        marks: Default::default(),
+        muted: false,
+        mailbox: work.clone(),
+    };
+    let view = Rc::clone(&win.conversation);
+    let carried = Scope::Carried { open: false };
+    assert!(
+        !win.press_on(&view, listed, carried, Press::Drop(own_work.clone())),
+        "mail dropped from the smart folder Work on the account's own Work is there already"
+    );
+
+    // The demo's accounts start on the sync runtime after the store opens.
+    for _ in 0..200 {
+        if app.core.account(account_id).is_some() {
+            break;
+        }
+        glib::timeout_future(std::time::Duration::from_millis(50)).await;
+    }
+    let hike = vec![Target::thread(account_id, "t-hike")];
+    let trash = MailAction::Triage(TriageAction::Trash);
+    let trashed = app
+        .core
+        .act(hike.clone(), trash, History::Skip, MovedFrom::nowhere())
+        .await;
+    assert!(
+        trashed.first_error().is_none(),
+        "{:?}",
+        trashed.first_error()
+    );
+    let places_of = |account: AccountId, id: &str| {
+        let core = Rc::clone(&app.core);
+        let ids = [id.to_string()];
+        async move {
+            let mut held = core
+                .read(move |c| mailrs_store::messages::by_ids(c, account, &ids))
+                .await
+                .expect("the store reads");
+            held.pop().expect("the sample is stored").held.mailboxes
+        }
+    };
+    let places = || places_of(account_id, "hike-1");
+    let trash_id = "TRASH".to_string();
+    assert!(places().await.contains(&trash_id), "{:?}", places().await);
+    win.show_mailbox(Mailbox::Folder {
+        account_id: Some(account_id),
+        folder: Folder::Trash,
+    });
+    assert!(win.drop_into_named("Work", &hike), "the drop is taken");
+    let mut held = Vec::new();
+    for _ in 0..200 {
+        held = places().await;
+        if !held.contains(&trash_id) {
+            break;
+        }
+        glib::timeout_future(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        !held.contains(&trash_id) && held.contains(&"Label_work".to_string()),
+        "mail dropped on the smart folder Work leaves the Trash for Work: {held:?}"
+    );
+
+    let fernwood = app
+        .reload_accounts()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(account, _)| account.email == "dana@fernwood.example")
+        .expect("the demo's second Gmail account")
+        .0
+        .id;
+    let sync = app.core.account(fernwood).expect("the second account runs");
+    let made = app
+        .core
+        .call_for(fernwood, async move { sync.create_label("Work").await })
+        .await
+        .expect("the demo makes a Work label");
+    app.reload_accounts().await.unwrap();
+    win.show_mailbox(Mailbox::Unified(crate::ui::Standard::Inbox));
+    let both = [
+        (account_id, "t-recipe", "recipe-1", "Label_work"),
+        (fernwood, "t-crit", "crit-1", made.id.as_str()),
+    ];
+    let targets: Vec<Target> = both
+        .iter()
+        .map(|(a, thread, ..)| Target::thread(*a, *thread))
+        .collect();
+    // Each sample's places once they all sit in Work, or all in the Inbox.
+    let settled = async |in_work: bool| {
+        let mut all = Vec::new();
+        for _ in 0..200 {
+            all.clear();
+            for (account, _, id, label) in both {
+                all.push((label, places_of(account, id).await));
+            }
+            let there = |(label, held): &(&str, Vec<String>)| {
+                held.iter().any(|m| m == label) == in_work
+                    && held.iter().any(|m| m == "INBOX") != in_work
+            };
+            if all.iter().all(there) {
+                return Ok(());
+            }
+            glib::timeout_future(std::time::Duration::from_millis(50)).await;
+        }
+        Err(all)
+    };
+    assert!(win.drop_into_named("Work", &targets), "the drop is taken");
+    let filed = settled(true).await;
+    assert!(
+        filed.is_ok(),
+        "both accounts file the drop in Work: {filed:?}"
+    );
+    win.undo();
+    let back = settled(false).await;
+    assert!(
+        back.is_ok(),
+        "one Ctrl+Z takes the drop back in both accounts: {back:?}"
+    );
+    win.undo();
+    for _ in 0..200 {
+        held = places().await;
+        if held.contains(&trash_id) {
+            break;
+        }
+        glib::timeout_future(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        held.contains(&trash_id),
+        "the next Ctrl+Z takes back the drop before, out of the Trash: {held:?}"
+    );
+
+    win.show_mailbox(Mailbox::Folder {
+        account_id: Some(account_id),
+        folder: Folder::Trash,
+    });
+    let linked = PluginHostAction::MoveToAccountFolder {
+        account_id,
+        folder_id: "Label_work".into(),
+        folder_name: "Work".into(),
+        targets: hike.clone(),
+    };
+    win.execute_plugin_actions("linked", "work", &view, win.shown(), vec![linked]);
+    for _ in 0..200 {
+        held = places().await;
+        if !held.contains(&trash_id) {
+            break;
+        }
+        glib::timeout_future(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        !held.contains(&trash_id) && held.contains(&"Label_work".to_string()),
+        "a plugin's move into its linked folder Work leaves the Trash, as a drop there does: {held:?}"
+    );
+
+    // The label list's Move to Inbox over mail in the smart folder Work
+    // takes it out of the account's own Work, as a drop on the Inbox does.
+    win.show_mailbox(work.clone());
+    let popover = win.label_popover_for(hike.clone(), Default::default(), None, work.clone());
+    popover
+        .child()
+        .and_then(|content| content.first_child())
+        .and_downcast::<gtk::Button>()
+        .expect("Move to Inbox leads the label list")
+        .emit_clicked();
+    let inbox_id = "INBOX".to_string();
+    for _ in 0..200 {
+        held = places().await;
+        if held.contains(&inbox_id) {
+            break;
+        }
+        glib::timeout_future(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        held.contains(&inbox_id) && !held.contains(&"Label_work".to_string()),
+        "Move to Inbox from the smart folder Work leaves the account's own Work: {held:?}"
+    );
+
+    // A plugin's move into each account's folder of one name, which the
+    // second account spells in lower case, is one press for Ctrl+Z.
+    win.show_mailbox(Mailbox::Unified(crate::ui::Standard::Inbox));
+    let linked = both
+        .iter()
+        .zip(["Work", "work"])
+        .map(
+            |(&(account_id, thread, _, label), name)| PluginHostAction::MoveToAccountFolder {
+                account_id,
+                folder_id: label.into(),
+                folder_name: name.into(),
+                targets: vec![Target::thread(account_id, thread)],
+            },
+        )
+        .collect();
+    win.execute_plugin_actions("linked", "work", &view, win.shown(), linked);
+    let filed = settled(true).await;
+    assert!(filed.is_ok(), "the plugin files both in Work: {filed:?}");
+    win.undo();
+    let back = settled(false).await;
+    assert!(
+        back.is_ok() && places().await.contains(&inbox_id),
+        "one Ctrl+Z takes the plugin's move back in both accounts, however each spells Work, and leaves the move before: {back:?}"
+    );
+
+    super::in_flight::check_keyboard_undo(&win);
+
+    // A script's move of mail picked in the Inbox answers once the window
+    // shows Work with that conversation open, which Work still lists.
+    win.show_mailbox(own_work);
+    let summary = app
+        .core
+        .read(move |c| mailrs_store::threads::get_thread(c, account_id, "t-hike"))
+        .await
+        .unwrap()
+        .expect("the demo's hike");
+    win.open_thread(summary);
+    let showing = || win.conversation.read(|o| o.thread_id.clone());
+    for _ in 0..200 {
+        if showing().is_some() {
+            break;
+        }
+        glib::timeout_future(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        showing().as_deref(),
+        Some("t-hike"),
+        "the hike opens in Work"
+    );
+    let late = PluginHostAction::MoveToAccountFolder {
+        account_id,
+        folder_id: "Label_work".into(),
+        folder_name: "Work".into(),
+        targets: hike,
+    };
+    let inbox = Mailbox::Unified(crate::ui::Standard::Inbox);
+    win.execute_plugin_actions("script", "work", &view, inbox, vec![late]);
+    for _ in 0..200 {
+        held = places().await;
+        if held.contains(&"Label_work".to_string()) {
+            break;
+        }
+        glib::timeout_future(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        held.contains(&"Label_work".to_string()) && showing().as_deref() == Some("t-hike"),
+        "a script's late move into Work keeps open the conversation Work still lists: {held:?}"
+    );
+
+    // Clients is a label of the second account.
+    let gmail = app
+        .core
+        .demo_gmail(fernwood)
+        .expect("the second account's Gmail");
+    super::in_flight::check_held_rows_list_again(&win, fernwood, &gmail).await;
+
+    // The demo app at hand also serves the Preferences row's check.
+    crate::ui::plugins_prefs::check_switch_clears_the_reason(&app);
+    win.window.destroy();
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
-    use mailrs_domain::{Label, LabelKind};
+    use mailrs_domain::{Account, AccountState, Label, LabelKind, Provider, Target};
 
-    use super::picked;
+    use super::{Mailbox, named_drops, picked, same_list};
+    use crate::plugins::move_by_name;
 
     fn label(id: &str) -> Label {
         Label {
@@ -457,6 +861,70 @@ mod tests {
             ids(picked(&labels, &hidden, " LISTS")),
             ["Lists", "Old/Lists 2019"]
         );
+    }
+
+    /// Each account's mail is dropped on that account's own folder, named
+    /// as the smart folder names it, so the toasts join.
+    #[test]
+    fn a_smart_folder_drop_lands_on_each_accounts_own_folder() {
+        let account = |id| Account {
+            id,
+            email: format!("a{id}@example.com"),
+            state: AccountState::Ok,
+            provider: Provider::Imap,
+            provider_name: None,
+        };
+        let folder = |account_id, id: &str, name: &str| Label {
+            account_id,
+            name: name.into(),
+            ..label(id)
+        };
+        let accounts = vec![
+            (account(1), vec![folder(1, "Label_7", "Receipts")]),
+            (account(2), vec![folder(2, "INBOX/receipts", "receipts")]),
+            (account(3), vec![]),
+        ];
+        let targets = [
+            Target::thread(2, "b"),
+            Target::thread(1, "a"),
+            Target::thread(3, "c"),
+        ];
+        let (moves, unmoved) = move_by_name(&targets, &accounts, "Receipts");
+        let drops = named_drops(moves, "Receipts");
+        let on = |account_id, label_id: &str| Mailbox::Label {
+            account_id,
+            label_id: label_id.into(),
+            name: "Receipts".into(),
+        };
+        assert_eq!(
+            drops,
+            [
+                (vec![Target::thread(1, "a")], on(1, "Label_7")),
+                (vec![Target::thread(2, "b")], on(2, "INBOX/receipts")),
+            ]
+        );
+        assert_eq!(unmoved, [(3, vec![Target::thread(3, "c")])]);
+    }
+
+    #[test]
+    fn a_smart_mailbox_saved_since_is_the_same_list() {
+        let smart = |id: &str, name: &str| {
+            Mailbox::Smart(mailrs_domain::SmartMailbox {
+                id: id.into(),
+                name: name.into(),
+                folder: Some("Work".into()),
+                account: None,
+                match_all: true,
+                conditions: Vec::new(),
+                unread_count: Default::default(),
+                trash_sent_without_asking: false,
+            })
+        };
+        assert!(same_list(&smart("work", "Work"), &smart("work", "Office")));
+        assert!(!same_list(&smart("work", "Work"), &smart("home", "Work")));
+        let inbox = Mailbox::Unified(crate::ui::Standard::Inbox);
+        assert!(same_list(&inbox, &inbox.clone()));
+        assert!(!same_list(&inbox, &smart("work", "Work")));
     }
 
     #[test]

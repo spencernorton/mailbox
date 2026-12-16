@@ -131,11 +131,14 @@ impl MainWindow {
         self.follow_follow_ups();
     }
 
-    /// Refreshes counts, and the list when it shows Follow Up.
-    pub(super) fn follow_ups_changed(self: &Rc<Self>) {
+    /// Refreshes counts, and the list when it shows Follow Up. Answers
+    /// whether it listed the list again.
+    pub(super) fn follow_ups_changed(self: &Rc<Self>) -> bool {
         self.refresh_counts();
-        if self.shown() == Mailbox::FollowUp {
+        let listed = self.shown() == Mailbox::FollowUp;
+        if listed {
             self.listing.reload();
         }
+        listed
     }
 }

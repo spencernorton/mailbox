@@ -79,6 +79,56 @@ async fn moving_out_of_trash_or_junk_to_a_folder_can_be_undone() {
     }
 }
 
+/// Archive, Mute and Remind Me picked from the Trash or Spam take the mail
+/// out of there, which Gmail's own archive does not; left there, it would
+/// stay hidden until Gmail purged it. Undo puts it back.
+#[tokio::test]
+async fn archiving_out_of_trash_or_junk_takes_it_out_and_can_be_undone() {
+    let filed = [
+        MailAction::Triage(TriageAction::Archive),
+        MailAction::Mute { muted: true },
+        MailAction::Remind {
+            at: now_millis() + 3_600_000,
+        },
+    ];
+    for (role, label) in [(Role::Trash, "TRASH"), (Role::Junk, "SPAM")] {
+        for action in &filed {
+            let h = harness().await;
+            h.fake.seed(meta("a", "t1", now_millis(), &[label]));
+            h.bootstrap_all().await;
+            h.sync.ensure_thread("t1").await.unwrap();
+            let actions = actions(&h);
+            let outcome = actions
+                .run_from(
+                    &[Target::thread(h.account_id, "t1")],
+                    action.clone(),
+                    History::Record,
+                    &crate::MovedFrom::one(h.account_id, MailSet::Role(role)),
+                )
+                .await;
+            assert!(
+                outcome.failed.is_empty(),
+                "{action:?}: {:?}",
+                outcome.failed
+            );
+            assert!(
+                !in_gmail(&h, "a").contains(&label.into()),
+                "{action:?} from {label}"
+            );
+            assert!(
+                !h.labels_of("a").await.contains(&label.into()),
+                "{action:?} from {label}"
+            );
+            let undone = actions.undo().await.unwrap();
+            assert!(undone.outcome.failed.is_empty(), "{:?}", undone.outcome);
+            assert!(
+                in_gmail(&h, "a").contains(&label.into()),
+                "{action:?} undone"
+            );
+        }
+    }
+}
+
 /// Each toast's Undo names one action, so it must reverse that one even
 /// when later actions sit above it on the stack.
 #[tokio::test]

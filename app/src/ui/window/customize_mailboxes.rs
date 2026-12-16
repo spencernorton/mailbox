@@ -12,7 +12,7 @@ use super::MainWindow;
 use crate::settings::reorder_siblings;
 use crate::settings::{Change, FavoriteMailbox, SidebarLayout};
 use crate::ui::Standard;
-use crate::ui::sidebar::sections::{LAYOUT, Place};
+use crate::ui::sidebar::sections;
 use crate::ui::sidebar::tree::{self, label_rows};
 use crate::ui::sidebar::{MailboxChoice, mailbox_choices};
 use mailrs_domain::Folder;
@@ -195,7 +195,7 @@ impl Editor {
     fn refresh(&self) {
         let Some(layout) = self.layout() else { return };
         self.changing.set(true);
-        let favorites = layout.favorites();
+        let favorites = sections::favorites(&layout, sections::is_norvi());
         let visible: Vec<&str> = self
             .favorites
             .iter()
@@ -235,6 +235,39 @@ impl Editor {
 }
 
 impl MainWindow {
+    pub(super) fn hide_mailbox(&self, key: &str) {
+        if self
+            .sidebar
+            .visible_mailbox_keys()
+            .iter()
+            .any(|row| row == key)
+        {
+            set_visible(self, key, false);
+        }
+    }
+
+    pub(super) fn move_mailbox(&self, key: &str, step: isize) {
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        let settings = self.settings();
+        let folders = app.plugins_with(|registry| registry.contributions(&settings).folders);
+        let mut layout = settings.sidebar;
+        let known = sections::mailboxes(&layout, &folders, sections::is_norvi())
+            .iter()
+            .map(sections::MailboxEntry::key)
+            .collect::<Vec<_>>();
+        let visible = self.sidebar.visible_mailbox_keys();
+        let rows = known
+            .iter()
+            .filter(|key| visible.contains(key) && layout.visible(key, true))
+            .cloned()
+            .collect();
+        if layout.move_mailbox(key, step, &known, rows) {
+            save(self, layout);
+        }
+    }
+
     pub(super) fn customize_mailboxes(self: &Rc<Self>) {
         self.mailbox_customization().present(Some(&self.window));
     }
@@ -251,7 +284,12 @@ impl MainWindow {
             .iter()
             .map(|(email, name)| (email.clone(), name.clone()))
             .collect();
-        let choices = mailbox_choices(&data, &settings.smart_mailboxes, &vips);
+        let plugin_folders = self
+            .app
+            .upgrade()
+            .map(|app| app.plugins_with(|registry| registry.contributions(&settings).folders))
+            .unwrap_or_default();
+        let choices = mailbox_choices(&data, &settings.smart_mailboxes, &vips, &plugin_folders);
         let stack = gtk::Stack::new();
         stack.set_vexpand(true);
         let section = |title: String, key: &'static str| {
@@ -315,8 +353,10 @@ impl MainWindow {
             columns.append(&column);
         }
         favorite_page.append(&columns);
+        let norvi = sections::is_norvi();
         let favorites: Vec<_> = choices
             .iter()
+            .filter(|choice| !norvi || choice.key != "all:inbox")
             .map(|choice| {
                 let row = crate::ui::plain_row().build();
                 row.set_title(&choice.name);
@@ -390,7 +430,7 @@ impl MainWindow {
                 let Some(mut layout) = editor.layout() else {
                     return;
                 };
-                let mut favorites = layout.favorites();
+                let mut favorites = sections::favorites(&layout, sections::is_norvi());
                 if !favorites.iter().any(|favorite| favorite.key == key) {
                     favorites.push(FavoriteMailbox {
                         key: key.clone(),
@@ -440,7 +480,7 @@ impl MainWindow {
                 let Some(mut layout) = editor.layout() else {
                     return false;
                 };
-                let mut favorites = layout.favorites();
+                let mut favorites = sections::favorites(&layout, sections::is_norvi());
                 if !place_favorite(
                     &mut favorites,
                     &moved,
@@ -464,7 +504,7 @@ impl MainWindow {
                 let Some(mut layout) = editor.layout() else {
                     return;
                 };
-                let mut favorites = layout.favorites();
+                let mut favorites = sections::favorites(&layout, sections::is_norvi());
                 favorites.retain(|favorite| favorite.key != key);
 
                 layout.favorites = Some(favorites);
@@ -480,7 +520,7 @@ impl MainWindow {
                 let Some(mut layout) = editor.layout() else {
                     return;
                 };
-                let mut favorites = layout.favorites();
+                let mut favorites = sections::favorites(&layout, sections::is_norvi());
                 if let Some(favorite) = favorites.iter_mut().find(|favorite| favorite.key == key) {
                     favorite.name = entry.text().trim().to_string();
                     layout.favorites = Some(favorites);
@@ -497,7 +537,7 @@ impl MainWindow {
                     let Some(mut layout) = editor.layout() else {
                         return;
                     };
-                    let mut favorites = layout.favorites();
+                    let mut favorites = sections::favorites(&layout, sections::is_norvi());
                     let visible: Vec<&str> = editor
                         .favorites
                         .iter()
@@ -514,82 +554,57 @@ impl MainWindow {
             }
         }
         let (_, mailbox_list) = section(gettext("Mailboxes"), "section:mailboxes");
-        let mut places: Vec<Place> = [
-            Place::Unified(Standard::Inbox),
-            Place::Unified(Standard::Flagged),
-            Place::FollowUp,
-        ]
-        .into_iter()
-        .chain(LAYOUT[1].1.iter().copied())
-        .collect();
-        places.sort_by_key(|place| {
-            settings
-                .sidebar
-                .mailboxes
+        if norvi {
+            stack.set_visible_child_name("section:mailboxes");
+        }
+        let entries = sections::mailboxes(&settings.sidebar, &plugin_folders, norvi)
+            .into_iter()
+            .filter_map(|entry| {
+                let key = entry.key();
+                let choice = choices.iter().find(|choice| choice.key == key)?;
+                Some((entry, choice))
+            })
+            .collect::<Vec<_>>();
+        let all_keys = Rc::new(
+            entries
                 .iter()
-                .position(|key| key == &place.key())
-        });
-        for place in places.iter().copied() {
-            let key = place.key();
-            let Some(choice) = choices.iter().find(|choice| choice.key == key) else {
-                continue;
-            };
+                .map(|(_, choice)| choice.key.clone())
+                .collect::<Vec<_>>(),
+        );
+        for (entry, choice) in entries {
+            let key = &choice.key;
             let (row, check, up, down) = row(&choice.name);
-            let default = !matches!(
-                place,
-                Place::Unified(Standard::Inbox | Standard::Flagged) | Place::FollowUp
-            );
-            check.set_active(settings.sidebar.visible(&key, default));
+            check.set_active(settings.sidebar.visible(key, entry.shown_by_default(norvi)));
             mailbox_list.append(&row);
             let weak = Rc::downgrade(self);
+            let visibility_key = key.clone();
             check.connect_toggled(move |check| {
                 if let Some(win) = weak.upgrade() {
-                    let mut layout = win.settings().sidebar;
-                    layout.hidden.retain(|item| item != &key);
-                    layout.shown.retain(|item| item != &key);
-                    let target = if check.is_active() {
-                        &mut layout.shown
-                    } else {
-                        &mut layout.hidden
-                    };
-                    target.push(key.clone());
-                    save(&win, layout);
+                    set_visible(&win, &visibility_key, check.is_active());
                 }
             });
             for (button, step) in [(&up, -1isize), (&down, 1)] {
                 let weak = Rc::downgrade(self);
                 let list = mailbox_list.downgrade();
                 let row = row.downgrade();
-                let defaults: Vec<String> = places.iter().map(|place| place.key()).collect();
+                let key = key.clone();
+                let all_keys = Rc::clone(&all_keys);
                 button.connect_clicked(move |_| {
                     let (Some(win), Some(list), Some(row)) =
                         (weak.upgrade(), list.upgrade(), row.upgrade())
                     else {
                         return;
                     };
-                    let Some(next) = (row.index() as usize).checked_add_signed(step) else {
-                        return;
-                    };
-                    if next >= defaults.len() {
-                        return;
-                    }
                     let mut layout = win.settings().sidebar;
-                    let mut ordered: Vec<String> = layout
-                        .mailboxes
-                        .into_iter()
-                        .filter(|key| defaults.contains(key))
-                        .collect();
-                    for key in &defaults {
-                        if !ordered.contains(key) {
-                            ordered.push(key.clone());
-                        }
+                    let mut ordered = all_keys.as_ref().clone();
+                    ordered
+                        .sort_by_key(|key| layout.mailboxes.iter().position(|saved| saved == key));
+                    if layout.move_mailbox(&key, step, &all_keys, ordered) {
+                        let to = row.index() + step as i32;
+                        list.remove(&row);
+                        list.insert(&row, to);
+                        save(&win, layout);
                     }
-                    let index = row.index() as usize;
-                    ordered.swap(index, next);
-                    layout.mailboxes = ordered;
-                    list.remove(&row);
-                    list.insert(&row, next as i32);
-                    save(&win, layout);
                 });
             }
         }
@@ -893,6 +908,7 @@ pub(crate) async fn check_released() {
     app.reload_accounts().await.unwrap();
     app.change_settings(Change::SaveSmartMailbox(Box::new(
         mailrs_domain::SmartMailbox {
+            folder: None,
             trash_sent_without_asking: false,
             id: "lifetime".into(),
             name: "Unread".into(),

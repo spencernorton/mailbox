@@ -2,8 +2,9 @@
 //! writes such a word calls through here, so there is one text domain and
 //! one way to put a value into a sentence.
 //!
-//! `gettext`, `ngettext` and `pgettext` come straight from the C library
-//! the desktop already uses. `pgettext` takes a context for an English word
+//! `gettext`, `ngettext` and `pgettext` look up the C library the desktop
+//! already uses, then put a downstream build's own name where a sentence
+//! says Penguin Mail ([`crate::brand`]). `pgettext` takes a context for an English word
 //! that other languages split in two, such as "Archive" the button and
 //! "Archive" the mailbox. A string with a value in it goes through [`fill`] rather
 //! than `format!`, because a translator has to be able to move the value
@@ -13,10 +14,27 @@
 use std::cell::Cell;
 
 use chrono::Locale;
-pub use gettextrs::{gettext, ngettext, pgettext};
+
+use crate::brand;
 
 /// The text domain, which is also the name of the `.mo` files.
 pub const DOMAIN: &str = "penguin-mail";
+
+/// The translation of `msgid`, in the build's own name.
+pub fn gettext<T: Into<String>>(msgid: T) -> String {
+    brand::renamed(gettextrs::gettext(msgid))
+}
+
+/// The translation of `msgid` or `msgid_plural`, as `n` asks, in the
+/// build's own name.
+pub fn ngettext<T: Into<String>, S: Into<String>>(msgid: T, msgid_plural: S, n: u32) -> String {
+    brand::renamed(gettextrs::ngettext(msgid, msgid_plural, n))
+}
+
+/// The translation of `msgid` in `msgctxt`, in the build's own name.
+pub fn pgettext<T: Into<String>, U: Into<String>>(msgctxt: T, msgid: U) -> String {
+    brand::renamed(gettextrs::pgettext(msgctxt, msgid))
+}
 
 /// `text` with every `{name}` replaced by the value given for that name.
 ///

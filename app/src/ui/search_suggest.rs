@@ -5,8 +5,11 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gdk, glib, pango};
+use mailrs_domain::translate::{fill, gettext};
 
-use super::autocomplete::Contacts;
+use super::autocomplete::{
+    Contacts, Lookup, PendingLookup, address_key, address_menu, menu_has_focus,
+};
 use crate::search::{Suggestion, suggestions};
 
 struct Suggest {
@@ -14,6 +17,8 @@ struct Suggest {
     popover: gtk::Popover,
     list: gtk::ListBox,
     contacts: Contacts,
+    lookup: Lookup,
+    pending: PendingLookup,
     labels: Box<dyn Fn() -> Vec<String>>,
     shown: RefCell<Vec<Suggestion>>,
     /// Set once the arrows moved into the list, so Enter picks a row
@@ -27,18 +32,19 @@ struct Suggest {
 pub fn attach(
     entry: &gtk::SearchEntry,
     contacts: Contacts,
+    lookup: Lookup,
     labels: impl Fn() -> Vec<String> + 'static,
 ) {
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
         .css_classes(["navigation-sidebar"])
-        .can_focus(false)
+        .focusable(false)
         .build();
     let popover = gtk::Popover::builder()
         .child(&list)
         .autohide(false)
         .has_arrow(false)
-        .can_focus(false)
+        .focusable(false)
         .position(gtk::PositionType::Bottom)
         .halign(gtk::Align::Start)
         .build();
@@ -48,6 +54,8 @@ pub fn attach(
         popover,
         list,
         contacts,
+        lookup,
+        pending: PendingLookup::default(),
         labels: Box::new(labels),
         shown: RefCell::new(Vec::new()),
         chosen: Cell::new(false),
@@ -55,7 +63,7 @@ pub fn attach(
     });
 
     let weak = Rc::downgrade(&suggest);
-    entry.connect_search_changed(move |_| {
+    entry.connect_changed(move |_| {
         if let Some(s) = weak.upgrade() {
             s.update();
         }
@@ -69,12 +77,24 @@ pub fn attach(
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let weak = Rc::downgrade(&suggest);
-    keys.connect_key_pressed(move |_, key, _, _| {
+    keys.connect_key_pressed(move |_, key, _, modifiers| {
         let Some(s) = weak.upgrade() else {
             return glib::Propagation::Proceed;
         };
         if !s.popover.is_visible() {
+            if matches!(
+                key,
+                gdk::Key::Escape | gdk::Key::Return | gdk::Key::KP_Enter
+            ) {
+                s.pending.cancel();
+            }
             return glib::Propagation::Proceed;
+        }
+        if menu_has_focus(&s.list) {
+            return glib::Propagation::Proceed;
+        }
+        if address_key(&s.list, key, modifiers) {
+            return glib::Propagation::Stop;
         }
         match key {
             gdk::Key::Down => s.step(1),
@@ -84,10 +104,10 @@ pub fn attach(
                 s.pick(index);
             }
             gdk::Key::Return | gdk::Key::KP_Enter => {
-                s.popover.popdown();
+                s.dismiss();
                 return glib::Propagation::Proceed;
             }
-            gdk::Key::Escape => s.popover.popdown(),
+            gdk::Key::Escape => s.dismiss(),
             _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop
@@ -104,46 +124,60 @@ pub fn attach(
                     .state_flags()
                     .contains(gtk::StateFlags::FOCUS_WITHIN)
             {
-                s.popover.popdown();
+                s.dismiss();
             }
         });
     });
     entry.add_controller(focus);
     let keep = Rc::clone(&suggest);
-    entry.connect_destroy(move |_| keep.popover.unparent());
+    entry.connect_destroy(move |_| {
+        keep.pending.cancel();
+        keep.popover.unparent();
+    });
 }
 
 impl Suggest {
-    fn update(&self) {
-        if self.picking.get()
-            || !self
-                .entry
-                .state_flags()
-                .contains(gtk::StateFlags::FOCUS_WITHIN)
-        {
+    fn focused(&self) -> bool {
+        self.entry
+            .state_flags()
+            .contains(gtk::StateFlags::FOCUS_WITHIN)
+    }
+
+    fn dismiss(&self) {
+        self.pending.cancel();
+        self.popover.popdown();
+    }
+
+    fn update(self: &Rc<Self>) {
+        self.pending.cancel();
+        if self.picking.get() || !self.focused() {
             return self.popover.popdown();
         }
+        let text = self.entry.text();
         let contacts = Rc::clone(&self.contacts.borrow());
-        let found = suggestions(&self.entry.text(), &contacts, &(self.labels)());
+        let found = suggestions(&text, &contacts, &(self.labels)());
         if found.is_empty() {
             return self.popover.popdown();
         }
+        if !found.iter().any(|s| s.address.is_some()) {
+            let weak = Rc::downgrade(self);
+            self.pending.start(&self.lookup, &text, move |found| {
+                if let Some(s) = weak.upgrade()
+                    && s.focused()
+                    && !s.chosen.get()
+                    && !found.is_empty()
+                {
+                    s.show(suggestions(&s.entry.text(), &found, &(s.labels)()));
+                }
+            });
+        }
+        self.show(found);
+    }
+
+    fn show(&self, found: Vec<Suggestion>) {
         self.list.remove_all();
         for suggestion in &found {
-            self.list.append(
-                &gtk::ListBoxRow::builder()
-                    .child(
-                        &gtk::Label::builder()
-                            .label(&suggestion.label)
-                            .xalign(0.0)
-                            .ellipsize(pango::EllipsizeMode::End)
-                            .margin_top(4)
-                            .margin_bottom(4)
-                            .build(),
-                    )
-                    .can_focus(false)
-                    .build(),
-            );
+            self.list.append(&row(suggestion));
         }
         self.list.unselect_all();
         self.chosen.set(false);
@@ -168,11 +202,54 @@ impl Suggest {
         let Some(suggestion) = self.shown.borrow().get(index).cloned() else {
             return;
         };
-        self.popover.popdown();
+        self.dismiss();
         self.picking.set(true);
         self.entry.set_text(&suggestion.query);
         self.entry.set_position(-1);
         self.picking.set(false);
         self.entry.emit_by_name::<()>("activate", &[]);
     }
+}
+
+fn row(suggestion: &Suggestion) -> gtk::ListBoxRow {
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(2)
+        .margin_top(4)
+        .margin_bottom(4)
+        .build();
+    let title = gtk::Label::builder()
+        .label(&suggestion.label)
+        .xalign(0.0)
+        .ellipsize(pango::EllipsizeMode::End)
+        .build();
+    content.append(&title);
+    let row = gtk::ListBoxRow::builder()
+        .child(&content)
+        .focusable(false)
+        .build();
+    if let Some(email) = &suggestion.address {
+        address_menu(&row, email);
+        title.add_css_class("heading");
+        if email != &suggestion.label {
+            content.append(
+                &gtk::Label::builder()
+                    .label(email)
+                    .xalign(0.0)
+                    .ellipsize(pango::EllipsizeMode::End)
+                    .css_classes(["dim-label", "caption"])
+                    .build(),
+            );
+            super::name(
+                &row,
+                &fill(
+                    &gettext("{name}, {address}"),
+                    &[("name", &suggestion.label), ("address", email)],
+                ),
+            );
+            return row;
+        }
+    }
+    super::name(&row, &suggestion.label);
+    row
 }

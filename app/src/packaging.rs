@@ -1,9 +1,9 @@
 //! The kind of package this binary was built for, chosen at build time with
 //! a cargo feature: `packaging-rpm`, `packaging-debian`, `packaging-arch`,
-//! `packaging-flatpak`, `packaging-snap`, `packaging-nix` or
-//! `packaging-appimage`, and none for the Ubuntu .deb, the tarball and a
-//! build from source. It decides who installs new versions and whether skill
-//! scripts can run.
+//! `packaging-flatpak`, `packaging-snap`, `packaging-nix`,
+//! `packaging-appimage` or `packaging-norvi`, and none for the Ubuntu .deb,
+//! the tarball and a build from source. It decides who installs new versions
+//! and whether skill scripts can run.
 
 use mailrs_domain::translate::gettext;
 
@@ -45,8 +45,30 @@ compile_error!("the AppImage package currently requires x86_64 Linux");
     all(feature = "packaging-nix", feature = "packaging-arch"),
     all(feature = "packaging-nix", feature = "packaging-flatpak"),
     all(feature = "packaging-nix", feature = "packaging-snap"),
+    all(
+        feature = "packaging-norvi",
+        any(
+            feature = "packaging-rpm",
+            feature = "packaging-debian",
+            feature = "packaging-arch",
+            feature = "packaging-nix",
+            feature = "packaging-flatpak",
+            feature = "packaging-snap",
+            feature = "packaging-appimage"
+        )
+    ),
 ))]
 compile_error!("a build is for one kind of package; pick one packaging-* feature");
+
+/// The NorviTech OS build's name and lettering. `scripts/norvi-wordmark.py`
+/// draws the lettering, and `debian/rules` gives the launcher and the
+/// software centre the same name.
+#[cfg(feature = "packaging-norvi")]
+pub const NORVI_BRAND: mailrs_domain::brand::Brand = mailrs_domain::brand::Brand {
+    name: "Mailbox",
+    wordmark: include_str!("../data/norvi/wordmark.svg"),
+    forms: include_str!("../data/norvi/name-forms.tsv"),
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Packaging {
@@ -61,6 +83,8 @@ pub enum Packaging {
     Snap,
     Nix,
     AppImage,
+    /// Mailbox, NorviTech's .deb: `com.norvitech.Mailbox`, updated by APT.
+    Norvi,
 }
 
 /// Who installs new versions of a package that does not update itself.
@@ -74,6 +98,8 @@ pub enum UpdatedBy {
     SnapStore,
     Nix,
     AppImage,
+    /// The NorviTech APT repository.
+    Apt,
 }
 
 pub const BUILT_FOR: Packaging = if cfg!(feature = "packaging-rpm") {
@@ -90,6 +116,8 @@ pub const BUILT_FOR: Packaging = if cfg!(feature = "packaging-rpm") {
     Packaging::Nix
 } else if cfg!(feature = "packaging-appimage") {
     Packaging::AppImage
+} else if cfg!(feature = "packaging-norvi") {
+    Packaging::Norvi
 } else {
     Packaging::Native
 };
@@ -113,6 +141,7 @@ impl Packaging {
             Packaging::Snap => (Some(UpdatedBy::SnapStore), Some("Snap")),
             Packaging::Nix => (Some(UpdatedBy::Nix), None),
             Packaging::AppImage => (Some(UpdatedBy::AppImage), None),
+            Packaging::Norvi => (Some(UpdatedBy::Apt), None),
         };
         Traits {
             updated_by,
@@ -151,6 +180,7 @@ impl UpdatedBy {
             UpdatedBy::SnapStore => gettext("Updates come from the Snap Store"),
             UpdatedBy::Nix => gettext("Updates come from Nix"),
             UpdatedBy::AppImage => gettext("Download a new AppImage to update"),
+            UpdatedBy::Apt => gettext("Updates come from APT"),
         }
     }
 }
@@ -158,6 +188,79 @@ impl UpdatedBy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "packaging-norvi")]
+    #[test]
+    fn the_norvi_lettering_is_one_outlined_wordmark() {
+        let svg = NORVI_BRAND.wordmark;
+        assert!(
+            svg.starts_with("<svg class=\"wordmark\" viewBox=\""),
+            "the sign-in page styles it by class and sizes it by viewBox: {svg}"
+        );
+        assert_eq!(svg.matches("<path d=\"M").count(), 1, "{svg}");
+        assert!(!svg.contains("<text"), "no font needed: {svg}");
+        assert!(!svg.contains("width="), "the page sizes it: {svg}");
+    }
+
+    /// Every ending a catalogue puts on the name, in the languages where
+    /// the ending follows the name's sound, has a Mailbox form in
+    /// name-forms.tsv. A sync that brings a new one fails here rather
+    /// than showing "Mailbox'e" in Turkish.
+    #[cfg(feature = "packaging-norvi")]
+    #[test]
+    fn every_inflected_mention_has_a_mailbox_form() {
+        use mailrs_domain::brand::{forms, UPSTREAM_NAME};
+        let known: Vec<&str> = forms(NORVI_BRAND.forms).map(|(from, _)| from).collect();
+        for (po, attached) in [
+            ("tr.po", &['\'', '’'][..]),
+            ("ko_KR.po", &['이', '은', '을', '과', '가', '는', '를', '와'][..]),
+            ("de.po", &['s'][..]),
+        ] {
+            let path = format!("{}/../po/{po}", env!("CARGO_MANIFEST_DIR"));
+            let text = std::fs::read_to_string(&path).expect("the catalogue");
+            for translated in msgstrs(&text) {
+                let mut rest = translated.as_str();
+                while let Some(at) = rest.find(UPSTREAM_NAME) {
+                    let after = &rest[at + UPSTREAM_NAME.len()..];
+                    if after.starts_with(attached) {
+                        let ending: String = after
+                            .char_indices()
+                            .take_while(|&(i, c)| i == 0 || c.is_alphanumeric())
+                            .map(|(_, c)| c)
+                            .collect();
+                        let form = format!("{UPSTREAM_NAME}{ending}");
+                        assert!(
+                            known.contains(&form.as_str()),
+                            "{po}: {form:?} needs a line in name-forms.tsv: {translated}"
+                        );
+                    }
+                    rest = after;
+                }
+            }
+        }
+    }
+
+    /// The translated strings of a catalogue, each msgstr's lines joined.
+    #[cfg(feature = "packaging-norvi")]
+    fn msgstrs(po: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut current: Option<String> = None;
+        for line in po.lines() {
+            let quoted = |l: &str| l.find('"').map(|i| l[i + 1..l.len() - 1].to_string());
+            if line.starts_with("msgstr") {
+                out.extend(current.take());
+                current = quoted(line);
+            } else if line.starts_with('"') {
+                if let (Some(text), Some(more)) = (current.as_mut(), quoted(line)) {
+                    text.push_str(&more);
+                }
+            } else {
+                out.extend(current.take());
+            }
+        }
+        out.extend(current);
+        out
+    }
 
     #[test]
     fn the_rpm_arch_and_store_packages_leave_updates_to_someone_else() {
@@ -197,9 +300,20 @@ mod tests {
             feature = "packaging-flatpak",
             feature = "packaging-snap",
             feature = "packaging-nix",
-            feature = "packaging-appimage"
+            feature = "packaging-appimage",
+            feature = "packaging-norvi"
         )) {
             assert_eq!(BUILT_FOR, Packaging::Native);
+        }
+    }
+
+    #[test]
+    fn the_norvi_package_leaves_updates_to_apt() {
+        assert_eq!(Packaging::Norvi.updated_by(), Some(UpdatedBy::Apt));
+        assert!(Packaging::Norvi.runs_skills());
+        assert_eq!(UpdatedBy::Apt.line(), "Updates come from APT");
+        if cfg!(feature = "packaging-norvi") {
+            assert_eq!(BUILT_FOR, Packaging::Norvi);
         }
     }
 

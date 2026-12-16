@@ -62,6 +62,7 @@ impl MainWindow {
             view.set_filter(filter);
         }
         view.set_zoom(self.settings_with(|s| s.text_size.zoom()));
+        view.set_mail_colors(self.settings_with(|s| s.mail_colors));
         view.set_toolbar(self.settings_with(|s| s.toolbar.clone()).as_deref());
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&view.page));
@@ -84,6 +85,7 @@ impl MainWindow {
             actions,
             toasts,
         });
+        view.set_plugin_actions(&self.plugin_contributions().actions);
         // Counted among the open windows, so the process stays in the
         // foreground for this one after the main window closes.
         if let Some(app) = self.app.upgrade() {

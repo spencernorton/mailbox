@@ -4,13 +4,14 @@
 //! `EventBlock` rather than `EventCard` because `EventCard` already
 //! names the invitation card a message shows (`CONTEXT.md`).
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene, gsk, pango};
-use mailrs_domain::calendar::{Event, Occurrence};
+use mailrs_domain::calendar::{Event, Occurrence, Status};
 use mailrs_domain::invitation::Answer;
 use mailrs_domain::translate::{fill, gettext};
 use mailrs_domain::{AccountId, EpochMillis};
@@ -46,6 +47,22 @@ pub fn key_of(o: &Occurrence) -> EventKey {
     (o.account_id, o.event.calendar.clone(), o.event.id.clone())
 }
 
+/// The double-click time (ms) and distance (px) from GTK's settings.
+pub(super) fn double_click_limits() -> (i64, f64) {
+    let settings = gtk::Settings::default();
+    let time = settings
+        .as_ref()
+        .map_or(400, |s| s.gtk_double_click_time().max(0)) as i64;
+    let distance = settings
+        .as_ref()
+        .map_or(5, |s| s.gtk_double_click_distance().max(0)) as f64;
+    (time, distance)
+}
+
+/// Callback invoked when the user opens an event's context menu via
+/// right-click, touch long-press, Menu, or Shift+F10.
+pub(super) type OnMenu = Rc<dyn Fn(&gtk::Widget, Option<(f64, f64)>)>;
+
 pub struct EventBlock {
     pub widget: gtk::Button,
     title: TitleRow,
@@ -58,7 +75,12 @@ impl EventBlock {
     /// occurrence's own length. `day` is the day a view of several days
     /// shows the block under, which its spoken name then says. `on_edit`
     /// runs on a double click or Enter, which opens the editor over the
-    /// popover a single click or Space still opens.
+    /// popover a single click or Space still opens. `on_menu` runs on a
+    /// right-click, touch long-press, Menu, or Shift+F10.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each describes the occurrence, its layout slot, or a distinct interaction"
+    )]
     pub fn new(
         o: &Occurrence,
         calendar_colour: &str,
@@ -67,6 +89,7 @@ impl EventBlock {
         day: Option<NaiveDate>,
         zone: &chrono::Local,
         on_edit: Rc<dyn Fn()>,
+        on_menu: OnMenu,
     ) -> EventBlock {
         let event = &o.event;
         let colour = event.color.as_deref().unwrap_or(calendar_colour);
@@ -85,6 +108,11 @@ impl EventBlock {
         let look = kinds::look(&event.kind);
         if let Some(class) = look.css_class() {
             button.add_css_class(class);
+        }
+        if !event.busy {
+            button.add_css_class("calendar-free");
+        } else if event.status == Status::Tentative {
+            button.add_css_class("calendar-tentative");
         }
 
         let bar = gtk::Box::builder().css_classes(["bar"]).build();
@@ -164,31 +192,81 @@ impl EventBlock {
         button.set_tooltip_text(Some(&name));
 
         // Capture phase, so this sees the second press before the
-        // button's own click gesture does, and claims it. The release
-        // still fires the button's own `clicked` a second time, so the
-        // calendar view refuses to open the popover while the editor
-        // this gesture opens is on its way or on screen.
+        // button's own click gesture does, and claims it. Because
+        // `GtkButton`'s bubble-phase gesture claims the first press and
+        // denies this controller (resetting GTK's own `n_press` to 0),
+        // `DoubleClick` tracks consecutive primary presses directly.
+        let clicks = Rc::new(RefCell::new(drag::DoubleClick::default()));
         let double = gtk::GestureClick::builder()
             .button(gdk::BUTTON_PRIMARY)
             .propagation_phase(gtk::PropagationPhase::Capture)
             .build();
         let on_double = Rc::clone(&on_edit);
-        double.connect_pressed(move |gesture, n_press, _, _| {
-            if drag::opens_editor(n_press) {
+        let double_button = button.clone();
+        double.connect_pressed(move |gesture, n_press, x, y| {
+            if !double_button.can_target() {
+                return;
+            }
+            let (max_time, max_distance) = double_click_limits();
+            let now = glib::monotonic_time() / 1_000;
+            if clicks
+                .borrow_mut()
+                .press(n_press, now, x, y, max_time, max_distance)
+            {
                 gesture.set_state(gtk::EventSequenceState::Claimed);
                 on_double();
             }
         });
         button.add_controller(double);
 
+        // Right-click and touch long-press open the event context menu.
+        // Claiming the sequence keeps the enclosing grid or month view
+        // from opening its empty-slot menu on the same press.
+        let right_click = gtk::GestureClick::builder()
+            .button(gdk::BUTTON_SECONDARY)
+            .build();
+        let menu_click = Rc::clone(&on_menu);
+        let menu_button = button.clone();
+        right_click.connect_pressed(move |gesture, _, x, y| {
+            if !menu_button.can_target() {
+                return;
+            }
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            menu_click(menu_button.upcast_ref(), Some((x, y)));
+        });
+        button.add_controller(right_click);
+
+        let long_press = gtk::GestureLongPress::builder().touch_only(true).build();
+        let menu_press = Rc::clone(&on_menu);
+        let menu_button = button.clone();
+        long_press.connect_pressed(move |gesture, x, y| {
+            if !menu_button.can_target() {
+                return;
+            }
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            menu_press(menu_button.upcast_ref(), Some((x, y)));
+        });
+        button.add_controller(long_press);
+
         // GTK activates a button on Enter from its own key binding, in
         // the bubble phase, so a capture-phase controller is what sees
-        // Enter first; Space still falls through to activate the button.
+        // Enter, Menu and Shift+F10 first; Space still falls through to
+        // activate the button.
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let menu_key = Rc::clone(&on_menu);
+        let key_button = button.clone();
         keys.connect_key_pressed(move |_, key, _, modifiers| match key {
             gdk::Key::Return | gdk::Key::KP_Enter if modifiers.is_empty() => {
                 on_edit();
+                glib::Propagation::Stop
+            }
+            gdk::Key::Menu if modifiers.is_empty() => {
+                menu_key(key_button.upcast_ref(), None);
+                glib::Propagation::Stop
+            }
+            gdk::Key::F10 if modifiers.contains(gdk::ModifierType::SHIFT_MASK) => {
+                menu_key(key_button.upcast_ref(), None);
                 glib::Propagation::Stop
             }
             _ => glib::Propagation::Proceed,

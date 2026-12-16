@@ -472,6 +472,13 @@ impl CalendarRun {
         }
     }
 
+    /// Clears remembered initial scroll positions so the next draw scrolls
+    /// back to the current time (e.g. when Today is clicked while already
+    /// viewing the current day or week).
+    pub fn reset_scroll(&self) {
+        self.scrolled.borrow_mut().clear();
+    }
+
     /// The occurrence waiting to open, in the flat shape
     /// [`super::shown::keep`] matches against.
     pub fn pending(&self) -> Option<(AccountId, String, String, EpochMillis)> {
@@ -541,11 +548,8 @@ impl CalendarRun {
         if wanted.on_screen(|e| e.draw_page(page, found)).is_none() {
             return;
         }
-        if hour.is_some() {
-            self.scrolled.borrow_mut().insert(page, range);
-        }
         match hour {
-            Some(hour) => self.scroll(page, hour, opens).await,
+            Some(hour) => self.scroll(page, range, hour, opens).await,
             None => {
                 if let Some(opens) = opens {
                     // The block has no size until the page lays it out,
@@ -580,8 +584,9 @@ impl CalendarRun {
 
     /// The hour a grid page scrolls to after drawing `found`: the hour of
     /// an event about to open, however far the page was scrolled before;
-    /// otherwise its first event's on a range not scrolled for yet. A
-    /// month has no hours.
+    /// otherwise the current time when `range` includes today, or the
+    /// range's first event on another range not scrolled for yet. A month
+    /// has no hours.
     fn scroll_hour(
         &self,
         page: PageId,
@@ -598,7 +603,13 @@ impl CalendarRun {
         match opening {
             Some(hour) => Some(hour),
             None if self.scrolled.borrow().get(&page) != Some(&range) => {
-                Some(first_hour(found, range))
+                let (from, to) = range.span(&chrono::Local);
+                let now = self.desk.now();
+                if now > 0 && now >= from && now < to {
+                    Some(layout::current_hour(now, &chrono::Local))
+                } else {
+                    Some(first_hour(found, range))
+                }
             }
             None => None,
         }
@@ -608,12 +619,26 @@ impl CalendarRun {
     /// `opens`. A later scroll of the same page replaces one still
     /// waiting, such as a hidden page's first scroll that Show in
     /// Calendar's overtakes.
-    async fn scroll(&self, page: PageId, hour: f64, opens: Option<Occurrence>) {
+    async fn scroll(&self, page: PageId, range: Range, hour: f64, opens: Option<Occurrence>) {
         let wanted = self.wanted(self.start(Place::Scroll(page)));
         if wanted.wait(|e| e.laid_out(page)).await.is_none() {
             return;
         }
-        wanted.on_screen(|e| e.scroll_to(page, hour));
+        let hour = if opens.is_none() {
+            let (from, to) = range.span(&chrono::Local);
+            let now = self.desk.now();
+            if now > 0 && now >= from && now < to {
+                layout::current_hour(now, &chrono::Local)
+            } else {
+                hour
+            }
+        } else {
+            hour
+        };
+        if wanted.on_screen(|e| e.scroll_to(page, hour)).is_none() {
+            return;
+        }
+        self.scrolled.borrow_mut().insert(page, range);
         let Some(opens) = opens else { return };
         // The popover measures the block when it opens, so it waits until
         // the grid has laid the block out at its new place.

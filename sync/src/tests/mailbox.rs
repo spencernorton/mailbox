@@ -592,6 +592,7 @@ async fn a_smart_mailbox_asks_gmail_and_says_when_it_has_no_conditions() {
     let h = seeded().await;
     let smart = |conditions| {
         Mailbox::Smart(SmartMailbox {
+            folder: None,
             trash_sent_without_asking: false,
             unread_count: Default::default(),
             id: "s1".into(),
@@ -626,6 +627,7 @@ async fn smart_folders_search_only_the_selected_account_and_cache_its_query() {
     let lists = lists(&h);
     let make = |account: &str, folder: &str| {
         Mailbox::Smart(SmartMailbox {
+            folder: None,
             trash_sent_without_asking: false,
             unread_count: Default::default(),
             id: "scoped".into(),
@@ -719,6 +721,7 @@ async fn smart_folders_keep_each_accounts_selected_mailbox() {
         provider_name: None,
     });
     let smart = Mailbox::Smart(SmartMailbox {
+        folder: None,
         trash_sent_without_asking: false,
         unread_count: Default::default(),
         id: "two-accounts".into(),
@@ -771,6 +774,7 @@ async fn folders_and_smart_mailboxes_send_gmail_the_text_they_sent_before() {
         list(&h, &mailbox, &view()).await;
     }
     let smart = Mailbox::Smart(SmartMailbox {
+        folder: None,
         trash_sent_without_asking: false,
         unread_count: Default::default(),
         id: "s1".into(),
@@ -1252,7 +1256,7 @@ async fn kites() -> Harness {
     let now = now_millis();
     for (id, at, subject) in [
         ("k1", 3000, "Kites for Sunday"),
-        ("k2", 2000, "Bread recipe"),
+        ("k2", 750, "Bread recipe"),
         ("k3", 1000, "Kite repair"),
     ] {
         let mut m = meta(id, id, now - at, &["INBOX"]);
@@ -1283,6 +1287,105 @@ async fn a_search_answers_from_the_store_first_without_asking_gmail() {
         ("Search", "kite")
     );
     assert_eq!(h.fake.usage().calls, before.calls, "Gmail heard nothing");
+}
+
+/// Every passage lands on the same axis, so the bread thread — which the
+/// words miss — is the one close in meaning to any query.
+struct OneAxis;
+
+impl crate::embed::Embedder for OneAxis {
+    fn embed(&self, passages: &[String]) -> Result<Vec<Vec<f32>>, String> {
+        Ok(passages
+            .iter()
+            .map(|_| {
+                let mut v = vec![0.0; mailrs_store::embeddings::DIM];
+                v[7] = 1.0;
+                v
+            })
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn a_search_by_meaning_adds_what_the_words_missed() {
+    let h = kites().await;
+    let mut axis = vec![0.0; mailrs_store::embeddings::DIM];
+    axis[7] = 1.0;
+    h.db.write(move |c| mailrs_store::embeddings::put(c, h.account_id, "k2", &[axis]))
+        .await
+        .unwrap();
+    let lists = lists(&h);
+    lists.set_embedder(Some(Arc::new(OneAxis)));
+    let found = lists
+        .stored_search("kite repair", None, &scope(&h), &view())
+        .await
+        .expect("the store answers");
+    // Both words first, then one of them, then the meaning the words miss.
+    assert_eq!(ids(&found), ["k3", "k1", "k2"]);
+    let mailbox = Mailbox::Search {
+        query: "kite repair".into(),
+        account_id: None,
+    };
+    let found = lists
+        .list(&mailbox, &scope(&h), &view(), Loaded::nothing())
+        .await
+        .unwrap();
+    assert_eq!(ids(&found), ["k3", "k1", "k2"]);
+    assert!(!found.more);
+}
+
+#[tokio::test]
+async fn a_name_search_puts_participants_first_and_operators_stay_literal() {
+    let h = harness().await;
+    let now = now_millis();
+    let abby = mailrs_domain::Address {
+        name: Some("Abby Example".into()),
+        email: "abby@example.test".into(),
+    };
+    let mut from = meta("from", "from", now - 4000, &["INBOX"]);
+    from.from = Some(abby.clone());
+    let mut to = meta("to", "to", now - 3000, &["SENT"]);
+    to.to = vec![abby.clone()];
+    let mut cc = meta("cc", "cc", now - 2000, &["INBOX"]);
+    cc.cc = vec![abby];
+    let mut mention = meta("mention", "mention", now - 1000, &["INBOX"]);
+    mention.subject = "Meeting with Abby later".into();
+    let unrelated = meta("unrelated", "unrelated", now, &["INBOX"]);
+    for message in [from, to, cc, mention, unrelated] {
+        h.fake.seed(message);
+    }
+    h.bootstrap_all().await;
+    h.fake.with(|state| state.page_size = 50);
+    let mut axis = vec![0.0; mailrs_store::embeddings::DIM];
+    axis[7] = 1.0;
+    h.db.write(move |c| mailrs_store::embeddings::put(c, h.account_id, "unrelated", &[axis]))
+        .await
+        .unwrap();
+    let lists = lists(&h);
+    lists.set_embedder(Some(Arc::new(OneAxis)));
+    for (query, expected) in [
+        ("Abby", &["cc", "to", "from", "mention"][..]),
+        ("from:abby@example.test", &["from"]),
+        ("subject:Meeting", &["mention"]),
+        ("from:abby@example.test subject:neverword", &[]),
+        ("\"novel flower\"", &[]),
+    ] {
+        let scope = scope(&h);
+        let found = lists
+            .stored_search(query, None, &scope, &view())
+            .await
+            .unwrap();
+        assert_eq!(ids(&found), expected, "stored {query}");
+        let search = Mailbox::Search {
+            query: query.into(),
+            account_id: None,
+        };
+        let found = lists
+            .list(&search, &scope, &view(), Loaded::nothing())
+            .await
+            .unwrap();
+        assert_eq!(ids(&found), expected, "finished {query}");
+    }
 }
 
 #[tokio::test]
@@ -2267,4 +2370,493 @@ async fn newly_scheduled_gmail_files_match_before_history_sync() {
         );
         assert!(!failed.notices.is_empty(), "a metadata failure is visible");
     }
+}
+
+#[tokio::test]
+async fn a_shared_mailbox_shows_in_all_inboxes() {
+    use mailrs_domain::{Address, MailboxKind, Memberships, RemoteMailbox, Role};
+    use mailrs_store::{accounts, mailboxes, messages};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = mailrs_store::Db::open(&dir.path().join("mail.db")).unwrap();
+    let now = now_millis();
+    let (owner, shared) = db
+        .write(|c| {
+            let owner =
+                accounts::insert_microsoft_account(c, "owner@contoso.com", "Microsoft 365", 0)?
+                    .expect("owner is new");
+            let shared = accounts::insert_shared_microsoft(c, owner, "sales@contoso.com", 0)?
+                .expect("shared mailbox is new");
+            for (account, folder) in [(owner, "inbox-owner"), (shared, "inbox-shared")] {
+                mailboxes::upsert(
+                    c,
+                    account,
+                    &RemoteMailbox {
+                        id: folder.into(),
+                        name: "Inbox".into(),
+                        kind: MailboxKind::System,
+                        role: Some(Role::Inbox),
+                        color: None,
+                        hidden: false,
+                    },
+                )?;
+            }
+            Ok((owner, shared))
+        })
+        .await
+        .unwrap();
+    let meta = |account_id, id: &str, thread: &str, date, folder: &str, read: bool| {
+        mailrs_domain::MessageMeta {
+            account_id,
+            id: id.into(),
+            thread_id: thread.into(),
+            rfc822_msgid: Some(format!("<{id}@example.com>")),
+            from: Some(Address {
+                name: Some("Ann".into()),
+                email: "ann@example.com".into(),
+            }),
+            to: vec![],
+            cc: vec![],
+            subject: format!("Subject {id}"),
+            date,
+            snippet: format!("snippet {id}"),
+            size: 100,
+            has_attachments: false,
+            held: Memberships {
+                mailboxes: vec![folder.into()],
+                keywords: if read {
+                    vec![mailrs_domain::mailbox::keyword::SEEN.into()]
+                } else {
+                    vec![]
+                },
+                categories: vec![],
+            },
+            roles: vec![],
+            list_unsubscribe: None,
+            one_click: false,
+        }
+    };
+    db.write(move |c| {
+        messages::apply(
+            c,
+            owner,
+            &[messages::Change::Upsert {
+                meta: Box::new(meta(owner, "o1", "to1", now - 2000, "inbox-owner", false)),
+                generation: 1,
+            }],
+        )?;
+        messages::apply(
+            c,
+            shared,
+            &[messages::Change::Upsert {
+                meta: Box::new(meta(shared, "s1", "ts1", now - 1000, "inbox-shared", false)),
+                generation: 1,
+            }],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let lists = Mailboxes::new(Arc::new(Connected(HashMap::new())), db.clone());
+    let all = db.read(accounts::list_accounts).await.unwrap();
+    // The shared mailbox is a mail account, so All Inboxes may read it.
+    assert_eq!(
+        mailrs_domain::mail_accounts(&all)
+            .iter()
+            .map(|a| a.id)
+            .collect::<Vec<_>>(),
+        [owner, shared]
+    );
+    let scope = Scope::of_mail_accounts(&all);
+    let unified = Mailbox::Unified(Standard::Inbox);
+    let listing = lists
+        .list(&unified, &scope, &view(), Loaded::nothing())
+        .await
+        .unwrap();
+    assert_eq!(listing.title, "All Inboxes");
+    assert_eq!(ids(&listing), ["ts1", "to1"], "newest first, both accounts");
+    assert_eq!(listing.unread, 2);
+    assert_eq!(
+        listing
+            .rows
+            .iter()
+            .map(|r| r.account_id)
+            .collect::<Vec<_>>(),
+        [shared, owner]
+    );
+
+    let sidebar = [
+        unified.clone(),
+        Mailbox::Standard {
+            account_id: owner,
+            which: Standard::Inbox,
+        },
+        Mailbox::Standard {
+            account_id: shared,
+            which: Standard::Inbox,
+        },
+    ];
+    let counted = lists.counts(&sidebar, &unified, &view()).await.unwrap();
+    assert_eq!(
+        counted.mailboxes[&unified], 2,
+        "All Inboxes sums both inboxes"
+    );
+    assert_eq!(counted.mailboxes[&sidebar[1]], 1);
+    assert_eq!(counted.mailboxes[&sidebar[2]], 1);
+}
+
+#[tokio::test]
+async fn plugin_folder_unifies_linked_server_folders_and_local_items_across_accounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = mailrs_store::Db::open(&dir.path().join("mail.db")).unwrap();
+    let (a1, a2) = db
+        .write(|c| {
+            let a1 = mailrs_store::accounts::insert_account(c, "one@example.com", 1)?;
+            let a2 = mailrs_store::accounts::insert_account(c, "two@example.com", 2)?;
+            mailrs_store::mailboxes::upsert(
+                c,
+                a1,
+                &mailrs_domain::RemoteMailbox {
+                    id: "uq-1".into(),
+                    name: "Unsubscribe Queue".into(),
+                    kind: mailrs_domain::MailboxKind::Folder,
+                    role: None,
+                    color: None,
+                    hidden: false,
+                },
+            )?;
+            let mut m1 = meta("m1", "t1", 100, &[]);
+            m1.account_id = a1;
+            m1.subject = "Newsletter 1".into();
+            m1.held.mailboxes = vec!["uq-1".into()];
+            let mut m2 = meta("m2", "t2", 200, &["INBOX"]);
+            m2.account_id = a2;
+            m2.subject = "Newsletter 2".into();
+            let mut m3 = meta("m3", "t3", 300, &["INBOX"]);
+            m3.account_id = a2;
+            let mut m4 = meta("m4", "t4", 50, &["INBOX"]);
+            m4.account_id = a2;
+            mailrs_store::mailboxes::upsert(
+                c,
+                a2,
+                &mailrs_domain::RemoteMailbox {
+                    id: "trash-2".into(),
+                    name: "Trash".into(),
+                    kind: mailrs_domain::MailboxKind::Folder,
+                    role: Some(mailrs_domain::Role::Trash),
+                    color: None,
+                    hidden: false,
+                },
+            )?;
+            let mut m5 = meta("m5", "t5", 40, &[]);
+            m5.account_id = a2;
+            m5.held.mailboxes = vec!["trash-2".into()];
+            mailrs_store::messages::apply(
+                c,
+                a1,
+                &[mailrs_store::messages::Change::Upsert {
+                    meta: Box::new(m1),
+                    generation: 1,
+                }],
+            )?;
+            for m in [m2, m3, m4, m5] {
+                mailrs_store::messages::apply(
+                    c,
+                    a2,
+                    &[mailrs_store::messages::Change::Upsert {
+                        meta: Box::new(m),
+                        generation: 1,
+                    }],
+                )?;
+            }
+            let item = |account_id, thread_id: &str, status: &str, summary: &str| {
+                mailrs_store::plugins::PluginItem {
+                    plugin_id: "auto-unsubscribe".into(),
+                    folder_id: "queue".into(),
+                    account_id,
+                    thread_id: thread_id.into(),
+                    message_id: None,
+                    status: status.into(),
+                    summary: summary.into(),
+                    detail_url: None,
+                    metadata_json: "{}".into(),
+                    created_at: 200,
+                    updated_at: 200,
+                }
+            };
+            for tracked in [
+                item(a2, "t2", "processing", "Unsubscribing…"),
+                // Finished, and also in the linked folder: listed and counted once.
+                item(a1, "t1", "unsubscribed", "Unsubscribed"),
+                item(a2, "t3", "failed", "Failed"),
+                // Finished elsewhere: the folder keeps it as history and does not count it.
+                item(a2, "t4", "unsubscribed", "Unsubscribed"),
+                // Finished and trashed afterwards: history too.
+                item(a2, "t5", "unsubscribed", "Unsubscribed"),
+                // Its conversation is gone, so it is neither listed nor counted.
+                item(a2, "t-gone", "processing", "Unsubscribing…"),
+            ] {
+                mailrs_store::plugins::upsert_item(c, &tracked)?;
+            }
+            Ok((a1, a2))
+        })
+        .await
+        .unwrap();
+
+    let mailboxes = Mailboxes::new(Arc::new(Connected(HashMap::new())), db.clone());
+    let plugin = crate::PluginMailbox {
+        plugin_id: "auto-unsubscribe".into(),
+        folder_id: "queue".into(),
+        name: "Auto-Unsubscribe".into(),
+        icon: "action-unavailable-symbolic".into(),
+        linked_folder: Some("Unsubscribe Queue".into()),
+        empty_title: "Auto-Unsubscribe Is Empty".into(),
+        empty_description: "Drop mail here.".into(),
+        accepts_drop: true,
+    };
+    let mb = Mailbox::Plugin(plugin);
+    let accounts = db
+        .read(mailrs_store::accounts::list_accounts)
+        .await
+        .unwrap();
+    let sc = Scope::of_mail_accounts(&accounts);
+    let listing = mailboxes
+        .list(&mb, &sc, &view(), Loaded::nothing())
+        .await
+        .unwrap();
+    assert_eq!(
+        listing
+            .rows
+            .iter()
+            .map(|r| (r.account_id, r.id.as_str()))
+            .collect::<Vec<_>>(),
+        [(a2, "t3"), (a2, "t2"), (a1, "t1"), (a2, "t4"), (a2, "t5")]
+    );
+    assert!(listing.rows[1].snippet.starts_with("Unsubscribing…"));
+    assert!(listing.rows[2].snippet.starts_with("Unsubscribed"));
+    // The header counts every row listed; the unread figure only the open ones.
+    assert_eq!((listing.unread, listing.subtitle.as_str()), (3, "5 items"));
+    assert!(!listing.more);
+
+    let counts = mailboxes
+        .counts(std::slice::from_ref(&mb), &mb, &view())
+        .await
+        .unwrap();
+    assert_eq!(counts.mailboxes.get(&mb), Some(&3));
+
+    let one = View {
+        limit: Some(1),
+        ..view()
+    };
+    let second = mailboxes
+        .list(&mb, &sc, &one, Loaded::rows(&listing.rows[..1]))
+        .await
+        .unwrap();
+    assert_eq!(ids(&second), ["t2"]);
+    assert!(second.more);
+    // A later page's header is not shown, so it reads no count.
+    assert_eq!((second.unread, second.subtitle.as_str()), (0, ""));
+}
+
+#[tokio::test]
+async fn smart_folder_lists_one_folder_from_every_account() {
+    use mailrs_domain::smart::UnreadCount;
+    use mailrs_domain::{MailboxKind, RemoteMailbox};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = mailrs_store::Db::open(&dir.path().join("mail.db")).unwrap();
+    db.write(|c| {
+        let a1 = mailrs_store::accounts::insert_account(c, "one@example.com", 1)?;
+        let a2 = mailrs_store::accounts::insert_account(c, "two@example.com", 2)?;
+        let folders = [
+            (a1, "nl-1", "Newsletters", MailboxKind::Folder, false),
+            (a1, "nl-hidden", "Newsletters", MailboxKind::Folder, true),
+            (a2, "nl-2", "newsletters", MailboxKind::Label, false),
+            (a2, "nl-tag", "Newsletters", MailboxKind::Tag, false),
+        ];
+        for (date, (account, id, name, kind, hidden)) in (100..).step_by(100).zip(folders) {
+            mailrs_store::mailboxes::upsert(
+                c,
+                account,
+                &RemoteMailbox {
+                    id: id.into(),
+                    name: name.into(),
+                    kind,
+                    role: None,
+                    color: None,
+                    hidden,
+                },
+            )?;
+            let mut m = meta(
+                &format!("m-{id}"),
+                &format!("t-{id}"),
+                date,
+                &[id, "UNREAD"],
+            );
+            m.account_id = account;
+            mailrs_store::messages::apply(
+                c,
+                account,
+                &[mailrs_store::messages::Change::Upsert {
+                    meta: Box::new(m),
+                    generation: 1,
+                }],
+            )?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let mailboxes = Mailboxes::new(Arc::new(Connected(HashMap::new())), db.clone());
+    // Server counting would ask accounts that are not connected here, so a
+    // badge only appears if the smart folder counts the store.
+    let mb = Mailbox::Smart(SmartMailbox {
+        trash_sent_without_asking: false,
+        unread_count: UnreadCount::Server,
+        id: "newsletters".into(),
+        name: "Newsletters".into(),
+        account: None,
+        match_all: true,
+        conditions: Vec::new(),
+        folder: Some("Newsletters".into()),
+    });
+    assert!(!mb.is_remote());
+    assert!(!mailboxes.is_remote(&mb));
+    let accounts = db
+        .read(mailrs_store::accounts::list_accounts)
+        .await
+        .unwrap();
+    let listing = mailboxes
+        .list(
+            &mb,
+            &Scope::of_mail_accounts(&accounts),
+            &view(),
+            Loaded::nothing(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ids(&listing),
+        ["t-nl-2", "t-nl-1"],
+        "the folder and the label, newest first"
+    );
+    assert!(listing.notices.is_empty());
+
+    let counts = mailboxes
+        .counts(std::slice::from_ref(&mb), &mb, &view())
+        .await
+        .unwrap();
+    assert_eq!(counts.mailboxes.get(&mb), Some(&2));
+    assert_eq!(
+        counts.smart.get(&mb),
+        Some(&crate::mailbox::SmartCountState::Local)
+    );
+}
+
+/// A search's words that name a calendar event bring the mail around it:
+/// from the event's guests, and mail about its place, even when that mail
+/// never says the words. Mail outside the weeks around it stays out.
+#[tokio::test]
+async fn a_search_brings_the_mail_around_an_event_it_names() {
+    let h = harness().await;
+    let now = now_millis();
+    let day = 24 * 60 * 60 * 1000;
+    let trip = now - 10 * day;
+    let kate = mailrs_domain::Address {
+        name: Some("Kate Lee".into()),
+        email: "kate@example.test".into(),
+    };
+    let mut words = meta("words", "words", now - 40 * day, &["INBOX"]);
+    words.subject = "Hawaii photos".into();
+    let mut booking = meta("booking", "booking", trip - 20 * day, &["INBOX"]);
+    booking.subject = "Your stay at the Waikiki Marriott is confirmed".into();
+    let mut from_kate = meta("from-kate", "from-kate", trip - 3 * day, &["INBOX"]);
+    from_kate.subject = "Packing list".into();
+    from_kate.from = Some(kate.clone());
+    let mut long_before = meta("long-before", "long-before", trip - 200 * day, &["INBOX"]);
+    long_before.subject = "Waikiki Marriott newsletter".into();
+    let unrelated = meta("unrelated", "unrelated", trip - 2 * day, &["INBOX"]);
+    for message in [words, booking, from_kate, long_before, unrelated] {
+        h.fake.seed(message);
+    }
+    h.bootstrap_all().await;
+    h.fake.with(|state| state.page_size = 50);
+    let account = h.account_id;
+    h.db.write(move |c| {
+        c.execute_batch(&format!(
+            "INSERT INTO calendars (account_id, id, name, color, access, zone, is_primary) VALUES ({account}, 'c', 'Cal', '#000', 'owner', 'UTC', 1);
+             INSERT INTO events (account_id, calendar, id, uid, etag, starts_at, ends_at, zone, all_day, title, place, description, busy, status, private)
+                 VALUES ({account}, 'c', 'e1', 'e1', '', {trip}, {end}, 'UTC', 1, 'Hawaii trip', 'Waikiki Marriott', '', 1, 'confirmed', 0);
+             INSERT INTO event_guests (account_id, calendar, event, email, name, answer, organizer, me)
+                 VALUES ({account}, 'c', 'e1', 'kate@example.test', 'Kate', NULL, 0, 0);",
+            end = trip + 5 * day
+        ))?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let lists = lists(&h);
+    let found = lists
+        .stored_search("hawaii", None, &scope(&h), &view())
+        .await
+        .unwrap();
+    let mut got = ids(&found);
+    assert!(got.contains(&"words".to_string()), "{got:?}");
+    assert!(got.contains(&"booking".to_string()), "{got:?}");
+    assert!(got.contains(&"from-kate".to_string()), "{got:?}");
+    assert!(!got.contains(&"long-before".to_string()), "{got:?}");
+    assert!(!got.contains(&"unrelated".to_string()), "{got:?}");
+    let search = Mailbox::Search {
+        query: "hawaii".into(),
+        account_id: None,
+    };
+    let finished = lists
+        .list(&search, &scope(&h), &view(), Loaded::nothing())
+        .await
+        .unwrap();
+    let mut listed = ids(&finished);
+    got.sort();
+    listed.sort();
+    assert_eq!(listed, got, "the finished search lists the same mail");
+}
+
+/// A word only the calendar holds is no slip of the keys: the mail's
+/// nearest word may stand in for it among the mail, but the event it
+/// names still brings the mail around it.
+#[tokio::test]
+async fn a_word_only_the_calendar_holds_still_finds_its_event() {
+    let h = harness().await;
+    let now = now_millis();
+    let day = 24 * 60 * 60 * 1000;
+    let trip = now - 10 * day;
+    let mut booking = meta("booking", "booking", trip - 20 * day, &["INBOX"]);
+    booking.subject = "Your stay at the Lanai Shores is confirmed".into();
+    let mut kappa = meta("kappa", "kappa", now - 30 * day, &["INBOX"]);
+    kappa.subject = "Kappa reunion".into();
+    let mut kappa_too = meta("kappa-too", "kappa-too", now - 31 * day, &["INBOX"]);
+    kappa_too.subject = "Kappa newsletter".into();
+    for message in [booking, kappa, kappa_too] {
+        h.fake.seed(message);
+    }
+    h.bootstrap_all().await;
+    let account = h.account_id;
+    h.db.write(move |c| {
+        c.execute_batch(&format!(
+            "INSERT INTO calendars (account_id, id, name, color, access, zone, is_primary) VALUES ({account}, 'c', 'Cal', '#000', 'owner', 'UTC', 1);
+             INSERT INTO events (account_id, calendar, id, uid, etag, starts_at, ends_at, zone, all_day, title, place, description, busy, status, private)
+                 VALUES ({account}, 'c', 'e1', 'e1', '', {trip}, {end}, 'UTC', 1, 'Kapaa trip', 'Lanai Shores', '', 1, 'confirmed', 0);",
+            end = trip + 5 * day
+        ))?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let found = lists(&h)
+        .stored_search("kapaa", None, &scope(&h), &view())
+        .await
+        .unwrap();
+    let got = ids(&found);
+    assert!(got.contains(&"booking".to_string()), "{got:?}");
 }

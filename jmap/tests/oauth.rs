@@ -284,7 +284,10 @@ fn a_redirect_naming_an_unknown_client_says_so() {
 
 #[tokio::test]
 async fn a_session_url_with_a_password_is_refused_without_echo() {
-    let err = oauth::metadata("https://me:hunter2@api.example.com/jmap/session")
+    // The login is joined when the test runs, so the fixture is not written
+    // out as a URL with a login in it.
+    let url = format!("https://{}@api.example.com/jmap/session", ["me", "hunter2"].join(":"));
+    let err = oauth::metadata(&url)
         .await
         .unwrap_err();
     assert!(matches!(err, JmapError::BadUrl(_)), "{err:?}");

@@ -188,6 +188,185 @@ fn a_new_event_is_a_whole_calendar_with_its_zone() {
 }
 
 #[test]
+fn notes_typed_with_a_link_go_in_as_plain_lines() {
+    let typed = "Room\nJoin the meeting: https://zoom.us/j/1";
+    let event = mailrs_domain::calendar::Event {
+        calendar: "/cal/work/".into(),
+        id: "pmabc".into(),
+        uid: "pmabc@penguin-mail".into(),
+        start: MONDAY_0930,
+        end: MONDAY_0930 + 3_600_000,
+        zone: "UTC".into(),
+        title: "Call".into(),
+        busy: true,
+        description: mailrs_mime::notes::html(typed),
+        ..Default::default()
+    };
+    let written = write_event(None, &event, &me(), NOW).unwrap();
+    assert!(!written.contains("<a "), "{written}");
+    let read = read_resource(&written, "/cal/work/", "/cal/work/pmabc.ics", "e", &me()).unwrap();
+    let copy = read.events[0].clone();
+    assert_eq!(copy.description, typed);
+    // The copy as read changes nothing, so the file is written as it was.
+    assert_eq!(
+        write_event(Some(&written), &copy, &me(), NOW + 60_000).unwrap(),
+        written
+    );
+    // An edit of the notes goes in as lines too.
+    let edited = mailrs_domain::calendar::Event {
+        description: mailrs_mime::notes::html("Room 4\nhttps://zoom.us/j/2"),
+        ..copy.clone()
+    };
+    let again = write_event(Some(&written), &edited, &me(), NOW + 60_000).unwrap();
+    assert!(!again.contains("<a "), "{again}");
+    let read = read_resource(&again, "/cal/work/", "/cal/work/pmabc.ics", "e", &me()).unwrap();
+    assert_eq!(read.events[0].description, "Room 4\nhttps://zoom.us/j/2");
+    // Another client's text that only looks like markup goes in as it came.
+    let outlook = "Join<https://teams.microsoft.com/l/meetup-join/x>";
+    let pasted = mailrs_domain::calendar::Event {
+        description: outlook.into(),
+        ..copy
+    };
+    let again = write_event(Some(&written), &pasted, &me(), NOW + 60_000).unwrap();
+    let read = read_resource(&again, "/cal/work/", "/cal/work/pmabc.ics", "e", &me()).unwrap();
+    assert_eq!(read.events[0].description, outlook);
+}
+
+#[test]
+fn notes_typed_with_words_in_brackets_read_back_as_typed() {
+    for typed in [
+        "Agenda <TBD>",
+        "Tags: a<b>c",
+        "Dial-in: <number>",
+        "<your name here>",
+        "x<y",
+        "Call Ana <ana@example.com>\nBring <laptop>",
+    ] {
+        let event = mailrs_domain::calendar::Event {
+            calendar: "/cal/work/".into(),
+            id: "pmabc".into(),
+            uid: "pmabc@penguin-mail".into(),
+            start: MONDAY_0930,
+            end: MONDAY_0930 + 3_600_000,
+            zone: "UTC".into(),
+            title: "Call".into(),
+            busy: true,
+            description: mailrs_mime::notes::html(typed),
+            ..Default::default()
+        };
+        let written = write_event(None, &event, &me(), NOW).unwrap();
+        let read =
+            read_resource(&written, "/cal/work/", "/cal/work/pmabc.ics", "e", &me()).unwrap();
+        // What the editor, the popover and the assistant show.
+        let shown = mailrs_mime::notes::text(&read.events[0].description);
+        assert_eq!(shown, typed, "{written}");
+    }
+}
+
+#[test]
+fn another_clients_plain_notes_stay_as_they_are_through_an_edit() {
+    let file = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Other//EN\r\nBEGIN:VEVENT\r\n\
+                UID:other@example.org\r\nDTSTAMP:20260901T000000Z\r\n\
+                DTSTART:20261005T083000Z\r\nDTEND:20261005T093000Z\r\nSUMMARY:Call\r\n\
+                DESCRIPTION:Map: https://maps.example/?q=Lisbon&region=eu\\nReply by Friday <y\r\n\
+                END:VEVENT\r\nEND:VCALENDAR\r\n";
+    let notes = "Map: https://maps.example/?q=Lisbon&region=eu\nReply by Friday <y";
+    let read = read_resource(file, "/cal/work/", "/cal/work/o.ics", "e", &me()).unwrap();
+    let renamed = mailrs_domain::calendar::Event {
+        title: "Call, moved".into(),
+        ..read.events[0].clone()
+    };
+    let written = write_event(Some(file), &renamed, &me(), NOW).unwrap();
+    let read = read_resource(&written, "/cal/work/", "/cal/work/o.ics", "e", &me()).unwrap();
+    assert_eq!(read.events[0].description, notes, "{written}");
+}
+
+#[test]
+fn another_clients_html_notes_stay_byte_for_byte_through_a_move_or_a_rename() {
+    let mut rewritten = Vec::new();
+    for description in [
+        "Agenda<br>Room 2",
+        "<a href=\"https://x.example\">Agenda</a>",
+        "Tom &amp; Ana",
+    ] {
+        let line = format!("DESCRIPTION:{}\r\n", description.replace(';', "\\;"));
+        let file = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Other//EN\r\nBEGIN:VEVENT\r\n\
+             UID:other@example.org\r\nDTSTAMP:20260901T000000Z\r\n\
+             DTSTART:20261005T083000Z\r\nDTEND:20261005T093000Z\r\nSUMMARY:Call\r\n\
+             {line}END:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let read = read_resource(&file, "/cal/work/", "/cal/work/o.ics", "e", &me()).unwrap();
+        let copy = read.events[0].clone();
+        assert_eq!(copy.description, description);
+        let moved = mailrs_domain::calendar::Event {
+            start: copy.start + 3_600_000,
+            end: copy.end + 3_600_000,
+            ..copy.clone()
+        };
+        let renamed = mailrs_domain::calendar::Event {
+            title: "Call, renamed".into(),
+            ..copy
+        };
+        for (edit, event) in [("moved", moved), ("renamed", renamed)] {
+            let written = write_event(Some(&file), &event, &me(), NOW).unwrap();
+            if !written.contains(&line) {
+                rewritten.push(format!("{description:?} {edit}:\n{written}"));
+            }
+        }
+    }
+    assert!(rewritten.is_empty(), "{}", rewritten.join("\n"));
+}
+
+/// One occurrence of another app's series, moved here, gets a VEVENT of
+/// its own that copies the series' notes as they are; notes typed for it
+/// still go in as lines.
+#[test]
+fn a_moved_occurrence_keeps_another_clients_html_notes_byte_for_byte() {
+    for description in [
+        "Agenda<br>Room 2",
+        "<a href=\"https://x.example\">Agenda</a>",
+        "Tom &amp; Ana",
+    ] {
+        let file = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Other//EN\r\nBEGIN:VEVENT\r\n\
+             UID:other@example.org\r\nDTSTAMP:20260901T000000Z\r\n\
+             DTSTART:20261005T083000Z\r\nDTEND:20261005T093000Z\r\nRRULE:FREQ=DAILY;COUNT=5\r\n\
+             SUMMARY:Call\r\nDESCRIPTION:{}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            description.replace(';', "\\;")
+        );
+        let read = read_resource(&file, "/cal/work/", "/cal/work/o.ics", "e", &me()).unwrap();
+        let series = read.events[0].clone();
+        let original = series.start + 24 * 3_600_000;
+        let moved = mailrs_domain::calendar::Event {
+            rules: Vec::new(),
+            series: Some(series.id.clone()),
+            original_start: Some(original),
+            start: original + 3_600_000,
+            end: original + 2 * 3_600_000,
+            ..series
+        };
+        let notes_of = |event: &mailrs_domain::calendar::Event| {
+            let written = write_event(Some(&file), event, &me(), NOW).unwrap();
+            let again = read_resource(&written, "/cal/work/", "/cal/work/o.ics", "e", &me())
+                .unwrap()
+                .events;
+            again
+                .into_iter()
+                .find(|e| e.original_start == Some(original))
+                .unwrap()
+                .description
+        };
+        assert_eq!(notes_of(&moved), description);
+        let typed = mailrs_domain::calendar::Event {
+            description: mailrs_mime::notes::html("Agenda\nRoom 3"),
+            ..moved
+        };
+        assert_eq!(notes_of(&typed), "Agenda\nRoom 3");
+    }
+}
+
+#[test]
 fn cancelling_an_occurrence_adds_an_exdate_and_drops_its_change() {
     let text = fixture("google-series.ics");
     let moved_original = MONDAY_0930 + 2 * 24 * 3_600_000;
@@ -380,4 +559,49 @@ fn an_outlook_exdate_in_a_windows_zone_keeps_the_series_repeating() {
     let week = 7 * 24 * 3_600_000;
     let shown = mailrs_domain::calendar::expand(event, event.start, event.start + 5 * week);
     assert_eq!(shown.len(), 3, "four weeks less the one skipped: {shown:?}");
+}
+
+/// One event with `extra` lines in its VEVENT, as a server would send it.
+fn with_lines(extra: &str) -> String {
+    [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Test//EN",
+        "BEGIN:VEVENT",
+        "UID:t1@example.com",
+        "DTSTAMP:20261001T080000Z",
+        "DTSTART:20261005T090000Z",
+        "DTEND:20261005T093000Z",
+        "SUMMARY:Review",
+        extra,
+        "END:VEVENT",
+        "END:VCALENDAR",
+        "",
+    ]
+    .join("\r\n")
+}
+
+#[test]
+fn a_teams_line_reads_as_the_call_link() {
+    let text = with_lines(
+        "X-MICROSOFT-SKYPETEAMSMEETINGURL:https://teams.microsoft.com/l/meetup-join/19%3ameeting",
+    );
+    let read = read_resource(&text, "/cal/work/", "/cal/work/t.ics", "\"1\"", &me()).unwrap();
+    assert_eq!(
+        read.events[0].conference.as_deref(),
+        Some("https://teams.microsoft.com/l/meetup-join/19%3ameeting")
+    );
+}
+
+#[test]
+fn conference_wins_over_the_teams_line() {
+    let text = with_lines(
+        "CONFERENCE;VALUE=URI;FEATURE=VIDEO:https://meet.example.org/room\r\n\
+         X-MICROSOFT-SKYPETEAMSMEETINGURL:https://teams.microsoft.com/l/meetup-join/19%3ameeting",
+    );
+    let read = read_resource(&text, "/cal/work/", "/cal/work/t.ics", "\"1\"", &me()).unwrap();
+    assert_eq!(
+        read.events[0].conference.as_deref(),
+        Some("https://meet.example.org/room")
+    );
 }

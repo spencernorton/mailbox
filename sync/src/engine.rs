@@ -26,12 +26,17 @@ use crate::{
 /// history does name is picked up by the replay at once.
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EngineConfig {
     pub poll_interval: Duration,
     pub max_backoff: Duration,
     pub window_days: i64,
     pub body_cache_bytes: i64,
+    /// The on-device embedder for search by meaning, shared so the app
+    /// can provide or withdraw it while loops run. Empty keeps the
+    /// embedding backlog at rest and search keyword-only.
+    pub embedder:
+        std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<dyn crate::embed::Embedder>>>>,
     /// How many of each account's newest Inbox messages have their text
     /// fetched ahead of opening. Zero turns it off.
     pub body_prefetch_count: usize,
@@ -46,9 +51,29 @@ pub struct EngineConfig {
     pub restart_after: Duration,
 }
 
+impl std::fmt::Debug for EngineConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineConfig")
+            .field("poll_interval", &self.poll_interval)
+            .field("max_backoff", &self.max_backoff)
+            .field("window_days", &self.window_days)
+            .field("body_cache_bytes", &self.body_cache_bytes)
+            .field(
+                "embedder",
+                &self.embedder.lock().map(|held| held.is_some()).unwrap_or(false),
+            )
+            .field("body_prefetch_count", &self.body_prefetch_count)
+            .field("backfill_pause", &self.backfill_pause)
+            .field("backfill_busy_pause", &self.backfill_busy_pause)
+            .field("restart_after", &self.restart_after)
+            .finish()
+    }
+}
+
 impl Default for EngineConfig {
     fn default() -> Self {
         EngineConfig {
+            embedder: std::sync::Arc::new(std::sync::Mutex::new(None)),
             poll_interval: Duration::from_secs(30),
             max_backoff: Duration::from_secs(300),
             window_days: DEFAULT_WINDOW_DAYS,
@@ -161,6 +186,14 @@ impl SyncEngine {
     pub fn poke_all(&self) {
         for running in self.lock().values() {
             running.sync.services().mail.check_now();
+            running.poke.notify_one();
+        }
+    }
+
+    /// Wakes every running sync loop immediately for a normal fast look
+    /// without forcing a full-folder sweep on every account.
+    pub fn wake_all(&self) {
+        for running in self.lock().values() {
             running.poke.notify_one();
         }
     }
@@ -333,9 +366,14 @@ async fn run_account(
     // off, rather than listing Gmail's inbox again straight away.
     let mut next_prune = Instant::now() + until_check(sync.checked_at().await, now_millis());
     // Six accounts start together but should not ask for their history on
-    // the same second afterwards, so each one takes its own place in the
-    // cycle from its second poll on.
-    let mut stagger = poll_offset(sync.account_id(), config.poll_interval);
+    // the same second afterwards, so each one takes its own place in its
+    // own poll cycle from its second poll on.
+    let initial_interval = sync
+        .services()
+        .mail
+        .poll_interval()
+        .unwrap_or(config.poll_interval);
+    let mut stagger = poll_offset(sync.account_id(), initial_interval);
     // One watch runs across the loop's turns and starts again only when it
     // ends. A watch made anew at each turn would drop a waiting IDLE at
     // every poll and poke, and with it the connection. Gmail's never ends.
@@ -479,6 +517,24 @@ pub(crate) async fn tick(
         sync.set_checked_at(now_millis()).await?;
     }
     if sync.backfill_step().await? {
+        return Ok(true);
+    }
+    // After the window is whole, and before the older mail, so the mail a
+    // search most often looks for has its words first.
+    if sync.recent_words_step().await? {
+        return Ok(true);
+    }
+    // After the window is whole, so the store comes first, and before
+    // embedding, so the older mail's words are embedded with the rest.
+    if sync.older_mail_step().await? {
+        return Ok(true);
+    }
+    let embedder = config
+        .embedder
+        .lock()
+        .expect("embedder poisoned")
+        .clone();
+    if sync.embed_step(embedder.as_deref()).await? {
         return Ok(true);
     }
     sync.prefetch_bodies_step(config.body_prefetch_count).await

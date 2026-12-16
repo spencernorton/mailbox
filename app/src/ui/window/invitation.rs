@@ -304,6 +304,7 @@ impl MainWindow {
         let Some(uid) = view.with_invitation(|showing| showing.invitation.uid.clone()) else {
             return;
         };
+        let events = crate::meeting::importable(events);
         let calendar = self.core.calendar();
         let (this, view) = (Rc::clone(self), Rc::clone(view));
         glib::spawn_future_local(async move {

@@ -31,6 +31,9 @@ from html import escape
 
 changelog, metainfo, out = sys.argv[1:]
 REPOSITORY = "https://github.com/c9dev/penguin-mail"
+# Mailbox's own releases head their sections `## X.Y.Z — YYYY-MM-DD`;
+# upstream's, which Mailbox carries on from, `## X.Y.Z (YYYY-MM-DD)`.
+MAILBOX = "https://github.com/spencernorton/mailbox"
 
 
 def inline(text):
@@ -49,17 +52,21 @@ def inline(text):
 
 
 def sections(lines):
-    """(version, date, body lines) for each released section, newest first."""
+    """(version, date, body lines, repository) for each released section,
+    newest first."""
     found = []
     for line in lines:
-        heading = re.match(r"^## (\d+\.\d+\.\d+) \((\d{4}-\d{2}-\d{2})\)\s*$", line)
-        if heading:
-            found.append((heading[1], heading[2], []))
+        upstream = re.match(r"^## (\d+\.\d+\.\d+) \((\d{4}-\d{2}-\d{2})\)\s*$", line)
+        mailbox = re.match(r"^## (\d+\.\d+\.\d+) \u2014 (\d{4}-\d{2}-\d{2})\s*$", line)
+        if upstream:
+            found.append((upstream[1], upstream[2], [], REPOSITORY))
+        elif mailbox:
+            found.append((mailbox[1], mailbox[2], [], MAILBOX))
         elif line.startswith("## "):
-            found.append((None, None, []))
+            found.append((None, None, [], None))
         elif found:
             found[-1][2].append(line)
-    return [(v, d, body) for v, d, body in found if v]
+    return [(v, d, body, repo) for v, d, body, repo in found if v]
 
 
 def blocks(body):
@@ -83,9 +90,9 @@ def blocks(body):
     return [b for b in out if b[0] != "gap"]
 
 
-def release(version, date, body):
+def release(version, date, body, repository):
     lines = [f'    <release version="{version}" date="{date}">']
-    lines.append(f"      <url type=\"details\">{REPOSITORY}/releases/tag/v{version}</url>")
+    lines.append(f"      <url type=\"details\">{repository}/releases/tag/v{version}</url>")
     lines.append('      <description translate="no">')
     in_list = False
     for kind, text in blocks(body):

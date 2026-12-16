@@ -67,8 +67,11 @@ fn an_imap_account_offers_mail_alone() {
             out_of_office: false,
             focus_time: false,
             declines: false,
+            own_calls: None,
+            free_busy: false,
             masked_email: false,
             label_colors: false,
+            shared_mailbox: false,
         }
     );
 }

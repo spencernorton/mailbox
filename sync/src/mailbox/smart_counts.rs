@@ -1,4 +1,5 @@
-//! Smart mailbox badges. Local reads never wait for a server search.
+//! Smart mailbox badges. Local reads never wait for a server search, and a
+//! smart folder is always counted locally.
 
 use super::*;
 use mailrs_domain::query::{Query, Term};
@@ -50,6 +51,14 @@ impl<A: Accounts> Mailboxes<A> {
                 let mut local = HashMap::new();
                 let mut jobs = HashMap::new();
                 for smart in wanted {
+                    // A smart folder lists from the store, so its badge counts
+                    // the same conversations, whichever mode it asks for.
+                    let folder = smart.lists_folder().map(ThreadFilter::named);
+                    if let Some(filter) = folder {
+                        let count = threads::unread_threads(c, &filter)?;
+                        local.insert(Mailbox::Smart(smart), count);
+                        continue;
+                    }
                     let mut count = 0;
                     let mut queries = Vec::new();
                     for account in &accounts {

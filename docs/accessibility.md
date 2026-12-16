@@ -67,12 +67,22 @@ hidden dividers leave the keyboard focus order.
 ## Message list previews
 
 Appearance preferences offer zero, one, or two preview lines and a switch for
-bold unread messages. Turning off bold keeps the unread dot and the screen
-reader's unread announcement. Turning off previews also removes their text
+bold unread messages. Turning off bold keeps the unread indicator and the
+screen reader's unread announcement. In Mailbox the indicator is a rail
+at the start of the row, and a thin outline identifies selection.
+Turning off previews also removes their text
 from the row's accessible name. Send Later keeps its scheduled time visible,
 and Outbox keeps its sending status. A separate switch keeps senders bold in
-both read and unread messages. Avatars can be hidden to leave more room for
-message text; sender names remain visible and announced.
+both read and unread messages. Sender pictures use a saved contact photo, a company
+logo, or the sender’s initials. Sender Picture Layout places the circle
+in a 34 px column or inline at 24 px, leaving the full subject width in the
+inline layout. Show Avatars turns pictures off. The sender’s name stays visible
+and is announced once in every layout.
+
+List motion follows the desktop's animation and reduced-motion settings:
+the rows under a conversation that leaves glide up into its place only
+while animations are on and no reduced motion is asked for, and otherwise
+move at once.
 
 ## The message
 
@@ -160,6 +170,11 @@ its name and address with "Press Delete to remove" after it, and carries
 a `recipient.remove` action a screen reader can run; its close button
 runs the same action.
 
+In the composer or mail search, Up and Down highlight suggestions. Right-click
+a contact, or use Menu or Shift+F10 on a highlighted contact, to open its Copy
+Address menu. Ctrl+Shift+C (Cmd+Shift+C on macOS) copies the address directly.
+Copying leaves the text in the field.
+
 ## The thread list from the keyboard
 
 Ctrl+B (Cmd+B on macOS) shows or hides the sidebar in the main window,
@@ -217,10 +232,15 @@ buttons that act on it.
 The Time Format row in Calendar preferences offers Automatic, 12-hour and
 24-hour clocks. It has an accessible name and uses the standard combo row
 keyboard controls. Changing it redraws the calendar without a restart.
+In Day and Week, the city and UTC offset above each set of hours are a
+button that opens Time Options. The Time Options button stays available
+when time zone labels are hidden. To name a reference column, choose a
+time zone, then edit its city label and apply the change.
 
 In Day and Week, Tab passes the day headings first, each of which opens
 its day, then the all-day row, then the events, day by day and earliest
-first. A "N more" button sits among a day's events at the hour it
+first. Each empty all-day cell opens the event editor with that date and
+All-day selected. A "N more" button sits among a day's events at the hour it
 starts. Space opens the event with the focus, and the popover starts on
 your current answer when you are a guest; Enter opens the editor
 instead, for an event the account may change as a whole, and otherwise
@@ -254,6 +274,14 @@ already answers it. Edit and Delete sit as two icons in the popover's
 title row, for the same events; an invitation the account only
 answers, such as the mockup draws, has neither.
 
+Events fade out when deleted, fade in when created or brought back
+with Undo, and glide to a new time, only while animations are on and no
+reduced motion is asked for; otherwise they change at once. An event
+fading out takes no clicks or focus and is hidden from screen readers,
+so Tab and a screen reader find only the events still there. An event
+with the focus when it goes leaves at once, so the focus moves on as it
+did before.
+
 In Day and Week, a drag of a card has a keyboard path beside it: with
 the focus on a card the account may move, Shift+Up and Shift+Down move
 it a quarter hour earlier or later, and Shift+Alt+Up and Shift+Alt+Down
@@ -277,9 +305,9 @@ menu, which the page opens, nor the composer's menus. It also switches
 to the calendar and walks Day, Week, Month and the list a narrow
 window shows, opens an invitation's popover in Week and a crowded day's
 "N more" list in Month, reads the main menu there, Show Declined Events
-included, opens the New Event button and the editor it shows, expands
-its More section, walks it, then opens the Repeats row's Custom Repeat
-page and walks that too before closing the editor, and reports the
+included, opens the New Event button and the window it shows, walks
+it, its options laid open, then opens the Repeats row's Custom Repeat
+page and walks that too before closing the window, and reports the
 calendar's own line of controls apart from the mail walk's. `--here`
 reads the copy already on your screen instead, which is how to check a
 dialog or the composer: open it, then run the script.

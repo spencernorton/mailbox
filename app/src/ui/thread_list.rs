@@ -4,6 +4,7 @@
 
 mod entry;
 mod filters;
+mod motion;
 mod pull;
 
 use std::cell::{Cell, RefCell};
@@ -16,14 +17,21 @@ use mailrs_domain::{AccountId, ThreadSummary};
 
 use super::list_feed::order;
 use super::sidebar::DRAG_MAIL;
-use super::thread_row::{Avatar, OpenMenu, ThreadRow};
+use super::thread_row::{OpenMenu, ThreadRow};
 use crate::diff::splice;
 use crate::photos::ContactPhotos;
+use crate::sender_logos::SenderLogos;
+use crate::settings::{AvatarLayout, PreviewLines};
 use mailrs_domain::translate::gettext;
 
 /// The keys that open the menu of the row with the focus, in GTK's
 /// accelerator syntax. The Keyboard Shortcuts dialog lists these.
 pub const MENU_KEYS: [&str; 2] = ["Menu", "<Shift>F10"];
+
+/// How long the list waits after a change before it asks which rows on
+/// screen need previews, so a scroll asks a few times a second rather
+/// than every frame.
+const PREVIEW_PAUSE: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// What is selected in the list.
 /// The rows are the ones the list holds, shared rather than copied: a
@@ -41,6 +49,14 @@ pub type Row = Rc<ThreadSummary>;
 
 fn key(row: &ThreadSummary) -> Key {
     (row.account_id, row.id.clone(), row.message_id.clone())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RowAppearance {
+    lines: PreviewLines,
+    bold: bool,
+    bold_senders: bool,
+    avatar: Option<AvatarLayout>,
 }
 
 pub struct ThreadList {
@@ -81,14 +97,19 @@ pub struct ThreadList {
     /// The rows of the drag in progress.
     dragged: Rc<RefCell<Vec<Row>>>,
     show_accounts: Rc<Cell<bool>>,
-    appearance: Rc<Cell<(crate::settings::PreviewLines, bool, bool, bool)>>,
+    appearance: Rc<Cell<RowAppearance>>,
     /// Lower-case VIP addresses; their rows get a star.
     vips: Rc<RefCell<HashSet<String>>>,
-    /// Contact photos, read as rows ask for them. None, or none on disk
-    /// while contacts are off, and rows show no face at all.
+    /// Saved contact photos, read as visible rows ask for them.
     photos: Rc<RefCell<Option<Rc<ContactPhotos>>>>,
+    /// Automatic company logos resolved by sender domain.
+    logos: Rc<RefCell<Option<Rc<SenderLogos>>>>,
     /// The row widgets the list made, which it recycles as it scrolls.
     made: Rc<RefCell<Vec<glib::WeakRef<ThreadRow>>>>,
+    /// Rows that left the list, while the space they leave closes.
+    motion: Rc<RefCell<motion::Motion>>,
+    /// Asks which rows on screen need previews (`connect_previews`).
+    ask_previews: RefCell<Option<Rc<dyn Fn()>>>,
     /// Draws one row for the item it holds.
     bind: Rc<dyn Fn(&gtk::ListItem)>,
     muted: Cell<bool>,
@@ -102,6 +123,7 @@ impl ThreadList {
     pub fn new(
         on_select: impl Fn(Picked) + 'static,
         on_search: impl Fn(String) + 'static,
+        on_delete: impl Fn(Row) + 'static,
     ) -> Rc<ThreadList> {
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
         let selection = gtk::MultiSelection::new(Some(store.clone()));
@@ -168,18 +190,24 @@ impl ThreadList {
             row.add_controller(source);
             item.set_child(Some(&row));
         });
-        let appearance = Rc::new(Cell::new((
-            crate::settings::PreviewLines::Two,
-            true,
-            false,
-            true,
-        )));
+        let appearance = Rc::new(Cell::new(RowAppearance {
+            lines: PreviewLines::Two,
+            bold: true,
+            bold_senders: false,
+            avatar: Some(AvatarLayout::PortraitColumn),
+        }));
         let row_appearance = Rc::clone(&appearance);
         let shown = Rc::clone(&show_accounts);
         let vips: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
         let starred_people = Rc::clone(&vips);
         let photos: Rc<RefCell<Option<Rc<ContactPhotos>>>> = Rc::default();
         let faces = Rc::clone(&photos);
+        let logos: Rc<RefCell<Option<Rc<SenderLogos>>>> = Rc::default();
+        let company_logos = Rc::clone(&logos);
+        let deleter: Rc<dyn Fn(Row)> = Rc::new(on_delete);
+        let row_deleter = Rc::clone(&deleter);
+        let moving: Rc<RefCell<motion::Motion>> = Rc::default();
+        let dressing = Rc::clone(&moving);
         let bind: Rc<dyn Fn(&gtk::ListItem)> = Rc::new(move |item| {
             let (Some(row), Some(object)) = (
                 item.child().and_downcast::<ThreadRow>(),
@@ -192,19 +220,34 @@ impl ThreadList {
             // recipient's, not the sender's own.
             let sender = super::thread_row::person(&thread).1.to_lowercase();
             let vip = starred_people.borrow().contains(&sender);
-            let (lines, bold, bold_senders, show_avatars) = row_appearance.get();
-            let faces = faces
-                .borrow()
-                .clone()
-                .filter(|faces| show_avatars && faces.any());
-            let photo = faces.as_ref().and_then(|faces| faces.texture(&sender));
-            let avatar = match (&faces, &photo) {
-                (None, _) => Avatar::Hidden,
-                (Some(_), Some(photo)) => Avatar::Photo(photo),
-                (Some(_), None) => Avatar::Initials,
-            };
-            row.bind(&thread, shown.get(), vip, avatar);
-            row.set_appearance(&thread, lines, bold, bold_senders);
+            let appearance = row_appearance.get();
+            let photo = appearance.avatar.and_then(|_| {
+                faces
+                    .borrow()
+                    .as_ref()
+                    .and_then(|photos| photos.texture(&sender))
+                    .or_else(|| {
+                        company_logos
+                            .borrow()
+                            .as_ref()
+                            .and_then(|logos| logos.texture(&sender))
+                    })
+            });
+            row.bind(&thread, shown.get(), vip, appearance.avatar, photo.as_ref());
+            row.set_appearance(
+                &thread,
+                appearance.lines,
+                appearance.bold,
+                appearance.bold_senders,
+            );
+            let (delete, target) = (Rc::clone(&row_deleter), (*thread).clone());
+            row.set_delete(Rc::new(move || delete(target.clone())));
+            // A widget bound while rows glide takes its part of the motion,
+            // so a recycled tile keeps no gap that is not its own.
+            let motion = dressing.borrow();
+            if !motion.idle() {
+                motion.dress(&row);
+            }
         });
         let binds = Rc::clone(&bind);
         factory.connect_bind(move |_, item| {
@@ -341,6 +384,7 @@ impl ThreadList {
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
         toolbar.add_top_bar(&categories_slot);
+        toolbar.add_top_bar(&filters.bar);
         toolbar.add_top_bar(&search_bar);
         toolbar.add_top_bar(&banner);
         let grant_bars = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -405,7 +449,10 @@ impl ThreadList {
             appearance,
             vips,
             photos,
+            logos,
             made,
+            motion: moving,
+            ask_previews: RefCell::new(None),
             bind,
             muted: Cell::new(false),
             navigation: RefCell::new(Navigation::default()),
@@ -442,6 +489,36 @@ impl ThreadList {
                 on_search(query);
             }
         });
+        // The Norvi build keeps the search box open at the top of the
+        // list: no toggle to open or close it. It lives in the header
+        // itself — Compose to its left, Filters to its right — and the
+        // mailbox title goes, so the box leads the column.
+        if crate::packaging::BUILT_FOR == crate::packaging::Packaging::Norvi {
+            list.search_button.set_visible(false);
+            list.search_bar.set_search_mode(true);
+            list.header.remove(&list.compose_button);
+            list.header.remove(&list.filters.button);
+            if let Some(titles) = list.title.parent() {
+                titles.set_visible(false);
+            }
+            list.search_entry.unparent();
+            list.header.pack_start(&list.compose_button);
+            // The search box is the header's title, so it takes whatever
+            // width the window gives the centre instead of sitting at
+            // its natural width on the left. Shorten the placeholder so it
+            // never truncates mid-word inside the header bar, keeping the
+            // operator hint on hover.
+            list.search_entry
+                .set_placeholder_text(Some(&gettext("Search mail")));
+            list.search_entry
+                .set_tooltip_text(Some(&gettext("Search mail, e.g. from:ann has:attachment")));
+            list.search_entry.set_hexpand(true);
+            list.search_entry.set_halign(gtk::Align::Fill);
+            list.header.set_title_widget(Some(&list.search_entry));
+            list.header.set_show_title(true);
+            list.header.pack_end(&list.filters.button);
+            list.search_bar.set_visible(false);
+        }
         list
     }
 
@@ -506,12 +583,20 @@ impl ThreadList {
                 self.compose_button.remove_css_class(class);
             }
             // New sits at the outer end with Search inside it, so Search
-            // comes off and goes back after New.
-            self.header.remove(&self.search_button);
-            self.header.remove(&self.filters.button);
-            self.header.pack_end(&self.compose_button);
-            self.header.pack_end(&self.search_button);
-            self.header.pack_end(&self.filters.button);
+            // comes off and goes back after New. The Norvi header keeps
+            // its pinned search row instead and is left as built.
+            if crate::packaging::BUILT_FOR != crate::packaging::Packaging::Norvi {
+                self.header.remove(&self.search_button);
+                self.header.remove(&self.filters.button);
+                self.header.pack_end(&self.compose_button);
+                self.header.pack_end(&self.search_button);
+                self.header.pack_end(&self.filters.button);
+            } else {
+                // Back from the phone layout: Compose goes left of the
+                // search box again. The title widget stays in place in
+                // both layouts; reassigning it would not reparent it.
+                self.header.pack_start(&self.compose_button);
+            }
         }
         self.toolbar.set_reveal_bottom_bars(layout.new_below);
     }
@@ -552,11 +637,34 @@ impl ThreadList {
         self.rebind();
     }
 
+    /// Hands the list the automatic company logo resolver. Logos not in memory
+    /// arrive asynchronously and redraw only the visible rows of that domain.
+    pub(crate) fn set_logos(self: &Rc<Self>, logos: Rc<SenderLogos>) {
+        let list = Rc::downgrade(self);
+        logos.on_texture(move |domains| match list.upgrade() {
+            Some(list) => {
+                list.logos_arrived(domains);
+                true
+            }
+            None => false,
+        });
+        *self.logos.borrow_mut() = Some(logos);
+        self.rebind();
+    }
+
     /// Draws again the rows on screen whose person's photo just arrived.
     fn photos_arrived(&self, addresses: &[String]) {
         self.redraw_made(|thread| {
             let person = super::thread_row::person(thread).1;
             addresses.iter().any(|a| a.eq_ignore_ascii_case(person))
+        });
+    }
+
+    /// Draws again the rows on screen whose sender domain logo just arrived.
+    fn logos_arrived(&self, domains: &[String]) {
+        self.redraw_made(|thread| {
+            let person = super::thread_row::person(thread).1;
+            SenderLogos::matches_domains(person, domains)
         });
     }
 
@@ -581,40 +689,91 @@ impl ThreadList {
 
     pub fn set_appearance(
         &self,
-        lines: crate::settings::PreviewLines,
+        lines: PreviewLines,
         bold: bool,
         bold_senders: bool,
-        show_avatars: bool,
+        avatar: Option<AvatarLayout>,
     ) {
-        let appearance = (lines, bold, bold_senders, show_avatars);
+        let appearance = RowAppearance {
+            lines,
+            bold,
+            bold_senders,
+            avatar,
+        };
         if self.appearance.replace(appearance) != appearance {
             self.rebind();
+            self.ask_previews();
         }
     }
 
-    /// Checks the viewport rather than all bound rows, which GTK also keeps offscreen.
+    /// Hands `visible` the rows on screen that need previews, checking the
+    /// viewport rather than all bound rows, which GTK also keeps offscreen.
+    /// The list asks only when the answer can have changed: a scroll, a
+    /// resize, the list showing or hiding, new rows, or a new appearance.
+    /// Changes that come within `PREVIEW_PAUSE` of each other share one ask.
     pub fn connect_previews(
         self: &Rc<Self>,
         visible: impl Fn(Vec<mailrs_domain::Target>) + 'static,
     ) {
-        let weak = Rc::downgrade(self);
-        glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
-            let Some(list) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            let targets = list.visible_previews();
-            visible(targets);
-            glib::ControlFlow::Continue
+        let (weak, visible, pending) = (
+            Rc::downgrade(self),
+            Rc::new(visible),
+            Rc::new(Cell::new(false)),
+        );
+        let ask: Rc<dyn Fn()> = Rc::new(move || {
+            if pending.replace(true) {
+                return;
+            }
+            let (weak, visible, pending) = (weak.clone(), Rc::clone(&visible), Rc::clone(&pending));
+            glib::timeout_add_local_once(PREVIEW_PAUSE, move || {
+                pending.set(false);
+                let Some(list) = weak.upgrade() else { return };
+                if !list.view.is_mapped() {
+                    return visible(Vec::new());
+                }
+                // Rows a scroll brings in are bound and placed at the next layout.
+                crate::ui::after_layout(&list.view, move || {
+                    if let Some(list) = weak.upgrade() {
+                        visible(list.visible_previews());
+                    }
+                });
+            });
         });
+        let adjustment = self.scroller.vadjustment();
+        let again = Rc::clone(&ask);
+        adjustment.connect_value_changed(move |_| again());
+        let again = Rc::clone(&ask);
+        adjustment.connect_changed(move |_| again());
+        let again = Rc::clone(&ask);
+        self.view.connect_map(move |_| again());
+        let again = Rc::clone(&ask);
+        self.view.connect_unmap(move |_| again());
+        ask();
+        self.ask_previews.replace(Some(ask));
+    }
+
+    /// Asks again which rows need previews, after the rows changed.
+    fn ask_previews(&self) {
+        let ask = self.ask_previews.borrow().clone();
+        if let Some(ask) = ask {
+            ask();
+        }
     }
 
     fn visible_previews(&self) -> Vec<mailrs_domain::Target> {
-        if self.appearance.get().0 == crate::settings::PreviewLines::None || !self.view.is_mapped()
+        if self.appearance.get().lines == PreviewLines::None || !self.view.is_mapped()
         {
             return Vec::new();
         }
         let mut visible = Vec::new();
-        for row in self.made.borrow().iter().filter_map(|row| row.upgrade()) {
+        // GTK keeps the focus and anchor rows unmapped, with stale bounds.
+        for row in self
+            .made
+            .borrow()
+            .iter()
+            .filter_map(|row| row.upgrade())
+            .filter(|row| row.is_mapped())
+        {
             let Some(bounds) = row.compute_bounds(&self.scroller) else {
                 continue;
             };
@@ -703,26 +862,47 @@ impl ThreadList {
     }
 
     /// The line under the empty list's title, saying what fills the
-    /// mailbox; empty for none.
+    /// mailbox; empty for none. The status page reads its description as
+    /// markup, so the text is escaped: a plugin's line must not become a
+    /// link that opens any address outside the sandbox.
     pub fn set_empty_description(&self, description: &str) {
-        self.empty
-            .set_description((!description.is_empty()).then_some(description));
+        self.empty.set_description(
+            (!description.is_empty())
+                .then(|| glib::markup_escape_text(description))
+                .as_deref(),
+        );
     }
 
     /// Updates the list with one splice, keeping the selected rows selected
-    /// when they are still present.
+    /// when they are still present. The rows land still.
     pub fn set_rows(&self, rows: Vec<Row>, empty_title: &str, empty_icon: &str) {
+        self.put_rows(rows, empty_title, empty_icon, &[]);
+    }
+
+    /// `set_rows`, where the rows at `leaving`, positions in the rows held
+    /// now, glide out (`motion`).
+    fn put_rows(&self, rows: Vec<Row>, empty_title: &str, empty_icon: &str, leaving: &[usize]) {
         let keys = self.selected_keys();
         self.muted.set(true);
         let old = self.rows.replace(rows);
         {
             let new = self.rows.borrow();
             if let Some(change) = splice(&old, &new) {
-                let added: Vec<glib::BoxedAnyObject> = new[change.added]
+                let added: Vec<glib::BoxedAnyObject> = new[change.added.clone()]
                     .iter()
                     .map(|row| glib::BoxedAnyObject::new(Rc::clone(row)))
                     .collect();
+                let next = motion::plan(self, &old, leaving, &change, &added);
+                // Bind runs inside the splice and dresses new rows from the
+                // motion. A splice with no motion of its own ends a glide.
+                let moving = motion::swap(&self.motion, next);
                 self.store.splice(change.position, change.removed, &added);
+                // A splice frees the tiles it no longer needs; every glide
+                // frame walks `made`, so their rows must not pile up there.
+                self.made.borrow_mut().retain(|row| row.upgrade().is_some());
+                if moving {
+                    motion::play(self);
+                }
             }
         }
         self.reselect(&keys);
@@ -736,6 +916,7 @@ impl ThreadList {
             } else {
                 "list"
             });
+        self.ask_previews();
     }
 
     /// Adds a page of older rows at the end, leaving the selection alone.
@@ -753,6 +934,7 @@ impl ThreadList {
         self.store.splice(at, 0, &added);
         self.muted.set(false);
         self.stack.set_visible_child_name("list");
+        self.ask_previews();
     }
 
     /// Puts fresh rows in place of the ones belonging to `changed` threads.
@@ -847,6 +1029,15 @@ impl ThreadList {
             .collect()
     }
 
+    /// Whether the list holds a row of the thread, without selecting it.
+    #[cfg(test)]
+    pub fn lists(&self, account_id: AccountId, thread_id: &str) -> bool {
+        self.rows
+            .borrow()
+            .iter()
+            .any(|row| row.account_id == account_id && row.id == thread_id)
+    }
+
     /// Selects a row alone: the thread's first row, or the given message's row.
     pub fn select(&self, account_id: AccountId, thread_id: &str, message_id: Option<&str>) {
         let position = self.rows.borrow().iter().position(|t| {
@@ -906,14 +1097,23 @@ impl ThreadList {
         rows.get(at).map(|row| (**row).clone())
     }
 
-    /// Keeps only the rows `keep` accepts, leaving the rest selected as they were.
+    /// Keeps only the rows `keep` accepts, leaving the rest selected as they
+    /// were. Every row a person archives, deletes or moves leaves through
+    /// here, so the rows below glide up into its place.
     pub fn retain(&self, keep: impl Fn(&ThreadSummary) -> bool) {
+        let mut leaving = Vec::new();
         let rows: Vec<Row> = self
             .rows
             .borrow()
             .iter()
-            .filter(|r| keep(r))
-            .map(Rc::clone)
+            .enumerate()
+            .filter_map(|(at, row)| {
+                let kept = keep(row);
+                if !kept {
+                    leaving.push(at);
+                }
+                kept.then(|| Rc::clone(row))
+            })
             .collect();
         let title = self.empty.title().to_string();
         let icon = self
@@ -921,7 +1121,7 @@ impl ThreadList {
             .icon_name()
             .map(|i| i.to_string())
             .unwrap_or_default();
-        self.set_rows(rows, &title, &icon);
+        self.put_rows(rows, &title, &icon, &leaving);
     }
 
     /// Runs `open` with a row that was double-clicked or activated with Enter.
@@ -949,6 +1149,12 @@ impl ThreadList {
     }
 
     pub fn close_search(&self) {
+        // The Norvi search box never closes; leaving a search there
+        // clears what was typed instead.
+        if crate::packaging::BUILT_FOR == crate::packaging::Packaging::Norvi {
+            self.search_entry.set_text("");
+            return;
+        }
         self.search_bar.set_search_mode(false);
     }
 
@@ -1143,7 +1349,23 @@ pub(crate) mod checks {
         super::pull::checks::run();
         crate::ui::thread_row::check_appearance();
         filters::check();
-        let list = ThreadList::new(|_| {}, |_| {});
+        let list = ThreadList::new(|_| {}, |_| {}, |_| {});
+        if crate::packaging::BUILT_FOR == crate::packaging::Packaging::Norvi {
+            let parent = list
+                .search_entry
+                .parent()
+                .expect("the search is in the header");
+            list.search_entry.set_text("from:ann");
+            for _ in 0..2 {
+                list.set_narrow(true);
+                list.set_narrow(false);
+                assert_eq!(list.search_entry.parent(), Some(parent.clone()));
+                assert_eq!(list.search_entry.text(), "from:ann");
+            }
+            list.close_search();
+            assert!(list.search_entry.text().is_empty());
+            assert!(list.search_entry.is_visible());
+        }
         let calls = Rc::new(Cell::new(0));
         let clicked = Rc::clone(&calls);
         list.connect_more(move || clicked.set(clicked.get() + 1));
@@ -1246,6 +1468,397 @@ pub(crate) mod checks {
         );
         list.show_loading();
         assert!(!list.more.is_visible());
+        let description = "<a href=\"file:///\">x</a> & y";
+        list.set_empty_description(description);
+        assert!(
+            crate::ui::preferences::dialog::descendants(list.empty.upcast_ref())
+                .iter()
+                .filter_map(|widget| widget.downcast_ref::<gtk::Label>())
+                .any(|label| label.text() == description),
+            "the empty list shows its description as written"
+        );
+        motion_checks();
+        long_list_checks();
+    }
+
+    /// GTK keeps widgets for some two hundred rows. In a longer list a
+    /// removal brings a row into reach, and GTK makes and binds its widget
+    /// inside the splice, with the motion already set.
+    fn long_list_checks() {
+        let settings = gtk::Settings::default().expect("the checks have a display");
+        let animated = settings.is_gtk_enable_animations();
+        settings.set_gtk_enable_animations(true);
+        let slot: Rc<std::cell::OnceCell<std::rc::Weak<ThreadList>>> = Rc::default();
+        let held = Rc::clone(&slot);
+        let list = ThreadList::new(
+            |_| {},
+            |_| {},
+            move |row| {
+                if let Some(list) = held.get().and_then(std::rc::Weak::upgrade) {
+                    list.retain(|kept| kept.id != row.id);
+                }
+            },
+        );
+        slot.set(Rc::downgrade(&list))
+            .expect("the list is made once");
+        let navigation = adw::NavigationView::new();
+        navigation.add(&list.page);
+        let window = adw::Window::builder()
+            .default_width(390)
+            .default_height(640)
+            .content(&navigation)
+            .build();
+        window.present();
+        let rows: Vec<Row> = (0..600)
+            .map(|n| {
+                Rc::new(ThreadSummary {
+                    account_id: 1,
+                    id: n.to_string(),
+                    from: "Ann".into(),
+                    subject: format!("Plans {n}"),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        list.set_rows(rows, "No Mail", "mail-unread-symbolic");
+        assert!(
+            spin_until(|| tiles(&list).get(4).is_some_and(|(_, y, _)| *y > 0.0)),
+            "the rows reach the screen"
+        );
+        spin_frames(&list, 2);
+        let live = || {
+            let made = list.made.borrow();
+            made.iter().filter(|row| row.upgrade().is_some()).count()
+        };
+        let made = live();
+        assert!(made < 600, "GTK keeps a widget for every row: {made}");
+        let first = list.made.borrow().iter()
+            .filter_map(|row| row.upgrade())
+            .find(|row| id_of(row) == "0")
+            .expect("the first row is bound");
+        let face = crate::ui::preferences::dialog::descendants(first.upcast_ref())
+            .into_iter()
+            .find_map(|widget| widget.downcast::<adw::Avatar>().ok())
+            .expect("the bound row has an avatar");
+        assert!(face.is_visible(), "initials show before contacts load");
+        list.set_photos(Rc::new(ContactPhotos::new()));
+        assert!(face.is_visible(), "an empty address book still shows initials");
+        list.set_appearance(PreviewLines::Two, true, false, Some(AvatarLayout::Inline));
+        assert_eq!(face.size(), 24);
+        list.set_appearance(PreviewLines::Two, true, false, None);
+        assert!(!face.is_visible());
+        list.set_appearance(PreviewLines::Two, true, false, Some(AvatarLayout::PortraitColumn));
+        assert_eq!(face.size(), 34);
+        drop(first);
+        drop(face);
+
+        list.retain(|row| row.id != "1");
+        spin_frames(&list, 3);
+        assert_eq!(live(), made, "a row made while rows glide keeps its widget");
+
+        // A row's own Delete button takes the row out inside its click.
+        let third = list
+            .made
+            .borrow()
+            .iter()
+            .filter_map(|row| row.upgrade())
+            .find(|row| id_of(row) == "3")
+            .expect("row 3 has a widget");
+        third.press_delete();
+        drop(third);
+        assert!(!ids(&list).contains(&"3".to_string()), "the row is gone");
+        spin_frames(&list, 3);
+        assert_eq!(live(), made, "the row made in its place keeps its widget");
+        assert!(spin_until(|| list.motion.borrow().idle()), "the gaps close");
+
+        // Another mailbox's rows take new tiles and free the old ones,
+        // which the list forgets rather than walking on every glide frame.
+        for mailbox in ["Work", "Home"] {
+            let other: Vec<Row> = (0..600)
+                .map(|n| {
+                    Rc::new(ThreadSummary {
+                        account_id: 1,
+                        id: format!("{mailbox} {n}"),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            list.set_rows(other, "No Mail", "mail-unread-symbolic");
+            spin_frames(&list, 2);
+        }
+        assert_eq!(
+            list.made.borrow().len(),
+            live(),
+            "the list holds only the rows it still shows"
+        );
+        window.close();
+        settings.set_gtk_enable_animations(animated);
+    }
+
+    /// Rows a person removes glide out (`motion`), and nothing else moves.
+    fn motion_checks() {
+        let settings = gtk::Settings::default().expect("the checks have a display");
+        let animated = settings.is_gtk_enable_animations();
+        settings.set_gtk_enable_animations(true);
+        let list = ThreadList::new(|_| {}, |_| {}, |_| {});
+        let navigation = adw::NavigationView::new();
+        navigation.add(&list.page);
+        let window = adw::Window::builder()
+            .default_width(390)
+            .default_height(640)
+            .content(&navigation)
+            .build();
+        window.present();
+        let rows: Vec<Row> = (0..40)
+            .map(|n| {
+                Rc::new(ThreadSummary {
+                    account_id: 1,
+                    id: n.to_string(),
+                    from: "Ann".into(),
+                    subject: format!("Plans {n}"),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let asked: Rc<RefCell<Vec<Vec<mailrs_domain::Target>>>> = Rc::default();
+        let asking = Rc::clone(&asked);
+        list.connect_previews(move |targets| asking.borrow_mut().push(targets));
+        list.set_rows(rows, "No Mail", "mail-unread-symbolic");
+        assert!(list.motion.borrow().idle(), "a first load lands still");
+        // Rows map before their first layout, with no place yet.
+        assert!(
+            spin_until(|| tiles(&list).get(4).is_some_and(|(_, y, _)| *y > 0.0)),
+            "the rows reach the screen"
+        );
+        assert!(
+            spin_until(|| asked.borrow().last().is_some_and(|targets| {
+                targets.contains(&mailrs_domain::Target::thread(1, "0"))
+            })),
+            "the rows that land ask for their previews: {:?}",
+            asked.borrow().last()
+        );
+        spin_frames(&list, 2);
+        // The gaps lean on list item margins and on drawing outside the
+        // tile, seen to work on GTK 4.22 only; before it the rows land still.
+        if gtk::minor_version() < 22 {
+            list.retain(|row| row.id != "1");
+            assert!(list.motion.borrow().idle());
+            window.close();
+            settings.set_gtk_enable_animations(animated);
+            return;
+        }
+
+        let before = tiles(&list);
+        list.retain(|row| row.id != "1");
+        assert!(
+            !ids(&list).contains(&"1".to_string()),
+            "the store changes at once"
+        );
+        assert!(
+            gaps(&list).iter().any(|(id, gap)| id == "2" && *gap > 0),
+            "the row under the one that left keeps its space: {:?}, rows {before:?}, motion on {}",
+            gaps(&list),
+            crate::ui::animations_on()
+        );
+        assert!(!list.motion.borrow().idle());
+        assert!(
+            spin_until(|| list.motion.borrow().idle() && gaps(&list).is_empty()),
+            "the gap closes: {:?}",
+            gaps(&list)
+        );
+
+        // Rapid triage: the second removal folds the first gap into its own.
+        list.retain(|row| row.id != "2");
+        list.retain(|row| row.id != "3");
+        let open = gaps(&list);
+        assert_eq!(open.len(), 1, "one gap is open: {open:?}");
+        assert_eq!(open[0].0, "4");
+        assert!(spin_until(
+            || list.motion.borrow().idle() && gaps(&list).is_empty()
+        ));
+
+        // A row the top edge cuts off leaves at once, as it always did:
+        // a gap there would scroll the rows on screen. Scrolled straight
+        // from the top, GTK anchors the list on the row at the edge and the
+        // next row takes its place, motion or not; scrolled from anywhere
+        // else, as a wheel does, it keeps the rows on screen where they are.
+        let adjustment = list.scroller.vadjustment();
+        let (_, y, height) = tiles(&list)[3].clone();
+        let cut_off = f64::from(y + height / 2.0);
+        adjustment.set_value(cut_off + 30.0);
+        spin_frames(&list, 2);
+        adjustment.set_value(cut_off);
+        spin_frames(&list, 3);
+        let shown = tiles(&list);
+        let cut = shown
+            .iter()
+            .find(|(_, y, height)| *y < 0.0 && y + height > 0.0)
+            .expect("a row is cut off at the top")
+            .0
+            .clone();
+        let (first, top, _) = shown
+            .iter()
+            .find(|(_, y, _)| *y >= 0.0)
+            .expect("a row shows whole")
+            .clone();
+        list.retain(|row| row.id != cut);
+        assert!(gaps(&list).is_empty());
+        assert!(list.motion.borrow().idle());
+        spin_frames(&list, 3);
+        assert!(gaps(&list).is_empty());
+        let now = tiles(&list)
+            .into_iter()
+            .find(|(id, _, _)| *id == first)
+            .expect("the first whole row stays on screen")
+            .1;
+        assert!(
+            (now - top).abs() < 1.0,
+            "row {first} moved from {top} to {now}"
+        );
+        adjustment.set_value(0.0);
+        spin_frames(&list, 3);
+
+        // A listing that lands while rows glide ends the glide at once,
+        // unless it changes nothing.
+        let leaving = tiles(&list)[1].0.clone();
+        list.retain(|row| row.id != leaving);
+        assert!(!list.motion.borrow().idle());
+        let same = list.rows.borrow().clone();
+        list.set_rows(same, "No Mail", "mail-unread-symbolic");
+        assert!(
+            !list.motion.borrow().idle(),
+            "an equal listing lets it glide"
+        );
+        let fewer: Vec<Row> = list
+            .rows
+            .borrow()
+            .iter()
+            .filter(|row| row.id != "30")
+            .cloned()
+            .collect();
+        list.set_rows(fewer, "No Mail", "mail-unread-symbolic");
+        assert!(list.motion.borrow().idle());
+        assert!(gaps(&list).is_empty(), "{:?}", gaps(&list));
+        spin_frames(&list, 2);
+
+        // The desktop's settings stop the motion.
+        settings.set_gtk_enable_animations(false);
+        assert!(!crate::ui::animations_on());
+        let leaving = tiles(&list)[1].0.clone();
+        let seen = asked.borrow().len();
+        list.retain(|row| row.id != leaving);
+        assert!(list.motion.borrow().idle());
+        assert!(gaps(&list).is_empty());
+
+        // A change asks once which rows need previews; then, with nothing
+        // changing, the list stays quiet. It used to ask every 250 ms.
+        assert!(spin_until(|| asked.borrow().len() > seen), "a change asks");
+        let quiet = asked.borrow().len();
+        let wait = glib::MainLoop::new(None, false);
+        let done = wait.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(700), move || done.quit());
+        wait.run();
+        assert_eq!(
+            asked.borrow().len(),
+            quiet,
+            "nothing changed, yet the list asked"
+        );
+        settings.set_gtk_enable_animations(true);
+        const REDUCED: &str = "gtk-interface-reduced-motion";
+        if let Some(reduced) = settings.find_property(REDUCED)
+            && let Some(reduce) = glib::EnumClass::with_type(reduced.value_type())
+                .and_then(|class| class.to_value_by_nick("reduce"))
+        {
+            let before = settings.property_value(REDUCED);
+            settings.set_property_from_value(REDUCED, &reduce);
+            assert!(!crate::ui::animations_on());
+            spin_frames(&list, 2);
+            let leaving = tiles(&list)[1].0.clone();
+            list.retain(|row| row.id != leaving);
+            assert!(list.motion.borrow().idle());
+            assert!(gaps(&list).is_empty());
+            settings.set_property_from_value(REDUCED, &before);
+        }
+        assert!(crate::ui::animations_on());
+        window.close();
+        settings.set_gtk_enable_animations(animated);
+    }
+
+    /// The thread ids in the list's store, in order.
+    fn ids(list: &ThreadList) -> Vec<String> {
+        (0..list.store.n_items())
+            .filter_map(|at| list.store.item(at).and_downcast::<glib::BoxedAnyObject>())
+            .map(|object| object.borrow::<Row>().id.clone())
+            .collect()
+    }
+
+    /// The thread id a row widget shows, empty for none.
+    fn id_of(row: &ThreadRow) -> String {
+        row.item()
+            .and_then(|item| item.item())
+            .and_downcast::<glib::BoxedAnyObject>()
+            .map(|object| object.borrow::<Row>().id.clone())
+            .unwrap_or_default()
+    }
+
+    /// Every tile holding a gap open, by the thread id its row shows.
+    fn gaps(list: &ThreadList) -> Vec<(String, i32)> {
+        list.made
+            .borrow()
+            .iter()
+            .filter_map(|row| row.upgrade())
+            .filter_map(|row| {
+                let gap = row.parent()?.margin_top();
+                (gap > 0).then(|| (id_of(&row), gap))
+            })
+            .collect()
+    }
+
+    /// The rows on screen from the top: thread id, and the tile's top and
+    /// height in the list.
+    fn tiles(list: &ThreadList) -> Vec<(String, f32, f32)> {
+        let mut tiles: Vec<(String, f32, f32)> = list
+            .made
+            .borrow()
+            .iter()
+            .filter_map(|row| row.upgrade())
+            .filter(|row| row.is_mapped())
+            .filter_map(|row| {
+                let bounds = row.parent()?.compute_bounds(&list.view)?;
+                Some((id_of(&row), bounds.y(), bounds.height()))
+            })
+            .collect();
+        tiles.sort_by(|a, b| a.1.total_cmp(&b.1));
+        tiles
+    }
+
+    /// Runs the main loop until `done` holds, for at most two seconds, and
+    /// says whether it did.
+    fn spin_until(done: impl Fn() -> bool) -> bool {
+        let context = glib::MainContext::default();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !done() {
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            while context.iteration(false) {}
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        true
+    }
+
+    /// Runs the main loop until the list has drawn `frames` more frames, so
+    /// a change has been laid out. A tick asks for each next frame, which
+    /// one redraw alone would not.
+    fn spin_frames(list: &ThreadList, frames: u32) {
+        let ticks = Rc::new(Cell::new(0));
+        let count = Rc::clone(&ticks);
+        let tick = list.view.add_tick_callback(move |_, _| {
+            count.set(count.get() + 1);
+            glib::ControlFlow::Continue
+        });
+        assert!(spin_until(|| ticks.get() > frames), "the list draws");
+        tick.remove();
     }
 
     fn save_shots(list: &ThreadList, directory: &std::path::Path) {

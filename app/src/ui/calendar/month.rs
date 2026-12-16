@@ -20,6 +20,7 @@ use mailrs_domain::{AccountId, EpochMillis};
 
 use super::block::{self, EventBlock, EventKey, key_of};
 use super::layout;
+use super::motion::{self, Motion};
 use super::range::{Range, ViewKind};
 use super::time_grid::{focused_key, focused_occurrence};
 use super::words;
@@ -48,6 +49,8 @@ type DayActivated = dyn Fn(NaiveDate);
 type DayClicked = dyn Fn(NaiveDate);
 type EventActivated = dyn Fn(&MonthGrid, &Occurrence, &gtk::Widget);
 type EventEdited = dyn Fn(&MonthGrid, &Occurrence);
+type EventMenu = dyn Fn(&MonthGrid, &Occurrence, &gtk::Widget, Option<(f64, f64)>);
+type SlotMenu = dyn Fn(&MonthGrid, NaiveDate, f64, f64);
 type MoreClicked = dyn Fn(&MonthGrid, &[Occurrence], &gtk::Widget);
 type RowsChanged = dyn Fn(Vec<usize>);
 type Moved = dyn Fn(&MonthGrid, &Occurrence, super::drag::Landing);
@@ -103,6 +106,8 @@ mod imp {
         /// Each week row's height from the last allocation, for finding
         /// the cell under the pointer.
         pub(super) heights: RefCell<Vec<i32>>,
+        /// How the blocks move from the last refill to this one.
+        pub(super) motion: Rc<Motion>,
     }
 
     #[glib::object_subclass]
@@ -119,6 +124,7 @@ mod imp {
         }
 
         fn dispose(&self) {
+            self.motion.finish();
             for (item, _) in self.items.borrow_mut().drain(..) {
                 item.unparent();
             }
@@ -203,15 +209,13 @@ mod imp {
             for (item, place) in self.items.borrow().iter() {
                 let (left, w) = span_of(place);
                 let y = tops[place.week] + heading + place.line as i32 * line;
-                allocate_at(
+                self.motion.allocate(
                     item,
-                    mirrored(left, w),
-                    y as f32,
-                    w,
-                    (line - LINE_GAP) as f32,
+                    (mirrored(left, w), y as f32, w, (line - LINE_GAP) as f32),
                     baseline,
                 );
             }
+            self.motion.allocate_leaving(baseline);
 
             self.heights.replace(heights.clone());
             let rows: Vec<usize> = heights
@@ -276,11 +280,15 @@ impl MonthBody {
         body
     }
 
-    fn clear_items(&self) {
-        let items: Vec<(gtk::Widget, Place)> = self.imp().items.borrow_mut().drain(..).collect();
-        for (item, _) in items {
-            item.unparent();
-        }
+    /// Takes every bar, chip and "N more" button off the grid's list, for
+    /// the caller to unparent or let leave.
+    fn take_items(&self) -> Vec<gtk::Widget> {
+        self.imp()
+            .items
+            .borrow_mut()
+            .drain(..)
+            .map(|(item, _)| item)
+            .collect()
     }
 
     /// Adds `item` after its own week's cells, so it draws over them and
@@ -325,6 +333,8 @@ pub struct MonthGrid {
     /// Runs on a block's double click or Enter, over the popover a
     /// single click or Space opens.
     event_edited: RefCell<Option<Box<EventEdited>>>,
+    event_menu: RefCell<Option<Box<EventMenu>>>,
+    slot_menu: RefCell<Option<Box<SlotMenu>>>,
     more_clicked: RefCell<Option<Box<MoreClicked>>>,
     /// Each block on screen by the event it draws, so the view can point
     /// a popover at one it opens by name. Cleared on every rebuild. A bar
@@ -366,6 +376,8 @@ impl MonthGrid {
             day_clicked: RefCell::new(None),
             event_activated: RefCell::new(None),
             event_edited: RefCell::new(None),
+            event_menu: RefCell::new(None),
+            slot_menu: RefCell::new(None),
             more_clicked: RefCell::new(None),
             blocks: RefCell::new(Vec::new()),
             item_days: RefCell::new(Vec::new()),
@@ -391,7 +403,9 @@ impl MonthGrid {
             glib::idle_add_local_once(move || {
                 if let Some(grid) = weak.upgrade() {
                     grid.rebuild_queued.set(false);
-                    grid.rebuild();
+                    // A refold redraws at once.
+                    // shortcut: in a month showing "N more" a delete or create also refolds here and snaps its motion after a frame, carry the motion through a refold if that shows on the desktop.
+                    grid.rebuild(false);
                 }
             });
         });
@@ -435,6 +449,33 @@ impl MonthGrid {
             grid.drop_event();
         });
         this.widget.add_controller(drag);
+
+        let slot_click = gtk::GestureClick::builder()
+            .button(gdk::BUTTON_SECONDARY)
+            .build();
+        let weak = Rc::downgrade(&this);
+        slot_click.connect_pressed(move |gesture, _, x, y| {
+            let Some(grid) = weak.upgrade() else { return };
+            if let Some(picked) = grid.widget.pick(x, y, gtk::PickFlags::DEFAULT)
+                && (picked
+                    .ancestor(block::BlockButton::static_type())
+                    .is_some()
+                    || picked.has_css_class("month-more"))
+            {
+                return;
+            }
+            let Some(index) = grid.cell_at(x, y) else {
+                return;
+            };
+            let Some(&day) = grid.days.borrow().get(index) else {
+                return;
+            };
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            if let Some(f) = grid.slot_menu.borrow().as_ref() {
+                f(&grid, day, x, y);
+            }
+        });
+        this.widget.add_controller(slot_click);
         this
     }
 
@@ -459,6 +500,11 @@ impl MonthGrid {
             .enumerate()
             .filter_map(|(i, place)| Some((range.first + Days::new(i as u64), place.clone()?)))
             .collect();
+        let same_days = self
+            .shown
+            .borrow()
+            .as_ref()
+            .is_some_and(|shown| shown.0 == range);
         self.shown.replace(Some((
             range,
             occurrences.to_vec(),
@@ -466,7 +512,8 @@ impl MonthGrid {
             working_hours,
             places,
         )));
-        self.rebuild();
+        // Only a refill that may move needs where the blocks were drawn.
+        self.rebuild(same_days && crate::ui::animations_on());
     }
     /// Runs `f` with the date a day's own number was activated for.
     pub fn connect_day_activated(&self, f: impl Fn(NaiveDate) + 'static) {
@@ -711,6 +758,19 @@ impl MonthGrid {
         self.event_edited.replace(Some(Box::new(f)));
     }
 
+    /// Runs `f` when a block's context menu is requested.
+    pub fn connect_event_menu(
+        &self,
+        f: impl Fn(&MonthGrid, &Occurrence, &gtk::Widget, Option<(f64, f64)>) + 'static,
+    ) {
+        self.event_menu.replace(Some(Box::new(f)));
+    }
+
+    /// Runs `f` when the person right-clicks an empty day cell in Month view.
+    pub fn connect_slot_menu(&self, f: impl Fn(&MonthGrid, NaiveDate, f64, f64) + 'static) {
+        self.slot_menu.replace(Some(Box::new(f)));
+    }
+
     /// Runs `f` when a crowded day's "N more" button is clicked, with
     /// every occurrence of that day and the button to point a popover at.
     pub fn connect_more_clicked(
@@ -787,7 +847,9 @@ impl MonthGrid {
         ))
     }
 
-    fn rebuild(self: &Rc<Self>) {
+    /// Builds every cell and block again from what `show` last kept;
+    /// `animate` lets the blocks move from where they were drawn.
+    fn rebuild(self: &Rc<Self>, animate: bool) {
         let Some((range, occurrences, calendars, working_hours, places)) =
             self.shown.borrow().clone()
         else {
@@ -799,6 +861,7 @@ impl MonthGrid {
             .map(|i| range.first + Days::new(i))
             .collect();
         self.days.replace(days.clone());
+        let out_of_office = layout::out_of_office_days(&days, &occurrences, &chrono::Local);
 
         for (index, &day) in days.iter().enumerate() {
             let cell = &self.cells[index];
@@ -811,6 +874,9 @@ impl MonthGrid {
             }
             if !working_hours.is_working_day(day.weekday()) {
                 cell.add_css_class("shaded");
+            }
+            if out_of_office[index] {
+                cell.add_css_class("out-of-office");
             }
             let day_button = day_heading(day, today, month, places.get(&day).map(String::as_str));
             connect_day(self, &day_button, day);
@@ -828,7 +894,12 @@ impl MonthGrid {
             }
         }
 
-        self.widget.clear_items();
+        let before = if animate {
+            motion::drawn(&self.widget, &self.blocks.borrow())
+        } else {
+            Vec::new()
+        };
+        let removed = self.widget.take_items();
         let rows = self.rows.borrow().clone();
         let mut needs = Vec::with_capacity(WEEKS);
         let mut built = Vec::with_capacity(WEEKS);
@@ -856,6 +927,7 @@ impl MonthGrid {
                 let first_cell = week * 7 + segment.start;
                 let (colour, name) = calendar_of(o, &calendars);
                 let on_edit = edit_closure(self, (*o).clone());
+                let on_menu = menu_closure(self, (*o).clone());
                 let block = EventBlock::new(
                     o,
                     colour,
@@ -864,6 +936,7 @@ impl MonthGrid {
                     Some(days[first_cell]),
                     &chrono::Local,
                     on_edit,
+                    on_menu,
                 );
                 if *is_bar {
                     name_bar(&block.widget, o, name);
@@ -913,6 +986,10 @@ impl MonthGrid {
                 item_days.push((more.upcast(), week * 7 + column));
             }
         }
+        self.widget
+            .imp()
+            .motion
+            .start(self.widget.upcast_ref(), animate, before, &blocks, removed);
         self.blocks.replace(blocks);
         self.item_days.replace(item_days);
         self.widget.set_lines(needs, built);
@@ -1018,6 +1095,10 @@ fn connect_more(grid: &Rc<MonthGrid>, button: &gtk::Button, day: Vec<Occurrence>
 fn connect_event(grid: &Rc<MonthGrid>, button: &gtk::Button, occurrence: Occurrence) {
     let weak = Rc::downgrade(grid);
     button.connect_clicked(move |button| {
+        // A leaving block: a press made before the refill still ends in a click.
+        if !button.can_target() {
+            return;
+        }
         let Some(grid) = weak.upgrade() else { return };
         if let Some(f) = grid.event_activated.borrow().as_ref() {
             f(&grid, &occurrence, button.upcast_ref());
@@ -1033,6 +1114,16 @@ fn edit_closure(grid: &Rc<MonthGrid>, occurrence: Occurrence) -> Rc<dyn Fn()> {
         let Some(grid) = weak.upgrade() else { return };
         if let Some(f) = grid.event_edited.borrow().as_ref() {
             f(&grid, &occurrence);
+        }
+    })
+}
+
+fn menu_closure(grid: &Rc<MonthGrid>, occurrence: Occurrence) -> block::OnMenu {
+    let weak = Rc::downgrade(grid);
+    Rc::new(move |anchor, point| {
+        let Some(grid) = weak.upgrade() else { return };
+        if let Some(f) = grid.event_menu.borrow().as_ref() {
+            f(&grid, &occurrence, anchor, point);
         }
     })
 }

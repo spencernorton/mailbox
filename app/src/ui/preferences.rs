@@ -105,6 +105,7 @@ pub fn present(
     dialog.add(&appearance_page(app, &settings));
     let pending = Rc::new(RefCell::new(app.core.sync_config()));
     dialog.add(&sync_page(app, &pending, &narrow));
+    dialog.add(&super::plugins_prefs::page(app, &dialog.toasts));
     dialog.add(&super::assistant_prefs::page(app, &dialog.toasts));
     if focus.is_some() {
         dialog.set_visible_page(&accounts_page);
@@ -163,6 +164,16 @@ fn reading_page(app: &Rc<App>, settings: &Settings) -> adw::PreferencesPage {
         )),
         settings.inbox_categories,
         Change::InboxCategories,
+    ));
+    #[cfg(feature = "packaging-norvi")]
+    reading.add(&switch(
+        app,
+        &gettext("Search by Meaning"),
+        Some(&gettext(
+            "Find mail by what it means, not just its words. Downloads a model of about 130 MB once; indexing and searching stay on this computer",
+        )),
+        settings.semantic_search,
+        Change::SemanticSearch,
     ));
     reading.add(&switch(
         app,
@@ -253,6 +264,15 @@ fn appearance_page(app: &Rc<App>, settings: &Settings) -> adw::PreferencesPage {
     ));
     appearance.add(&combo(
         app,
+        &gettext("Dark Mail"),
+        Some(&gettext(
+            "How mail with its own colors, such as newsletters, shows in the dark style",
+        )),
+        settings.mail_colors,
+        Change::MailColors,
+    ));
+    appearance.add(&combo(
+        app,
         &gettext("Text Size"),
         None,
         settings.text_size,
@@ -283,15 +303,38 @@ fn appearance_page(app: &Rc<App>, settings: &Settings) -> adw::PreferencesPage {
         settings.bold_senders,
         Change::BoldSenders,
     ));
-    appearance.add(&switch(
+    let avatars = switch(
         app,
         &gettext("Show Avatars"),
         Some(&gettext(
-            "Show contact pictures or initials in the message list",
+            "Show contact photos, company logos, or initials in the message list",
         )),
         settings.show_avatars,
         Change::ShowAvatars,
-    ));
+    );
+    let layout = combo(
+        app,
+        &gettext("Sender Picture Layout"),
+        None,
+        settings.avatar_layout,
+        Change::AvatarLayout,
+    );
+    avatars
+        .bind_property("active", &layout, "sensitive")
+        .sync_create()
+        .build();
+    let company_logos = switch(
+        app,
+        &gettext("Automatic Company Logos"),
+        Some(&gettext(
+            "Look up logos for company sender domains when no contact photo is saved",
+        )),
+        settings.company_logos,
+        Change::CompanyLogos,
+    );
+    appearance.add(&avatars);
+    appearance.add(&layout);
+    appearance.add(&company_logos);
     // WebKitGTK takes the GPU by way of DMA-BUF buffers, which some
     // drivers, hybrid laptops and virtual machines leave blank. macOS's
     // engine has no such switch.
@@ -458,6 +501,16 @@ fn calendar_rows(app: &Rc<App>, settings: &Settings) -> Vec<gtk::Widget> {
         .upcast(),
         week_start_row(app, settings.week_start).upcast(),
         calendar_clock_row(app, settings.calendar_clock).upcast(),
+        switch(
+            app,
+            &gettext("Show Time Zone"),
+            Some(&gettext(
+                "Label the active time zone above the calendar hour column",
+            )),
+            settings.calendar_show_time_zone,
+            Change::CalendarShowTimeZone,
+        )
+        .upcast(),
         working_hours_row(app, settings.working_hours).upcast(),
     ]
 }

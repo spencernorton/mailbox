@@ -171,6 +171,9 @@ pub struct EventCard {
     /// Add a Note opened the note for the invitation on show, so a redraw
     /// of the same invitation keeps it open even while it is empty.
     note_opened: Cell<bool>,
+    /// Opens the event's call, for a link to a service the app knows.
+    join: gtk::Button,
+    join_url: RefCell<Option<String>>,
     add: gtk::Button,
     /// The calendars a file's events can go to, and the drop-down that
     /// picks one. Empty until the window has asked the account, and for
@@ -230,7 +233,7 @@ fn dashed(this: bool, answer: Option<Answer>) -> bool {
 }
 
 /// The answers in the order the card offers them.
-const ANSWERS: [Answer; 3] = [Answer::Yes, Answer::Maybe, Answer::No];
+const ANSWERS: [Answer; 3] = Answer::ALL;
 
 /// What goes between two parts of one line on the card.
 const DOT: &str = " · ";
@@ -395,6 +398,17 @@ impl EventCard {
             .build();
         name(&more, &gettext("More Answers"));
         answers.append(&more);
+        let join = gtk::Button::builder()
+            .child(
+                &adw::ButtonContent::builder()
+                    .icon_name("camera-video-symbolic")
+                    .label(gettext("Join Call"))
+                    .build(),
+            )
+            .css_classes(["invitation-pill"])
+            .visible(false)
+            .build();
+        name(&join, &gettext("Join Call"));
         let add = gtk::Button::builder()
             .child(
                 &adw::ButtonContent::builder()
@@ -445,6 +459,7 @@ impl EventCard {
             .child_spacing(8)
             .line_spacing(8)
             .build();
+        right.append(&join);
         right.append(&picker);
         right.append(&show_in_calendar);
         right.append(&add);
@@ -564,6 +579,8 @@ impl EventCard {
             buttons,
             note,
             note_opened: Cell::new(false),
+            join,
+            join_url: RefCell::new(None),
             add,
             targets: RefCell::new(Vec::new()),
             no_add: Cell::new(false),
@@ -628,6 +645,12 @@ impl EventCard {
         let act = Rc::clone(&on_action);
         card.show_in_calendar
             .connect_clicked(move |_| act(Action::ShowInCalendar));
+        let weak = Rc::downgrade(&card);
+        card.join.connect_clicked(move |button| {
+            if let Some(link) = weak.upgrade().and_then(|c| c.join_url.borrow().clone()) {
+                crate::ui::open_https(&link, button);
+            }
+        });
         let weak = Rc::downgrade(&card);
         card.add.connect_clicked(move |_| {
             if let Some(card) = weak.upgrade() {
@@ -1010,6 +1033,28 @@ impl EventCard {
             self.when.set_visible(false);
         }
         self.fill_events(showing);
+        // Only a service the app knows: the card shows whatever link the
+        // sender put in the file, and a click here skips the checks a
+        // link in the mail gets.
+        let join = (showing.also.is_empty() && event.card() != Card::News)
+            .then(|| {
+                crate::meeting::join_of(
+                    event.conference.as_deref(),
+                    event.location.as_deref().unwrap_or(""),
+                    event.description.as_deref().unwrap_or(""),
+                )
+            })
+            .flatten()
+            .filter(|j| j.service.is_some());
+        self.join.set_visible(join.is_some());
+        if let Some(join) = &join {
+            let label = words::join_words(join);
+            if let Some(content) = self.join.child().and_downcast::<adw::ButtonContent>() {
+                content.set_label(&label);
+            }
+            name(&self.join, &label);
+        }
+        self.join_url.replace(join.map(|j| j.url));
         self.bar.set_css_classes(&["invitation-bar", "cal-accent"]);
         self.clash.set_visible(false);
         self.strip.set_visible(false);

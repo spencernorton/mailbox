@@ -36,7 +36,7 @@ use crate::compose::{self, Draft};
 use crate::protection::{self, Held};
 use crate::rules::{RuleForm, describe_action, describe_criteria};
 use crate::settings::{
-    Change, Choice, ColorScheme, MarkRead, RemoteImages, Setting, Settings, TextSize, UndoSend,
+    Change, Choice, ColorScheme, MailColors, MarkRead, RemoteImages, Setting, Settings, TextSize, UndoSend,
 };
 use crate::ui::unsubscribe::{ListLine, Way};
 use crate::unsubscribe::RequestSent;
@@ -94,6 +94,10 @@ pub trait Desk {
     fn settings(&self) -> Settings;
     fn accounts(&self) -> Vec<Account>;
     fn labels(&self) -> HashMap<AccountId, Vec<Label>>;
+    /// The place mail listed in `mailbox` sits, which a move on a folder
+    /// account takes it out of. Only the window knows the shown folders a
+    /// smart folder lists by name.
+    fn moved_from(&self, mailbox: &Mailbox) -> MovedFrom;
     /// The settings that change what a mailbox lists.
     fn view(&self) -> View;
     fn on_screen(&self) -> OnScreen;
@@ -1122,7 +1126,7 @@ impl<A: Accounts> Tools<A> {
         match self.named_mailboxes(&name, from, None)? {
             Named::Found(mailboxes) => {
                 Ok(mailboxes.iter().fold(MovedFrom::nowhere(), |all, mailbox| {
-                    all.and(mailbox.moved_from())
+                    all.and(self.desk.moved_from(mailbox))
                 }))
             }
             Named::Unavailable(answer) => Err(answer["unavailable"]
@@ -1591,6 +1595,7 @@ impl<A: Accounts> Tools<A> {
                 "remote_images": choices::<RemoteImages>(),
                 "text_size": choices::<TextSize>(),
                 "color_scheme": choices::<ColorScheme>(),
+                "mail_colors": choices::<MailColors>(),
                 "undo_send": choices::<UndoSend>(),
                 "threading": "true groups mail into conversations",
                 "default_account": "an account address, or null for the first",
@@ -1686,6 +1691,7 @@ impl<A: Accounts> Tools<A> {
             None => None,
         };
         let mailbox = SmartMailbox {
+            folder: None,
             trash_sent_without_asking: false,
             unread_count: Default::default(),
             id: format!("smart-{}", mailrs_gmail::random_token(6)),

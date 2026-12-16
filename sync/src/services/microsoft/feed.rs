@@ -5,12 +5,18 @@
 //! another under the same id; a removal with no addition beside it is
 //! asked about, since the message may have moved to a folder this look did
 //! not read.
+//!
+//! Multiple due folders are read together through Graph `$batch` so a
+//! multi-folder look pays one HTTP round-trip per 20 folders instead of one
+//! per folder. Between full sweeps, a single lightweight `mailFolders` count
+//! probe catches arrivals in non-Inbox folders (such as Exchange-rule-filed
+//! mail) ahead of the periodic sweep.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use mailrs_domain::mailbox::keyword::{FLAGGED, SEEN};
 use mailrs_domain::{Membership, Role, category};
-use mailrs_graph::{GraphError, Message};
+use mailrs_graph::{DeltaQuery, GraphError, Message};
 use serde::{Deserialize, Serialize};
 
 use super::{GraphApi, Microsoft, backend, tag_id, window_since};
@@ -69,6 +75,20 @@ impl Left {
     }
 }
 
+/// Active per-folder cursor during a batched multi-folder delta sweep.
+struct ActiveFolder {
+    folder: String,
+    link: Option<String>,
+    to_the_end: bool,
+    pages: usize,
+}
+
+/// Outcome of reading a folder batch.
+struct BatchRead {
+    finished: Vec<(String, Left)>,
+    gone: Vec<String>,
+}
+
 impl<G: GraphApi> Microsoft<G> {
     /// The window's start as Graph reads a time. All mail starts at the
     /// epoch, since a delta round needs a start to filter on.
@@ -76,12 +96,38 @@ impl<G: GraphApi> Microsoft<G> {
         window_since(self.settings().window_days).unwrap_or_else(|| "1970-01-01T00:00:00Z".into())
     }
 
+    /// Restores any previously followed non-role folders recorded in the
+    /// persisted sync state so custom folders keep syncing across restarts.
+    fn restore_followed(&self, state: &MicrosoftState) {
+        let mut known = self.known();
+        for folder_id in state.folders.keys() {
+            let is_role = known.roles.values().any(|role_id| role_id == folder_id);
+            if !is_role && known.names.contains_key(folder_id) {
+                known.followed.insert(folder_id.clone());
+            }
+        }
+    }
+
+    fn map_graph_err(&self, err: GraphError) -> BackendError {
+        if matches!(err, GraphError::Throttled { .. }) {
+            self.note_throttled();
+        }
+        backend(err)
+    }
+
     pub(super) async fn feed(&self, since: Option<&SyncState>) -> Result<Changes, BackendError> {
-        let synced = self.synced().await?;
         let Some(since) = since else {
-            return self.feed_start(synced).await;
+            let synced = self.synced().await?;
+            let out = self.feed_start(synced).await?;
+            self.note_poll_ok();
+            return Ok(out);
         };
         let mut state = MicrosoftState::read(since)?;
+        if !self.known().listed {
+            self.list_mailboxes().await?;
+        }
+        self.restore_followed(&state);
+        let synced = self.synced().await?;
         let inbox = self.known().roles.get(&Role::Inbox).cloned();
         let repairing = inbox.as_deref().filter(|_| !state.whole_inbox);
         let mut repair_changes = Vec::new();
@@ -130,45 +176,87 @@ impl<G: GraphApi> Microsoft<G> {
             }
             _ => None,
         };
-        let (due, slow, requested) = match restarted {
-            Some(_) => (synced, true, self.known().full_check_requested),
-            None => self.due(synced),
+        let due = match restarted {
+            Some(_) => super::cadence::Due {
+                folders: synced.clone(),
+                slow: true,
+                probe_counts: false,
+                requested: self.known().full_check_requested,
+            },
+            None => self.due(synced.clone()),
         };
+        let mut due_folders = due.folders;
+        let mut probed_counts: Vec<(String, u64, u64)> = Vec::new();
+        if due.probe_counts {
+            let page = self
+                .graph()
+                .folders(None, None)
+                .await
+                .map_err(|err| self.map_graph_err(err))?;
+            let synced_set: HashSet<&str> = synced.iter().map(String::as_str).collect();
+            let known = self.known();
+            for folder in page.value {
+                if !synced_set.contains(folder.id.as_str())
+                    || Some(&folder.id) == inbox.as_ref()
+                {
+                    continue;
+                }
+                let changed = known.totals.get(&folder.id) != Some(&folder.total_item_count)
+                    || known.unreads.get(&folder.id) != Some(&folder.unread_item_count);
+                if changed {
+                    probed_counts.push((
+                        folder.id.clone(),
+                        folder.total_item_count,
+                        folder.unread_item_count,
+                    ));
+                    if !due_folders.contains(&folder.id) {
+                        due_folders.push(folder.id);
+                    }
+                }
+            }
+        }
         let (mut removed, mut present) = (Vec::new(), Vec::new());
         let mut inbox_caught_up = false;
-        for folder in due {
-            let mut start = state.folders.get(&folder).cloned();
+        let mut active = Vec::with_capacity(due_folders.len());
+        for folder in due_folders {
+            let start = state.folders.get(&folder).cloned();
             if repairing.is_some() && Some(&folder) == inbox.as_ref() && start.is_none() {
                 inbox_caught_up = true;
                 continue;
             }
             let to_the_end =
                 restarted.is_some() && start.is_some() && Some(&folder) != inbox.as_ref();
-            loop {
-                match self
-                    .read_folder(&folder, start, &mut removed, &mut present)
-                    .await
-                {
-                    Ok(Left::Next(next)) if to_the_end => start = Some(next),
-                    Ok(left) => {
-                        if Some(&folder) == inbox.as_ref() {
-                            inbox_caught_up = matches!(left, Left::Delta(_));
-                        }
-                        state.folders.insert(folder, left.link());
-                        break;
-                    }
-                    // A folder deleted elsewhere: stop following it and
-                    // list the folders again, so the store drops it.
-                    Err(BackendError::NotFound) if Some(&folder) != inbox.as_ref() => {
-                        tracing::warn!("a synced folder is gone; no longer following it");
-                        state.folders.remove(&folder);
-                        self.known().followed.remove(&folder);
-                        self.list_mailboxes().await?;
-                        break;
-                    }
-                    Err(err) => return Err(err),
+            active.push(ActiveFolder {
+                folder,
+                link: start,
+                to_the_end,
+                pages: 0,
+            });
+        }
+        let batch = self
+            .read_folders_batched(active, inbox.as_deref(), &mut removed, &mut present)
+            .await?;
+        for (folder, left) in batch.finished {
+            if Some(&folder) == inbox.as_ref() {
+                inbox_caught_up = matches!(left, Left::Delta(_));
+            }
+            state.folders.insert(folder, left.link());
+        }
+        if !batch.gone.is_empty() {
+            tracing::warn!(
+                count = batch.gone.len(),
+                "a synced folder is gone; no longer following it"
+            );
+            {
+                let mut known = self.known();
+                for folder in &batch.gone {
+                    state.folders.remove(folder);
+                    known.followed.remove(folder);
+                    known.totals.remove(folder);
+                    known.unreads.remove(folder);
                 }
             }
+            self.list_mailboxes().await?;
         }
         if let Some(repaired) = repaired {
             match repaired {
@@ -181,13 +269,26 @@ impl<G: GraphApi> Microsoft<G> {
                 left => state.inbox_repair = Some(left),
             }
         }
-        if slow {
-            self.slow_poll_done(requested);
-        }
         // Replay the live feed after the repair, so a newer mark or move
-        // takes precedence over the snapshot on the same look.
+        // takes precedence over the snapshot on the same look. Mark the slow
+        // poll / count probe done only after `changes_from` succeeds; otherwise
+        // a failure there drops the unsaved delta links while skipping the
+        // non-Inbox folders on retry.
         let mut changes = repair_changes;
         changes.extend(self.changes_from(removed, present).await?);
+        if due.slow {
+            self.slow_poll_done(due.requested);
+        } else if due.probe_counts {
+            if !probed_counts.is_empty() {
+                let mut known = self.known();
+                for (id, total, unread) in probed_counts {
+                    known.totals.insert(id.clone(), total);
+                    known.unreads.insert(id, unread);
+                }
+            }
+            self.count_probe_done();
+        }
+        self.note_poll_ok();
         let state = match restarted {
             Some(restarted) => {
                 let mut restarted = MicrosoftState::read(&restarted)?;
@@ -211,28 +312,30 @@ impl<G: GraphApi> Microsoft<G> {
     }
 
     /// Where every synced folder stands now, with no changes: each first
-    /// round read to its end and thrown away but its link.
+    /// round read to its end and thrown away but its link, batched across
+    /// folders so bootstrap pays minimal round-trips.
     async fn feed_start(&self, synced: Vec<String>) -> Result<Changes, BackendError> {
         let mut state = MicrosoftState {
             days: Some(self.settings().window_days),
             whole_inbox: true,
             ..MicrosoftState::default()
         };
-        for folder in synced {
-            let mut link = None;
-            loop {
-                let (mut removed, mut present) = (Vec::new(), Vec::new());
-                match self
-                    .read_folder(&folder, link, &mut removed, &mut present)
-                    .await?
-                {
-                    Left::Delta(end) => {
-                        state.folders.insert(folder, end);
-                        break;
-                    }
-                    Left::Next(next) => link = Some(next),
-                }
-            }
+        let inbox = self.known().roles.get(&Role::Inbox).cloned();
+        let active: Vec<ActiveFolder> = synced
+            .into_iter()
+            .map(|folder| ActiveFolder {
+                folder,
+                link: None,
+                to_the_end: true,
+                pages: 0,
+            })
+            .collect();
+        let (mut removed, mut present) = (Vec::new(), Vec::new());
+        let batch = self
+            .read_folders_batched(active, inbox.as_deref(), &mut removed, &mut present)
+            .await?;
+        for (folder, left) in batch.finished {
+            state.folders.insert(folder, left.link());
         }
         Ok(Changes {
             changes: Vec::new(),
@@ -240,9 +343,76 @@ impl<G: GraphApi> Microsoft<G> {
         })
     }
 
+    /// Reads one or more folders using batched Graph delta calls. When only
+    /// one folder is active (the common fast Inbox tick), `message_deltas`
+    /// issues a direct GET with zero `$batch` overhead.
+    async fn read_folders_batched(
+        &self,
+        mut active: Vec<ActiveFolder>,
+        inbox: Option<&str>,
+        removed: &mut Vec<(String, String)>,
+        present: &mut Vec<(String, Message)>,
+    ) -> Result<BatchRead, BackendError> {
+        let since = self.window_start();
+        let mut finished = Vec::with_capacity(active.len());
+        let mut gone = Vec::new();
+        while !active.is_empty() {
+            let queries: Vec<DeltaQuery> = active
+                .iter()
+                .map(|entry| {
+                    let is_inbox = inbox.is_some_and(|id| id == entry.folder);
+                    DeltaQuery {
+                        folder: entry.folder.clone(),
+                        link: entry.link.clone(),
+                        received_since: (entry.link.is_none() && !is_inbox)
+                            .then(|| since.clone()),
+                    }
+                })
+                .collect();
+            let answers = self
+                .graph()
+                .message_deltas(&queries)
+                .await
+                .map_err(|err| self.map_graph_err(err))?;
+            let mut next_round = Vec::new();
+            for (mut entry, answer) in active.into_iter().zip(answers) {
+                match answer {
+                    Ok(page) => {
+                        for message in page.value {
+                            match message.removed.is_some() {
+                                true => removed.push((entry.folder.clone(), message.id)),
+                                false => present.push((entry.folder.clone(), message)),
+                            }
+                        }
+                        entry.pages += 1;
+                        match (page.next_link, page.delta_link) {
+                            (Some(next), _) => {
+                                if !entry.to_the_end && entry.pages >= PAGES_PER_LOOK {
+                                    finished.push((entry.folder, Left::Next(next)));
+                                } else {
+                                    entry.link = Some(next);
+                                    next_round.push(entry);
+                                }
+                            }
+                            (None, Some(delta)) => {
+                                finished.push((entry.folder, Left::Delta(delta)));
+                            }
+                            (None, None) => return Err(BackendError::StateLost),
+                        }
+                    }
+                    Err(GraphError::NotFound) if inbox != Some(entry.folder.as_str()) => {
+                        gone.push(entry.folder);
+                    }
+                    Err(err) => return Err(self.map_graph_err(err)),
+                }
+            }
+            active = next_round;
+        }
+        Ok(BatchRead { finished, gone })
+    }
+
     /// Reads `folder` from `start` for at most [`PAGES_PER_LOOK`] pages.
-    /// `None` starts a first round, whose window comes back as present
-    /// messages: that is how a folder a person just opened brings its mail.
+    /// Used by the legacy unfiltered Inbox repair path.
     async fn read_folder(
         &self,
         folder: &str,
@@ -263,7 +433,7 @@ impl<G: GraphApi> Microsoft<G> {
                 .graph()
                 .message_delta(folder, link.as_deref(), received_since)
                 .await
-                .map_err(backend)?;
+                .map_err(|err| self.map_graph_err(err))?;
             for message in page.value {
                 match message.removed.is_some() {
                     true => removed.push((folder.to_string(), message.id)),
@@ -304,7 +474,11 @@ impl<G: GraphApi> Microsoft<G> {
             return Ok(changes);
         }
         let ids: Vec<String> = unpaired.iter().map(|(_, id)| id.clone()).collect();
-        let answers = self.graph().messages(&ids).await.map_err(backend)?;
+        let answers = self
+            .graph()
+            .messages(&ids)
+            .await
+            .map_err(|err| self.map_graph_err(err))?;
         for ((folder, id), answer) in unpaired.into_iter().zip(answers) {
             match answer {
                 Ok(message) => {
@@ -320,7 +494,7 @@ impl<G: GraphApi> Microsoft<G> {
                     changes.extend(self.restated(&message, &now_in));
                 }
                 Err(GraphError::NotFound) => changes.push(RemoteChange::Deleted { id }),
-                Err(err) => return Err(backend(err)),
+                Err(err) => return Err(self.map_graph_err(err)),
             }
         }
         Ok(changes)

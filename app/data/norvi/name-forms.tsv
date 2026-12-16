@@ -1,0 +1,23 @@
+# Inflected forms of "Penguin Mail" in the translations, and the same form
+# for "Mailbox". Each line is the upstream form, a tab, and the Norvi form.
+# A form is swapped only as a whole word; every other mention takes the
+# plain name. The Norvi tests fail when a catalogue has a form this table
+# lacks (app/src/packaging.rs).
+#
+# Turkish suffixes follow the last vowel and the last sound of the name as
+# read aloud: "Mail" (meyl) takes e/i, "Mailbox" (meylboks) takes a/u, and
+# its final s turns -de/-den into -ta/-tan.
+Penguin Mail'inkini	Mailbox'unkini
+Penguin Mail'in	Mailbox'un
+Penguin Mail'i	Mailbox'u
+Penguin Mail'e	Mailbox'a
+Penguin Mail'den	Mailbox'tan
+Penguin Mail'de	Mailbox'ta
+# Korean particles follow the name's last sound: 메일 ends on a consonant,
+# 메일박스 on a vowel. 의, 에, 에서, 로 and 용 read the same after both.
+Penguin Mail이	Mailbox가
+Penguin Mail은	Mailbox는
+Penguin Mail을	Mailbox를
+Penguin Mail과	Mailbox와
+# German writes the genitive of a name ending in x with an apostrophe.
+Penguin Mails	Mailbox'

@@ -22,7 +22,7 @@ use mailrs_sync::calendar_copy::CalendarCopy;
 use mailrs_sync::fake::{FakeGmail, FakeImap, FakeOneClick, FakeSmtp, fill_store};
 use mailrs_sync::{
     AccountServices, AccountSettings, AccountSync, Accounts, Calendar, ContactBook, Invitations,
-    MailAction, MailActions, Mailboxes, OneClick, Outcome, View,
+    MailAction, MailActions, Mailbox, Mailboxes, MovedFrom, OneClick, Outcome, View,
 };
 use serde_json::Value;
 
@@ -86,6 +86,26 @@ impl Desk for FakeDesk {
 
     fn labels(&self) -> HashMap<AccountId, Vec<Label>> {
         self.0.borrow().labels.clone()
+    }
+
+    /// As the window's, with no folder hidden.
+    fn moved_from(&self, mailbox: &Mailbox) -> MovedFrom {
+        let Mailbox::Smart(smart) = mailbox else {
+            return mailbox.moved_from();
+        };
+        let Some(name) = smart.lists_folder() else {
+            return mailbox.moved_from();
+        };
+        let screen = self.0.borrow();
+        let folders: Vec<(Account, Vec<Label>)> = screen
+            .accounts
+            .iter()
+            .map(|account| {
+                let labels = screen.labels.get(&account.id).cloned();
+                (account.clone(), labels.unwrap_or_default())
+            })
+            .collect();
+        crate::plugins::named_from(&folders, name)
     }
 
     fn view(&self) -> View {

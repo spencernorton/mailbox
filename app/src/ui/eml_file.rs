@@ -70,7 +70,7 @@ pub fn show_unreadable(path: &Path, why: &str) -> adw::Window {
     };
     let (window, toasts) = crate::ui::file_window::shell(&title);
     toasts.set_child(Some(&crate::ui::file_window::status(
-        "io.github.c9dev.PenguinMail-symbolic",
+        &format!("{}-symbolic", crate::APP_ID),
         &gettext("Could Not Open This File"),
         why,
     )));

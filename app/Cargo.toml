@@ -23,6 +23,9 @@ mailrs-mime.workspace = true
 mailrs-store.workspace = true
 # `--demo` runs on sync's in-memory Gmail, so the app asks for it.
 mailrs-sync = { workspace = true, features = ["fake"] }
+# The on-device embedding model for search by meaning (Norvi builds).
+# Rustls, not native-tls: the gate has no OpenSSL headers to build with.
+fastembed = { version = "4", optional = true, default-features = false, features = ["ort-download-binaries", "hf-hub-rustls-tls"] }
 mailrs-ai.workspace = true
 mailrs-pgp.workspace = true
 mailrs-smime.workspace = true
@@ -44,6 +47,8 @@ futures.workspace = true
 # Startup binds the text domain; the words themselves go through
 # `mailrs_domain::translate`.
 gettext-rs.workspace = true
+# BIMI TXT lookups and public-IP checks for automatic company logos.
+hickory-resolver.workspace = true
 # Notification categories need GIO even when WebKitGTK is not linked.
 gtk = { workspace = true, features = ["gio_v2_80", "v4_18"] }
 ksni.workspace = true
@@ -109,3 +114,6 @@ packaging-nix = []
 # Secret portal; see gmail/src/secret_portal.rs.
 packaging-flatpak = ["mailrs-gmail/packaging-flatpak", "mailrs-sync/packaging-flatpak"]
 packaging-snap = []
+# The NorviTech build, Mailbox: com.norvitech.Mailbox identity, updates left to
+# APT, and the on-device embedding model. debian/rules builds it.
+packaging-norvi = ["dep:fastembed"]

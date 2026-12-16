@@ -23,7 +23,7 @@ use adw::prelude::*;
 use chrono::{NaiveDate, TimeZone};
 use gtk::pango;
 use gtk::subclass::prelude::*;
-use gtk::{gio, glib};
+use gtk::{gdk, gio, glib};
 use mailrs_domain::calendar::{Calendar, Occurrence};
 use mailrs_domain::translate::gettext;
 use mailrs_domain::{AccountId, EpochMillis};
@@ -273,6 +273,8 @@ mod model {
 mod row {
     use super::*;
 
+    pub(super) type OnMenu = Rc<dyn Fn(&Occurrence, &gtk::Widget, Option<(f64, f64)>)>;
+
     mod imp {
         use std::cell::OnceCell;
 
@@ -282,6 +284,8 @@ mod row {
         pub struct AgendaRow {
             /// The date's heading, shown on the date's first row only.
             pub heading: OnceCell<gtk::Label>,
+            /// The event row itself, excluding the date heading above it.
+            pub row: OnceCell<gtk::Box>,
             pub dot: OnceCell<gtk::Box>,
             /// Focus time's target or a birthday's cake, shown instead of
             /// the dot, as the week and month blocks show them.
@@ -289,9 +293,17 @@ mod row {
             pub time: OnceCell<gtk::Label>,
             pub title: OnceCell<gtk::Label>,
             pub place: OnceCell<gtk::Label>,
+            /// Opens the event's call; hidden for an event without one.
+            pub join: OnceCell<gtk::Button>,
             /// The occurrence the row draws now, for the Delete key and N
             /// while the row's list item holds the focus.
             pub occurrence: RefCell<Option<Occurrence>>,
+            /// Tracks consecutive primary presses on the same occurrence so
+            /// double-click opens the editor alongside `single_click_activate`.
+            pub clicks: RefCell<crate::ui::calendar::drag::DoubleClick>,
+            /// Key of the bound occurrence so row recycling resets `clicks`.
+            pub bound_key: RefCell<Option<(AccountId, String, String, EpochMillis)>>,
+            pub on_menu: RefCell<Option<super::OnMenu>>,
         }
 
         #[glib::object_subclass]
@@ -332,6 +344,7 @@ mod row {
                 outer.append(&heading);
                 outer.append(&row);
                 let _ = self.heading.set(heading);
+                let _ = self.row.set(row.clone());
 
                 let dot = gtk::Box::builder()
                     .valign(gtk::Align::Center)
@@ -365,12 +378,34 @@ mod row {
                     .single_line_mode(true)
                     .visible(false)
                     .build();
+                let join = gtk::Button::builder()
+                    .icon_name("camera-video-symbolic")
+                    .css_classes(["flat", "circular", "agenda-join"])
+                    .valign(gtk::Align::Center)
+                    .visible(false)
+                    .build();
+                // The click reads the occurrence the row draws now, since
+                // the list hands a row from one occurrence to the next.
+                let weak = outer.downgrade();
+                join.connect_clicked(move |button| {
+                    let Some(row) = weak.upgrade() else { return };
+                    let join = row
+                        .imp()
+                        .occurrence
+                        .borrow()
+                        .as_ref()
+                        .and_then(|o| crate::meeting::join(&o.event));
+                    if let Some(join) = join {
+                        crate::ui::open_https(&join.url, button);
+                    }
+                });
                 for widget in [
                     dot.upcast_ref::<gtk::Widget>(),
                     kind.upcast_ref(),
                     time.upcast_ref(),
                     title.upcast_ref(),
                     place.upcast_ref(),
+                    join.upcast_ref(),
                 ] {
                     row.append(widget);
                 }
@@ -379,6 +414,7 @@ mod row {
                 let _ = self.time.set(time);
                 let _ = self.title.set(title);
                 let _ = self.place.set(place);
+                let _ = self.join.set(join);
             }
         }
 
@@ -404,6 +440,96 @@ mod row {
             self.imp().occurrence.borrow().clone()
         }
 
+        /// Opens the context menu for the currently bound occurrence via
+        /// keyboard (`Menu` / `Shift+F10`).
+        pub(super) fn open_menu(&self) -> bool {
+            let Some(o) = self.occurrence() else {
+                return false;
+            };
+            let Some(row) = self.imp().row.get() else {
+                return false;
+            };
+            let callback = self.imp().on_menu.borrow().clone();
+            if let Some(f) = callback {
+                f(&o, row.upcast_ref(), None);
+                true
+            } else {
+                false
+            }
+        }
+
+        /// Connects double-click, right-click, and touch long-press on the
+        /// event row (excluding its date heading and call join button).
+        pub(super) fn connect_interactions(
+            &self,
+            on_edit: Rc<dyn Fn(&Occurrence)>,
+            on_menu: OnMenu,
+        ) {
+            let imp = self.imp();
+            imp.on_menu.replace(Some(Rc::clone(&on_menu)));
+            let row = imp.row.get().expect("built in constructed");
+            let join = imp.join.get().expect("built in constructed").clone();
+
+            let double = gtk::GestureClick::builder()
+                .button(gdk::BUTTON_PRIMARY)
+                .propagation_phase(gtk::PropagationPhase::Capture)
+                .build();
+            let weak = self.downgrade();
+            double.connect_pressed(move |gesture, n_press, x, y| {
+                let Some(this) = weak.upgrade() else { return };
+                let Some(row) = this.imp().row.get() else {
+                    return;
+                };
+                if let Some(picked) = row.pick(x, y, gtk::PickFlags::DEFAULT)
+                    && (picked == *join.upcast_ref::<gtk::Widget>() || picked.is_ancestor(&join))
+                {
+                    return;
+                }
+                let (max_time, max_distance) = super::super::block::double_click_limits();
+                let now = glib::monotonic_time() / 1_000;
+                if this.imp().clicks.borrow_mut().press(
+                    n_press,
+                    now,
+                    x,
+                    y,
+                    max_time,
+                    max_distance,
+                ) && let Some(o) = this.occurrence()
+                {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    on_edit(&o);
+                }
+            });
+            row.add_controller(double);
+
+            let right_click = gtk::GestureClick::builder()
+                .button(gdk::BUTTON_SECONDARY)
+                .build();
+            let weak = self.downgrade();
+            let menu_click = Rc::clone(&on_menu);
+            right_click.connect_pressed(move |gesture, _, x, y| {
+                let Some(this) = weak.upgrade() else { return };
+                let (Some(o), Some(row)) = (this.occurrence(), this.imp().row.get()) else {
+                    return;
+                };
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                menu_click(&o, row.upcast_ref(), Some((x, y)));
+            });
+            row.add_controller(right_click);
+
+            let long_press = gtk::GestureLongPress::builder().touch_only(true).build();
+            let weak = self.downgrade();
+            long_press.connect_pressed(move |gesture, x, y| {
+                let Some(this) = weak.upgrade() else { return };
+                let (Some(o), Some(row)) = (this.occurrence(), this.imp().row.get()) else {
+                    return;
+                };
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                on_menu(&o, row.upcast_ref(), Some((x, y)));
+            });
+            row.add_controller(long_press);
+        }
+
         /// Fills every label from `row`'s occurrence, using `calendars`
         /// for the dot's colour and the calendar name shown below the
         /// title and read out in the accessible name. `opens` says the
@@ -424,8 +550,18 @@ mod row {
                 heading.remove_css_class("today");
             }
             let o = &row.occurrence;
+            let key = (
+                o.account_id,
+                o.event.calendar.clone(),
+                o.event.id.clone(),
+                o.start,
+            );
+            if imp.bound_key.borrow().as_ref() != Some(&key) {
+                imp.bound_key.replace(Some(key));
+                imp.clicks.borrow_mut().reset();
+            }
             imp.occurrence.replace(Some(o.clone()));
-            let (colour, calendar_name) = calendar_of(o, calendars);
+            let (colour, calendar_name) = occurrence_colour_and_calendar(o, calendars);
 
             let dot = imp.dot.get().expect("built in constructed");
             let tinted = tint::css_class(colour);
@@ -474,6 +610,19 @@ mod row {
                 ],
             );
             crate::ui::name(self, &name);
+            let button = imp.join.get().expect("built in constructed");
+            let join = crate::meeting::join(&o.event);
+            button.set_visible(join.is_some());
+            if let Some(join) = &join {
+                button.set_tooltip_text(Some(&words::join_words(join)));
+                crate::ui::name(
+                    button,
+                    &mailrs_domain::translate::fill(
+                        &gettext("Join {title}"),
+                        &[("title", &titled)],
+                    ),
+                );
+            }
             // What the ring, like the grids' dashed outline, says to a
             // sighted reader.
             self.update_property(&[gtk::accessible::Property::Description(
@@ -484,7 +633,21 @@ mod row {
 }
 
 use model::AgendaModel;
-use row::AgendaRow;
+pub(super) use row::AgendaRow;
+
+/// The occurrence's own colour when set (for example an Outlook category or
+/// Google event colour), else its calendar's colour, paired with the
+/// calendar's name.
+fn occurrence_colour_and_calendar<'a>(
+    o: &'a Occurrence,
+    calendars: &'a HashMap<(AccountId, String), Calendar>,
+) -> (&'a str, &'a str) {
+    let (calendar_colour, calendar_name) = calendar_of(o, calendars);
+    (
+        o.event.color.as_deref().unwrap_or(calendar_colour),
+        calendar_name,
+    )
+}
 
 /// The calendar an occurrence's event names: its own colour and name.
 /// Missing from `calendars` only when a caller passes an incomplete map;
@@ -503,6 +666,8 @@ fn calendar_of<'a>(
 const COLUMN_WIDTH: i32 = 720;
 
 type Activated = dyn Fn(&Occurrence);
+type Edited = dyn Fn(&Occurrence);
+type EventMenu = dyn Fn(&Occurrence, &gtk::Widget, Option<(f64, f64)>);
 type ScrolledToTop = dyn Fn();
 
 pub struct Agenda {
@@ -522,6 +687,8 @@ pub struct Agenda {
     /// as a row scrolls into view.
     calendars: Rc<RefCell<HashMap<(AccountId, String), Calendar>>>,
     activated: Rc<RefCell<Option<Box<Activated>>>>,
+    edited: Rc<RefCell<Option<Box<Edited>>>>,
+    event_menu: Rc<RefCell<Option<Box<EventMenu>>>>,
     scrolled_to_top: Rc<RefCell<Option<Box<ScrolledToTop>>>>,
 }
 
@@ -532,13 +699,32 @@ impl Agenda {
 
         let calendars: Rc<RefCell<HashMap<(AccountId, String), Calendar>>> =
             Rc::new(RefCell::new(HashMap::new()));
+        let edited: Rc<RefCell<Option<Box<Edited>>>> = Rc::new(RefCell::new(None));
+        let event_menu: Rc<RefCell<Option<Box<EventMenu>>>> = Rc::new(RefCell::new(None));
 
         let row_factory = gtk::SignalListItemFactory::new();
+        let setup_edited = Rc::clone(&edited);
+        let setup_menu = Rc::clone(&event_menu);
         row_factory.connect_setup(move |_, item| {
             let item = item
                 .downcast_ref::<gtk::ListItem>()
                 .expect("list items are ListItems");
-            item.set_child(Some(&AgendaRow::default()));
+            let row = AgendaRow::default();
+            let on_edit = Rc::clone(&setup_edited);
+            let on_menu = Rc::clone(&setup_menu);
+            row.connect_interactions(
+                Rc::new(move |o| {
+                    if let Some(f) = on_edit.borrow().as_ref() {
+                        f(o);
+                    }
+                }),
+                Rc::new(move |o, anchor, point| {
+                    if let Some(f) = on_menu.borrow().as_ref() {
+                        f(o, anchor, point);
+                    }
+                }),
+            );
+            item.set_child(Some(&row));
         });
         let bind_calendars = Rc::clone(&calendars);
         let bind_model = model.clone();
@@ -563,6 +749,7 @@ impl Agenda {
             .single_click_activate(true)
             .build();
         list_view.add_css_class("agenda-list");
+        list_view.add_controller(menu_keys());
 
         let activated: Rc<RefCell<Option<Box<Activated>>>> = Rc::new(RefCell::new(None));
         let on_activate = Rc::clone(&activated);
@@ -626,6 +813,8 @@ impl Agenda {
             no_earlier,
             calendars,
             activated,
+            edited,
+            event_menu,
             scrolled_to_top,
         })
     }
@@ -740,6 +929,20 @@ impl Agenda {
         self.activated.replace(Some(Box::new(f)));
     }
 
+    /// Runs `f` when a row is double-clicked, opening the event editor.
+    pub fn connect_event_edited(&self, f: impl Fn(&Occurrence) + 'static) {
+        self.edited.replace(Some(Box::new(f)));
+    }
+
+    /// Runs `f` when a row's context menu is requested by right-click, touch
+    /// long-press, Menu, or Shift+F10.
+    pub fn connect_event_menu(
+        &self,
+        f: impl Fn(&Occurrence, &gtk::Widget, Option<(f64, f64)>) + 'static,
+    ) {
+        self.event_menu.replace(Some(Box::new(f)));
+    }
+
     /// Runs `f` when the agenda is scrolled to its top, so the caller
     /// loads earlier days.
     pub fn connect_scrolled_to_top(&self, f: impl Fn() + 'static) {
@@ -750,25 +953,102 @@ impl Agenda {
     /// `ListView` gives the focus to the list item it wraps each row in,
     /// so the row is that widget's child rather than the focus itself.
     pub fn focused(&self) -> Option<Occurrence> {
-        let focus = self.list_view.root()?.focus()?;
-        if !focus.is_ancestor(&self.list_view) {
+        focused_agenda_row(&self.list_view)?.occurrence()
+    }
+}
+
+fn focused_agenda_row(list_view: &gtk::ListView) -> Option<AgendaRow> {
+    let focus = list_view.root()?.focus()?;
+    if !focus.is_ancestor(list_view) {
+        return None;
+    }
+    let mut current = Some(focus);
+    while let Some(widget) = current {
+        if widget == *list_view.upcast_ref::<gtk::Widget>() {
             return None;
         }
-        let mut current = Some(focus);
-        while let Some(widget) = current {
-            if widget == *self.list_view.upcast_ref::<gtk::Widget>() {
-                return None;
-            }
-            let row = widget
-                .downcast_ref::<AgendaRow>()
-                .cloned()
-                .or_else(|| widget.first_child().and_downcast::<AgendaRow>());
-            if let Some(row) = row {
-                return row.occurrence();
-            }
-            current = widget.parent();
+        let row = widget
+            .downcast_ref::<AgendaRow>()
+            .cloned()
+            .or_else(|| widget.first_child().and_downcast::<AgendaRow>());
+        if let Some(row) = row {
+            return Some(row);
         }
-        None
+        current = widget.parent();
+    }
+    None
+}
+
+/// Menu and Shift+F10 on the agenda list, opening the focused row's menu.
+fn menu_keys() -> gtk::ShortcutController {
+    let controller = gtk::ShortcutController::new();
+    for keys in crate::ui::thread_list::MENU_KEYS {
+        let trigger = gtk::ShortcutTrigger::parse_string(keys);
+        let action = gtk::CallbackAction::new(|list, _| {
+            let opened = list
+                .downcast_ref::<gtk::ListView>()
+                .and_then(focused_agenda_row)
+                .is_some_and(|row| row.open_menu());
+            match opened {
+                true => glib::Propagation::Stop,
+                false => glib::Propagation::Proceed,
+            }
+        });
+        controller.add_shortcut(gtk::Shortcut::new(trigger, Some(action)));
+    }
+    controller
+}
+
+/// Checks that need GTK running, called from the one test that starts it
+/// (`composer::richbuffer`), since GTK belongs to the thread that starts
+/// it.
+#[cfg(test)]
+pub(crate) mod checks {
+    use std::sync::Arc;
+
+    use mailrs_domain::calendar::Event;
+
+    use super::*;
+
+    pub fn run() {
+        a_row_shows_join_only_for_a_call();
+    }
+
+    /// A row the list hands from an event with a call to one without
+    /// hides its Join button again.
+    fn a_row_shows_join_only_for_a_call() {
+        let row_of = |event: Event| Row {
+            occurrence: Occurrence {
+                account_id: 1,
+                event: Arc::new(event),
+                start: 0,
+                end: 3_600_000,
+            },
+            date: NaiveDate::from_ymd_opt(2026, 9, 23).unwrap(),
+            heading: String::new(),
+        };
+        let widget = AgendaRow::default();
+        let join = widget.imp().join.get().unwrap().clone();
+        widget.fill(
+            &row_of(Event {
+                title: "Review".into(),
+                place: "Room 2, https://zoom.us/j/5550100200".into(),
+                ..Event::default()
+            }),
+            true,
+            &HashMap::new(),
+        );
+        assert!(join.is_visible());
+        assert_eq!(join.tooltip_text().as_deref(), Some("Join with Zoom"));
+        widget.fill(
+            &row_of(Event {
+                title: "Lunch".into(),
+                ..Event::default()
+            }),
+            true,
+            &HashMap::new(),
+        );
+        assert!(!join.is_visible());
     }
 }
 
@@ -928,5 +1208,47 @@ mod tests {
             end: start + 86_400_000,
         };
         assert_eq!(agenda_date(&o, &chrono_tz::Europe::Lisbon), d(2026, 1, 31));
+    }
+
+    #[test]
+    fn agenda_row_prefers_event_category_colour_over_calendar_colour() {
+        let mut calendars = HashMap::new();
+        calendars.insert(
+            (1, "cal-1".into()),
+            Calendar {
+                id: "cal-1".into(),
+                name: "Calendar".into(),
+                color: "#cf2b36".into(),
+                ..Default::default()
+            },
+        );
+        let categorized = Occurrence {
+            account_id: 1,
+            event: std::sync::Arc::new(mailrs_domain::calendar::Event {
+                calendar: "cal-1".into(),
+                color: Some("#004e8c".into()),
+                ..Default::default()
+            }),
+            start: 0,
+            end: 60_000,
+        };
+        let uncategorized = Occurrence {
+            account_id: 1,
+            event: std::sync::Arc::new(mailrs_domain::calendar::Event {
+                calendar: "cal-1".into(),
+                color: None,
+                ..Default::default()
+            }),
+            start: 0,
+            end: 60_000,
+        };
+        assert_eq!(
+            occurrence_colour_and_calendar(&categorized, &calendars),
+            ("#004e8c", "Calendar")
+        );
+        assert_eq!(
+            occurrence_colour_and_calendar(&uncategorized, &calendars),
+            ("#cf2b36", "Calendar")
+        );
     }
 }

@@ -6,6 +6,8 @@
 //! parts of the window that now show something stale. Nothing here touches
 //! GTK, so the rules live under unit tests.
 
+use std::collections::BTreeMap;
+
 use mailrs_domain::{Category, FlagColor, SmartMailbox};
 use mailrs_sync::HiddenAddress;
 use serde::de::DeserializeOwned;
@@ -14,7 +16,7 @@ use serde_json::{Value, json};
 use super::mcp::McpServer;
 
 use super::{
-    Choice, ColorScheme, ComposeFormat, Feature, MAX_ROUNDS, MIN_ROUNDS, MarkRead, PreviewLines,
+    AvatarLayout, Choice, ColorScheme, ComposeFormat, MailColors, Feature, MAX_ROUNDS, MIN_ROUNDS, MarkRead, PreviewLines,
     ReadReceipts, RemoteImages, Settings, TextSize, UndoSend, Use, WebSearch,
 };
 
@@ -22,6 +24,12 @@ use super::{
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
     Threading(bool),
+    /// Only Norvi builds show the switch that sends this.
+    #[cfg_attr(
+        not(feature = "packaging-norvi"),
+        expect(dead_code, reason = "only the Norvi switch sends it")
+    )]
+    SemanticSearch(bool),
     PullToRefresh(bool),
     MarkRead(MarkRead),
     FollowSelectionDirection(bool),
@@ -31,12 +39,15 @@ pub enum Change {
     BoldUnread(bool),
     BoldSenders(bool),
     ShowAvatars(bool),
+    AvatarLayout(AvatarLayout),
+    CompanyLogos(bool),
     Toolbar(Option<Vec<crate::ui::toolbar::Slot>>),
     Sidebar(super::SidebarLayout),
     SoftwareRendering(bool),
     /// Moves one step up or down the text sizes; `0` goes back to the default.
     StepTextSize(i32),
     ColorScheme(ColorScheme),
+    MailColors(MailColors),
     /// The locale the interface speaks; empty follows the desktop.
     Language(String),
     Notifications(bool),
@@ -99,8 +110,14 @@ pub enum Change {
     /// Which day the calendar's grids start the week on.
     WeekStart(mailrs_domain::calendar::week::WeekStart),
     CalendarClock(super::CalendarClock),
+    /// Whether the calendar Y-axis header labels the active time zone(s).
+    CalendarShowTimeZone(bool),
+    /// Additional IANA time zones and their optional city labels.
+    CalendarTimeZones(Vec<String>, BTreeMap<String, String>),
     /// The account a new event went on.
     LastCalendarAccount(String),
+    /// The mailbox on screen, encoded for the next start.
+    LastMailbox(Option<String>),
     /// Folds an account's calendars under its heading in the calendar
     /// sidebar, or opens them again.
     CalendarAccountFolded {
@@ -133,6 +150,24 @@ pub enum Change {
         email: String,
         name: String,
         add: bool,
+    },
+    /// Enables or disables a built-in or external plugin by its id.
+    /// `network` says the plugin asks to reach the internet as it is
+    /// switched on, which is what the person agrees to. `folder` is the
+    /// external plugin's folder name, which the agreement belongs to.
+    PluginEnabled {
+        id: String,
+        enabled: bool,
+        network: bool,
+        folder: Option<String>,
+    },
+    /// Updates one declarative setting value on a plugin, whose folder
+    /// name is `folder` as in [`Change::PluginEnabled`].
+    PluginSetting {
+        id: String,
+        key: String,
+        value: String,
+        folder: Option<String>,
     },
     /// Saves a smart mailbox, replacing the one that has its id.
     SaveSmartMailbox(Box<SmartMailbox>),
@@ -293,6 +328,7 @@ impl Change {
                 }
             }
             Change::Threading(on) => settings.threading = on,
+            Change::SemanticSearch(on) => settings.semantic_search = on,
             Change::PullToRefresh(on) => settings.pull_to_refresh = on,
             Change::MarkRead(when) => settings.mark_read = when,
             Change::FollowSelectionDirection(on) => settings.follow_selection_direction = on,
@@ -302,6 +338,8 @@ impl Change {
             Change::BoldUnread(on) => settings.bold_unread = on,
             Change::BoldSenders(on) => settings.bold_senders = on,
             Change::ShowAvatars(on) => settings.show_avatars = on,
+            Change::AvatarLayout(layout) => settings.avatar_layout = layout,
+            Change::CompanyLogos(on) => settings.company_logos = on,
             Change::Toolbar(slots) => {
                 settings.toolbar = slots.map(|s| crate::ui::toolbar::layout(Some(&s)))
             }
@@ -317,6 +355,7 @@ impl Change {
                 };
             }
             Change::ColorScheme(scheme) => settings.color_scheme = scheme,
+            Change::MailColors(colors) => settings.mail_colors = colors,
             Change::Language(code) => settings.language = code,
             Change::Notifications(on) => settings.notifications = on,
             Change::NotificationPreviews(on) => settings.notification_previews = on,
@@ -371,7 +410,20 @@ impl Change {
             Change::WorkingHours(hours) => settings.working_hours = hours,
             Change::WeekStart(week_start) => settings.week_start = week_start,
             Change::CalendarClock(clock) => settings.calendar_clock = clock,
+            Change::CalendarShowTimeZone(show) => settings.calendar_show_time_zone = show,
+            Change::CalendarTimeZones(zones, labels) => {
+                settings.calendar_time_zones = super::sanitize_time_zones(zones);
+                settings.calendar_time_zone_labels = labels
+                    .into_iter()
+                    .filter_map(|(zone, city)| {
+                        let city = city.trim();
+                        (settings.calendar_time_zones.contains(&zone) && !city.is_empty())
+                            .then(|| (zone, city.to_owned()))
+                    })
+                    .collect();
+            }
             Change::LastCalendarAccount(email) => settings.last_calendar_account = Some(email),
+            Change::LastMailbox(mailbox) => settings.last_mailbox = mailbox,
             Change::CalendarAccountFolded { email, folded } => {
                 let email = email.to_lowercase();
                 settings.folded_calendar_accounts.retain(|e| *e != email);
@@ -400,6 +452,30 @@ impl Change {
                 if add {
                     settings.toggle_vip(&email, &name);
                 }
+            }
+            Change::PluginEnabled {
+                id,
+                enabled,
+                network,
+                folder,
+            } => {
+                let config = settings.plugins.entry(id).or_default().for_folder(folder);
+                config.enabled = Some(enabled);
+                config.network = enabled && network;
+            }
+            Change::PluginSetting {
+                id,
+                key,
+                value,
+                folder,
+            } => {
+                settings
+                    .plugins
+                    .entry(id)
+                    .or_default()
+                    .for_folder(folder)
+                    .values
+                    .insert(key, value);
             }
             Change::SaveSmartMailbox(mailbox) => {
                 let mailbox = *mailbox;
@@ -662,8 +738,10 @@ settable! {
         BoldUnread => bold_unread,
         BoldSenders => bold_senders,
         ShowAvatars => show_avatars,
+        AvatarLayout => avatar_layout,
         SoftwareRendering => software_rendering,
         ColorScheme => color_scheme,
+        MailColors => mail_colors,
         Notifications => notifications,
         NotificationPreviews => notification_previews,
         NotifyVipsOnly => notify_vips_only,
@@ -684,6 +762,7 @@ settable! {
         // window's memory of the person's own clicks.
         mailbox_width,
         message_list_width,
+        last_mailbox,
         calendar_view,
         last_calendar_account,
         folded_calendar_accounts,
@@ -696,6 +775,8 @@ settable! {
         // Skills and whether their scripts reach the network are for the
         // person to turn on, never the model.
         assistant_skills,
+        // Enabling plugins or changing plugin scripts stays a Preferences choice.
+        plugins,
         // The composer reads this as a message goes out, so the assistant
         // has no business turning the warning off.
         check_attachments,
@@ -705,6 +786,12 @@ settable! {
         // Whether the app asks GitHub for new releases is the person's
         // call, made in Preferences.
         check_for_updates,
+        // Whether the app looks up company logos over the network is the
+        // person's call in Preferences, never the assistant's.
+        company_logos,
+        // Turning this on downloads a model, so it is the person's call
+        // in Preferences, never the assistant's.
+        semantic_search,
         // Reading contacts asks Google for access of its own, so it stays a
         // choice the person makes in Preferences.
         contact_accounts,
@@ -763,6 +850,9 @@ settable! {
         // like working hours.
         week_start,
         calendar_clock,
+        calendar_show_time_zone,
+        calendar_time_zones,
+        calendar_time_zone_labels,
     }
 }
 
@@ -810,16 +900,20 @@ pub enum Effect {
     Language,
     /// The week start or time format, which an open calendar redraws for at once.
     Calendar,
+    /// The existing calendar time zone columns moved to new positions.
+    CalendarZoneOrder,
     /// Which languages get no translation card, which the open
     /// conversation's card reads.
     Translation,
     Toolbar,
+    /// Enabled plugins or plugin settings changed.
+    Plugins,
 }
 
 impl Effect {
     /// In the order the window applies them: accounts first, because the
     /// rows and the smart mailbox on screen read what it sets.
-    pub const ALL: [Effect; 17] = [
+    pub const ALL: [Effect; 19] = [
         Effect::ListShape,
         Effect::PullToRefresh,
         Effect::Accounts,
@@ -835,8 +929,10 @@ impl Effect {
         Effect::Theme,
         Effect::Language,
         Effect::Calendar,
+        Effect::CalendarZoneOrder,
         Effect::Translation,
         Effect::Toolbar,
+        Effect::Plugins,
     ];
 }
 
@@ -890,6 +986,12 @@ impl Effects {
         self.shown.is_empty()
     }
 
+    pub fn add(&mut self, effect: Effect) {
+        if !self.shown.contains(&effect) {
+            self.shown.push(effect);
+        }
+    }
+
     pub fn has(&self, effect: Effect) -> bool {
         self.shown.contains(&effect)
     }
@@ -909,6 +1011,7 @@ impl Effects {
     pub fn between(before: &Settings, after: &Settings) -> Effects {
         let Settings {
             threading,
+            semantic_search,
             pull_to_refresh,
             mark_read,
             follow_selection_direction,
@@ -918,10 +1021,13 @@ impl Effects {
             bold_unread,
             bold_senders,
             show_avatars,
+            avatar_layout,
+            company_logos,
             toolbar,
             sidebar,
             software_rendering,
             color_scheme,
+            mail_colors,
             language,
             notifications,
             notification_previews,
@@ -948,6 +1054,7 @@ impl Effects {
             assistant_details_expanded,
             assistant_allowed_tools,
             assistant_skills,
+            plugins,
             hidden_addresses,
             inbox_categories,
             default_category,
@@ -969,6 +1076,7 @@ impl Effects {
             last_update_check,
             announced_update,
             space,
+            last_mailbox,
             mailbox_width,
             message_list_width,
             calendar_view,
@@ -976,6 +1084,9 @@ impl Effects {
             working_hours,
             week_start,
             calendar_clock,
+            calendar_show_time_zone,
+            calendar_time_zones,
+            calendar_time_zone_labels,
             last_calendar_account,
             folded_calendar_accounts,
         } = after;
@@ -983,6 +1094,9 @@ impl Effects {
         // Send commits, and the rest are read when they are needed, so
         // changing one saves the file and stops there.
         let _quiet = (
+            // The app fills or empties the embedder slot itself; searches
+            // already open keep the rows they have.
+            semantic_search,
             mark_read,
             follow_selection_direction,
             remote_images,
@@ -1038,6 +1152,7 @@ impl Effects {
             // The calendar changes its own view as the person picks one,
             // and the setting only remembers the pick for the next start.
             space,
+            last_mailbox,
             mailbox_width,
             message_list_width,
             calendar_view,
@@ -1055,6 +1170,18 @@ impl Effects {
         let smart_changed = *smart_mailboxes != before.smart_mailboxes;
         let colors_changed = *account_colors != before.account_colors;
         let vips_changed = *vips != before.vips;
+        let plugins_changed = *plugins != before.plugins;
+        let calendar_changed = *week_start != before.week_start
+            || *calendar_clock != before.calendar_clock
+            || *calendar_show_time_zone != before.calendar_show_time_zone
+            || *calendar_time_zone_labels != before.calendar_time_zone_labels;
+        let zones_changed = *calendar_time_zones != before.calendar_time_zones;
+        let zones_reordered = zones_changed
+            && !calendar_changed
+            && calendar_time_zones.len() == before.calendar_time_zones.len()
+            && calendar_time_zones
+                .iter()
+                .all(|zone| before.calendar_time_zones.contains(zone));
         // Walking Effect::ALL keeps the order the window relies on.
         let shown = Effect::ALL
             .into_iter()
@@ -1065,6 +1192,7 @@ impl Effects {
                     smart_changed
                         || colors_changed
                         || vips_changed
+                        || plugins_changed
                         || *sidebar != before.sidebar
                         || *account_order != before.account_order
                         || *account_names != before.account_names
@@ -1075,6 +1203,8 @@ impl Effects {
                         || *bold_unread != before.bold_unread
                         || *bold_senders != before.bold_senders
                         || *show_avatars != before.show_avatars
+                        || *avatar_layout != before.avatar_layout
+                        || *company_logos != before.company_logos
                 }
                 Effect::SmartMailboxes => smart_changed,
                 Effect::Vips => vips_changed,
@@ -1092,15 +1222,17 @@ impl Effects {
                         != (before.ai.provider, before.ai.model_on(before.ai.provider))
                 }
                 Effect::Toolbar => *toolbar != before.toolbar,
+                Effect::Plugins => plugins_changed,
                 Effect::TextSize => *text_size != before.text_size,
                 Effect::Contacts => {
                     *contacts != before.contacts || *contact_accounts != before.contact_accounts
                 }
-                Effect::Theme => *color_scheme != before.color_scheme,
-                Effect::Language => *language != before.language,
-                Effect::Calendar => {
-                    *week_start != before.week_start || *calendar_clock != before.calendar_clock
+                Effect::Theme => {
+                    *color_scheme != before.color_scheme || *mail_colors != before.mail_colors
                 }
+                Effect::Language => *language != before.language,
+                Effect::Calendar => calendar_changed || (zones_changed && !zones_reordered),
+                Effect::CalendarZoneOrder => zones_reordered,
                 Effect::Translation => {
                     *never_translate != before.never_translate || ai.language != before.ai.language
                 }
@@ -1124,6 +1256,12 @@ mod tests {
         assert!(before.bold_unread);
         assert!(!before.bold_senders);
         assert!(before.show_avatars);
+        assert_eq!(before.avatar_layout, crate::settings::AvatarLayout::PortraitColumn);
+        assert!(before.company_logos);
+        let old: Settings = toml::from_str("show_avatars = false").unwrap();
+        assert!(!old.show_avatars);
+        assert_eq!(old.avatar_layout, before.avatar_layout);
+        assert!(old.company_logos);
         for lines in [PreviewLines::None, PreviewLines::One] {
             let mut after = before.clone();
             Change::PreviewLines(lines).apply_to(&mut after);
@@ -1143,7 +1281,12 @@ mod tests {
         use super::{Change, Effect, Effects};
         use crate::settings::Settings;
         let before = Settings::default();
-        for change in [Change::BoldSenders(true), Change::ShowAvatars(false)] {
+        for change in [
+            Change::BoldSenders(true),
+            Change::ShowAvatars(false),
+            Change::AvatarLayout(crate::settings::AvatarLayout::Inline),
+            Change::CompanyLogos(false),
+        ] {
             let mut after = before.clone();
             change.apply_to(&mut after);
             let saved: Settings = toml::from_str(&toml::to_string(&after).unwrap()).unwrap();
@@ -1294,6 +1437,7 @@ mod tests {
 
     fn smart(id: &str, name: &str) -> SmartMailbox {
         SmartMailbox {
+            folder: None,
             trash_sent_without_asking: false,
             unread_count: Default::default(),
             id: id.into(),
@@ -1374,6 +1518,67 @@ mod tests {
     }
 
     #[test]
+    fn calendar_time_zone_settings_sanitize_round_trip_and_redraw_calendar() {
+        let mut settings = Settings::default();
+        assert!(settings.calendar_show_time_zone);
+        assert!(settings.calendar_time_zones.is_empty());
+        Change::CalendarShowTimeZone(false).apply(&mut settings);
+
+        let show_effects = Change::CalendarShowTimeZone(true).apply(&mut settings);
+        assert_eq!(
+            show_effects.iter().collect::<Vec<_>>(),
+            vec![Effect::Calendar]
+        );
+        assert!(settings.calendar_show_time_zone);
+        assert!(
+            Change::CalendarShowTimeZone(true)
+                .apply(&mut settings)
+                .is_empty()
+        );
+
+        let zones_effects = Change::CalendarTimeZones(
+            vec![
+                "Not/A_Zone".into(),
+                "America/New_York".into(),
+                "America/New_York".into(),
+                "Europe/London".into(),
+                "Asia/Tokyo".into(),
+                "Australia/Sydney".into(),
+            ],
+            BTreeMap::from([
+                ("America/New_York".into(), " Boston ".into()),
+                ("Australia/Sydney".into(), "Canberra".into()),
+            ]),
+        )
+        .apply(&mut settings);
+        assert_eq!(
+            zones_effects.iter().collect::<Vec<_>>(),
+            vec![Effect::Calendar]
+        );
+        assert_eq!(
+            settings.calendar_time_zones,
+            vec!["America/New_York", "Europe/London", "Asia/Tokyo"]
+        );
+
+        let saved = toml::to_string(&settings).unwrap();
+        let read: Settings = toml::from_str(&saved).unwrap();
+        assert!(read.calendar_show_time_zone);
+        assert_eq!(read.calendar_time_zones, settings.calendar_time_zones);
+        assert_eq!(
+            read.calendar_time_zone_labels,
+            BTreeMap::from([("America/New_York".into(), "Boston".into())])
+        );
+        let mut reordered = read.clone();
+        reordered.calendar_time_zones.swap(0, 1);
+        assert_eq!(
+            Effects::between(&read, &reordered)
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Effect::CalendarZoneOrder]
+        );
+    }
+
+    #[test]
     fn a_change_that_alters_nothing_has_no_effects() {
         let settings = Settings::default();
         assert!(effects_from(&settings, Change::Threading(settings.threading)).is_empty());
@@ -1387,6 +1592,7 @@ mod tests {
         assert!(effects(Change::SuggestFollowUps(false)).has(Effect::FollowUps));
         assert!(effects(Change::TextSize(TextSize::Large)).has(Effect::TextSize));
         assert!(effects(Change::ColorScheme(ColorScheme::Dark)).has(Effect::Theme));
+        assert!(effects(Change::MailColors(MailColors::Original)).has(Effect::Theme));
         assert!(
             effects(Change::WeekStart(
                 mailrs_domain::calendar::week::WeekStart::Monday
@@ -1744,8 +1950,19 @@ mod tests {
         after.week_start = mailrs_domain::calendar::week::WeekStart::Monday;
         after.never_translate = vec!["pt".into()];
         after.toolbar = Some(vec![]);
+        after.plugins.insert(
+            "auto-unsubscribe".into(),
+            crate::settings::PluginConfig {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        );
         let effects = Effects::between(&before, &after);
-        assert_eq!(effects.iter().collect::<Vec<_>>(), Effect::ALL);
+        let expected = Effect::ALL
+            .into_iter()
+            .filter(|effect| *effect != Effect::CalendarZoneOrder)
+            .collect::<Vec<_>>();
+        assert_eq!(effects.iter().collect::<Vec<_>>(), expected);
     }
 
     #[test]
@@ -1915,14 +2132,29 @@ mod tests {
                 on: true,
             },
             Change::ColorScheme(ColorScheme::Light),
+            Change::MailColors(MailColors::Original),
             Change::Language("pt_PT".into()),
             Change::WeekStart(mailrs_domain::calendar::week::WeekStart::Monday),
             Change::NeverTranslate {
                 language: "pt".into(),
                 never: true,
             },
+            Change::PluginEnabled {
+                id: "auto-unsubscribe".into(),
+                enabled: false,
+                network: false,
+                folder: None,
+            },
         ];
-        let mut seen: Vec<Effect> = Vec::new();
+        let mut zones = Settings {
+            calendar_time_zones: vec!["Europe/London".into(), "Asia/Tokyo".into()],
+            ..Settings::default()
+        };
+        let reordered = Change::CalendarTimeZones(
+            vec!["Asia/Tokyo".into(), "Europe/London".into()],
+            BTreeMap::new(),
+        );
+        let mut seen: Vec<Effect> = reordered.apply(&mut zones).iter().collect();
         for change in changes {
             for effect in effects(change).iter() {
                 if !seen.contains(&effect) {

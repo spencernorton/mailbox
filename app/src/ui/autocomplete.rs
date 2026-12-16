@@ -3,11 +3,13 @@
 //! move, Enter or Tab picks, Esc closes. Each row says which accounts'
 //! contacts hold the person, or that only mail found them.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use adw::prelude::*;
-use gtk::{gdk, glib, pango};
+use futures::future::LocalBoxFuture;
+use gtk::{gdk, gio, glib, pango};
 use mailrs_domain::AccountId;
 use mailrs_domain::translate::{fill, gettext};
 use mailrs_store::contacts::Suggestion;
@@ -23,6 +25,37 @@ pub type Contacts = Rc<RefCell<Rc<Vec<Suggestion>>>>;
 /// current. Its contacts come first in the list.
 pub type Sending = Rc<Cell<Option<AccountId>>>;
 
+pub type Lookup = Rc<dyn Fn(String) -> LocalBoxFuture<'static, Vec<Suggestion>>>;
+
+/// Cancels the pending display and debounce when the field changes. A
+/// request already at a mail server can finish without changing the field.
+#[derive(Default)]
+pub(super) struct PendingLookup(RefCell<Option<glib::JoinHandle<()>>>);
+
+impl PendingLookup {
+    pub(super) fn cancel(&self) {
+        if let Some(previous) = self.0.take() {
+            previous.abort();
+        }
+    }
+
+    pub(super) fn start(
+        &self,
+        lookup: &Lookup,
+        text: &str,
+        show: impl FnOnce(Vec<Suggestion>) + 'static,
+    ) {
+        if text.chars().count() < 3 || !mailrs_domain::query::is_free_text(text) {
+            return;
+        }
+        let (lookup, text) = (Rc::clone(lookup), text.to_owned());
+        self.0.replace(Some(glib::spawn_future_local(async move {
+            glib::timeout_future(Duration::from_millis(500)).await;
+            show(lookup(text).await);
+        })));
+    }
+}
+
 /// Runs with the field's text once a suggestion is picked, in place of
 /// the field showing it.
 type OnPick = dyn Fn(&str);
@@ -37,13 +70,41 @@ struct Completion {
     sending: Sending,
     shown: RefCell<Vec<Suggestion>>,
     on_pick: Option<Box<OnPick>>,
+    lookup: Option<Lookup>,
+    pending: PendingLookup,
+}
+
+/// A field's suggestions, for a key that would rather pick than move
+/// on (the chips fields' Tab) to ask for the highlighted one directly.
+pub struct Attached(Rc<Completion>);
+
+impl Attached {
+    /// Picks the highlighted suggestion, or the first when none is
+    /// highlighted. True when one was there to pick.
+    pub fn accept_top(&self) -> bool {
+        if !self.0.popover.is_visible() || self.0.shown.borrow().is_empty() {
+            return false;
+        }
+        let index = self.0.list.selected_row().map_or(0, |r| r.index() as usize);
+        self.0.accept(index);
+        true
+    }
+
+    pub(super) fn menu_has_focus(&self) -> bool {
+        menu_has_focus(&self.0.list)
+    }
 }
 
 /// Adds suggestions to `entry`, for a message that goes out from the
 /// account `sending` holds. A pick writes the address into the field,
 /// followed by a comma, for the field to read.
-pub fn attach(entry: &gtk::Entry, contacts: Contacts, sending: Sending) {
-    attach_with(entry, contacts, sending, None);
+pub fn attach(
+    entry: &gtk::Entry,
+    contacts: Contacts,
+    sending: Sending,
+    lookup: Option<Lookup>,
+) -> Attached {
+    attach_with(entry, contacts, sending, None, lookup)
 }
 
 /// Adds suggestions to `entry`, and hands the field's text with the
@@ -51,7 +112,13 @@ pub fn attach(entry: &gtk::Entry, contacts: Contacts, sending: Sending) {
 /// that turns an address into something else at once, such as the event
 /// editor's guest list.
 pub fn attach_picking(entry: &gtk::Entry, contacts: Contacts, on_pick: impl Fn(&str) + 'static) {
-    attach_with(entry, contacts, Sending::default(), Some(Box::new(on_pick)));
+    attach_with(
+        entry,
+        contacts,
+        Sending::default(),
+        Some(Box::new(on_pick)),
+        None,
+    );
 }
 
 fn attach_with(
@@ -59,11 +126,12 @@ fn attach_with(
     contacts: Contacts,
     sending: Sending,
     on_pick: Option<Box<OnPick>>,
-) {
+    lookup: Option<Lookup>,
+) -> Attached {
     let list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
         .css_classes(["navigation-sidebar"])
-        .can_focus(false)
+        .focusable(false)
         .build();
     let scroller = gtk::ScrolledWindow::builder()
         .child(&list)
@@ -75,7 +143,7 @@ fn attach_with(
         .child(&scroller)
         .autohide(false)
         .has_arrow(false)
-        .can_focus(false)
+        .focusable(false)
         .position(gtk::PositionType::Bottom)
         .halign(gtk::Align::Start)
         .css_classes(["recipient-suggestions"])
@@ -89,6 +157,8 @@ fn attach_with(
         sending,
         shown: RefCell::new(Vec::new()),
         on_pick,
+        lookup,
+        pending: PendingLookup::default(),
     });
 
     let weak = Rc::downgrade(&completion);
@@ -107,12 +177,24 @@ fn attach_with(
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let weak = Rc::downgrade(&completion);
-    keys.connect_key_pressed(move |_, key, _, _| {
+    keys.connect_key_pressed(move |_, key, _, modifiers| {
         let Some(c) = weak.upgrade() else {
             return glib::Propagation::Proceed;
         };
         if !c.popover.is_visible() {
+            if matches!(
+                key,
+                gdk::Key::Escape | gdk::Key::Return | gdk::Key::KP_Enter
+            ) {
+                c.pending.cancel();
+            }
             return glib::Propagation::Proceed;
+        }
+        if menu_has_focus(&c.list) {
+            return glib::Propagation::Proceed;
+        }
+        if address_key(&c.list, key, modifiers) {
+            return glib::Propagation::Stop;
         }
         match key {
             gdk::Key::Down => c.step(1),
@@ -121,7 +203,7 @@ fn attach_with(
                 let index = c.list.selected_row().map_or(0, |r| r.index() as usize);
                 c.accept(index);
             }
-            gdk::Key::Escape => c.popover.popdown(),
+            gdk::Key::Escape => c.dismiss(),
             _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop
@@ -138,7 +220,7 @@ fn attach_with(
                 if let Some(c) = later.upgrade()
                     && !focused(&c.entry)
                 {
-                    c.popover.popdown();
+                    c.dismiss();
                 }
             });
         }
@@ -148,12 +230,20 @@ fn attach_with(
     // The popover belongs to the entry; it must go before the entry does.
     let keep = Rc::clone(&completion);
     entry.connect_destroy(move |_| {
+        keep.pending.cancel();
         keep.popover.unparent();
     });
+    Attached(completion)
 }
 
 impl Completion {
-    fn update(&self) {
+    fn dismiss(&self) {
+        self.pending.cancel();
+        self.popover.popdown();
+    }
+
+    fn update(self: &Rc<Self>) {
+        self.pending.cancel();
         let text = self.entry.text();
         if !focused(&self.entry) {
             self.popover.popdown();
@@ -172,11 +262,37 @@ impl Completion {
             .collect();
         if found.is_empty() {
             self.popover.popdown();
+            if let Some(lookup) = &self.lookup {
+                let weak = Rc::downgrade(self);
+                self.pending.start(lookup, token, move |found| {
+                    if let Some(c) = weak.upgrade()
+                        && focused(&c.entry)
+                        && !found.is_empty()
+                    {
+                        let found = found
+                            .into_iter()
+                            .filter(|c| {
+                                !entered
+                                    .iter()
+                                    .any(|email| email.eq_ignore_ascii_case(&c.email))
+                            })
+                            .take(SHOWN)
+                            .collect::<Vec<_>>();
+                        if !found.is_empty() {
+                            c.show(found);
+                        }
+                    }
+                });
+            }
             return;
         }
+        self.show(found);
+    }
+
+    fn show(&self, found: Vec<Suggestion>) {
         self.list.remove_all();
         for contact in &found {
-            self.list.append(&row(contact, from));
+            self.list.append(&row(contact, self.sending.get()));
         }
         self.list.select_row(self.list.row_at_index(0).as_ref());
         *self.shown.borrow_mut() = found;
@@ -201,7 +317,7 @@ impl Completion {
             return;
         };
         let joined = picked_text(&self.entry.text(), &format_recipients(&[contact.address()]));
-        self.popover.popdown();
+        self.dismiss();
         match &self.on_pick {
             Some(on_pick) => on_pick(&joined),
             None => {
@@ -211,6 +327,93 @@ impl Completion {
         }
         self.entry.grab_focus_without_selecting();
     }
+}
+
+/// The row opens its menu on a secondary click. Its copy action also
+/// serves the keyboard shortcut, which can run without opening the menu.
+pub(super) fn address_menu(row: &gtk::ListBoxRow, email: &str) {
+    let menu: Rc<OnceCell<gtk::PopoverMenu>> = Rc::default();
+    let open = {
+        let (row, menu) = (row.downgrade(), Rc::clone(&menu));
+        move |at: Option<(i32, i32)>| {
+            let Some(row) = row.upgrade() else { return };
+            let menu = menu.get_or_init(|| {
+                let model = gio::Menu::new();
+                model.append(Some(&gettext("Copy Address")), Some("address.copy"));
+                let popover = gtk::PopoverMenu::from_model(Some(&model));
+                popover.set_has_arrow(false);
+                popover.set_halign(gtk::Align::Start);
+                popover.set_parent(&row);
+                super::name_menu_items(&popover);
+                popover
+            });
+            let (x, y) = at.unwrap_or((row.width() / 2, row.height() / 2));
+            menu.set_pointing_to(Some(&gdk::Rectangle::new(x, y, 1, 1)));
+            menu.popup();
+        }
+    };
+
+    let actions = gio::SimpleActionGroup::new();
+    let copy = gio::SimpleAction::new("copy", None);
+    let weak = row.downgrade();
+    let email = email.to_owned();
+    copy.connect_activate(move |_, _| {
+        if let Some(row) = weak.upgrade() {
+            row.clipboard().set_text(&email);
+            row.announce(
+                &gettext("Address copied"),
+                gtk::AccessibleAnnouncementPriority::Medium,
+            );
+        }
+    });
+    let show = gio::SimpleAction::new("menu", None);
+    let from_keyboard = open.clone();
+    show.connect_activate(move |_, _| from_keyboard(None));
+    actions.add_action(&copy);
+    actions.add_action(&show);
+    row.insert_action_group("address", Some(&actions));
+
+    let click = gtk::GestureClick::builder()
+        .button(gdk::BUTTON_SECONDARY)
+        .build();
+    click.connect_pressed(move |click, _, x, y| {
+        click.set_state(gtk::EventSequenceState::Claimed);
+        open(Some((x as i32, y as i32)));
+    });
+    row.add_controller(click);
+    row.connect_destroy(move |_| {
+        if let Some(menu) = menu.get() {
+            menu.unparent();
+        }
+    });
+}
+
+/// The entry handles suggestion keys until the native menu holds focus.
+pub(super) fn menu_has_focus(list: &gtk::ListBox) -> bool {
+    list.root()
+        .and_then(|root| root.focus())
+        .is_some_and(|focused| {
+            focused.is::<gtk::PopoverMenu>()
+                || focused.ancestor(gtk::PopoverMenu::static_type()).is_some()
+        })
+}
+
+pub(super) fn address_key(
+    list: &gtk::ListBox,
+    key: gdk::Key,
+    modifiers: gdk::ModifierType,
+) -> bool {
+    let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
+    let shift = gdk::ModifierType::SHIFT_MASK;
+    let action = match key.to_lower() {
+        gdk::Key::Menu if modifiers.is_empty() => "address.menu",
+        gdk::Key::F10 if modifiers == shift => "address.menu",
+        gdk::Key::c if modifiers == (super::PRIMARY | shift) => "address.copy",
+        _ => return false,
+    };
+    list.selected_row()
+        .or_else(|| list.row_at_index(0))
+        .is_some_and(|row| row.activate_action(action, None).is_ok())
 }
 
 /// The field's text once `chosen`, a formatted address, replaces the word
@@ -304,8 +507,9 @@ fn row(contact: &Suggestion, from: Option<AccountId>) -> gtk::ListBoxRow {
     content.append(&detail);
     let row = gtk::ListBoxRow::builder()
         .child(&content)
-        .can_focus(false)
+        .focusable(false)
         .build();
+    address_menu(&row, &contact.email);
     let person = match named {
         Some(name) => fill(
             &gettext("{name}, {address}"),

@@ -3,16 +3,25 @@
 //! The sandbox sees the system's programs and libraries read-only, the
 //! skill's folder read-only at `/skill`, and one scratch folder it may
 //! write at `/work`. It has no home folder, so no mail database, keys,
-//! tokens or SSH keys; no session bus or display, since the environment is
-//! cleared and `/tmp` and `/run` are empty; and no network unless the skill
-//! is allowed one. Every namespace bubblewrap can make is unshared, so the
-//! command cannot see or signal the app's own processes either.
+//! tokens or SSH keys; the environment is cleared and `/tmp` and `/run` are
+//! empty; and it has no network unless the skill is allowed one. Every
+//! namespace bubblewrap can make is unshared, so the command cannot see or
+//! signal the app's own processes either.
+//!
+//! A command allowed the network shares the computer's, and with it the
+//! abstract Unix sockets the display server and some session buses listen
+//! on. It runs under a seccomp filter that refuses to make a Unix socket,
+//! or a Unix socket pair other than a stream or seqpacket one, so it
+//! reaches the internet, the local network and any service on this
+//! computer's TCP and UDP ports, localhost included, but no display,
+//! session bus or other program listening on a Unix socket.
 
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
@@ -144,6 +153,128 @@ pub fn arguments(jail: &Jail) -> Vec<OsString> {
     args
 }
 
+/// The calls [`network_filter`] names, as this processor numbers them: its
+/// audit architecture, `socket`, `socketpair` and `io_uring_setup`.
+#[cfg(target_arch = "x86_64")]
+const CALLS: Option<(u32, u32, u32, u32)> = Some((0xc000_003e, 41, 53, 425));
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+const CALLS: Option<(u32, u32, u32, u32)> = Some((0xc000_00b7, 198, 199, 425));
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+)))]
+const CALLS: Option<(u32, u32, u32, u32)> = None;
+
+/// The seccomp filter a command allowed the network runs under, as the
+/// classic BPF bubblewrap reads: eight bytes an instruction. It refuses
+/// `socket(AF_UNIX, ...)`, a `socketpair` but a stream or seqpacket one,
+/// since a datagram pair's ends can be pointed at another program's socket
+/// and Linux makes a raw pair a datagram one, and io_uring, which can open
+/// a socket without either call. It kills a call made by another
+/// architecture's numbers, such as i386 `socketcall`. `None` on a
+/// processor it has no numbers for.
+// shortcut: seccomp cannot see the address bind() is given, so a command can bind a stream or seqpacket pair's end to a free abstract Unix name, which the host's programs then cannot take, until it exits (it cannot listen or receive there); refuse bind() for every socket if a squatted name ever breaks a desktop service.
+pub fn network_filter() -> Option<Vec<u8>> {
+    let (arch, socket, socketpair, io_uring_setup) = CALLS?;
+    // The codes from linux/bpf_common.h and the answers from
+    // linux/seccomp.h. A jump of n skips the next n instructions.
+    const LOAD: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
+    const AND: u16 = 0x54; // BPF_ALU | BPF_AND | BPF_K
+    const JEQ: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
+    const JGE: u16 = 0x35; // BPF_JMP | BPF_JGE | BPF_K
+    const RET: u16 = 0x06; // BPF_RET | BPF_K
+    const KILL: u32 = 0x8000_0000; // SECCOMP_RET_KILL_PROCESS
+    const ERRNO: u32 = 0x0005_0000; // SECCOMP_RET_ERRNO, the errno in the low bits
+    const ALLOW: u32 = 0x7fff_0000; // SECCOMP_RET_ALLOW
+    const AF_UNIX: u32 = 1;
+    const SOCK_STREAM: u32 = 1;
+    const SOCK_SEQPACKET: u32 = 5;
+    const SOCK_TYPE_MASK: u32 = 0xf;
+    const EAFNOSUPPORT: u32 = 97;
+    const ENOSYS: u32 = 38;
+    let program: [(u16, u8, u8, u32); 17] = [
+        // 0: the architecture the call was made for.
+        (LOAD, 0, 0, 4),
+        // 1: another architecture's numbers name other calls: kill (16).
+        (JEQ, 0, 14, arch),
+        // 2: the call's number.
+        (LOAD, 0, 0, 0),
+        // 3: x32 calls on x86_64 set this bit, and no aarch64 call is
+        // this high: kill (16).
+        (JGE, 12, 0, 0x4000_0000),
+        // 4: io_uring opens sockets without socket(): refuse it (15).
+        (JEQ, 10, 0, io_uring_setup),
+        // 5: socket(): look at its family (11).
+        (JEQ, 5, 0, socket),
+        // 6: any call but socketpair(): allow (14).
+        (JEQ, 0, 7, socketpair),
+        // 7: socketpair()'s type, the low half of its second argument on
+        // these little-endian processors,
+        (LOAD, 0, 0, 24),
+        // 8: without the flags that ride along with it.
+        (AND, 0, 0, SOCK_TYPE_MASK),
+        // 9: a stream pair: allow (14).
+        (JEQ, 4, 0, SOCK_STREAM),
+        // 10: a seqpacket pair: allow (14).
+        (JEQ, 3, 0, SOCK_SEQPACKET),
+        // 11: the family, the low half of the first argument.
+        (LOAD, 0, 0, 16),
+        // 12: any family but AF_UNIX: allow (14).
+        (JEQ, 0, 1, AF_UNIX),
+        // 13: as if the kernel had no Unix sockets.
+        (RET, 0, 0, ERRNO | EAFNOSUPPORT),
+        // 14
+        (RET, 0, 0, ALLOW),
+        // 15: as if the kernel had no io_uring.
+        (RET, 0, 0, ERRNO | ENOSYS),
+        // 16
+        (RET, 0, 0, KILL),
+    ];
+    Some(
+        program
+            .iter()
+            .flat_map(|&(code, jt, jf, k)| {
+                [&code.to_ne_bytes()[..], &[jt, jf], &k.to_ne_bytes()].concat()
+            })
+            .collect(),
+    )
+}
+
+/// [`network_filter`] written out for one run, beside its scratch folder
+/// rather than in it, where a command of a run sharing that folder could
+/// swap it. Removed when the run ends.
+struct FilterFile(PathBuf);
+
+impl FilterFile {
+    fn write(work: &Path) -> std::io::Result<FilterFile> {
+        let filter = network_filter().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                mailrs_domain::translate::gettext(
+                    "The sandbox cannot let scripts reach the internet on this kind of processor.",
+                ),
+            )
+        })?;
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let mut name = work.file_name().unwrap_or_default().to_owned();
+        name.push(format!(
+            ".seccomp-{}",
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = work.with_file_name(name);
+        let mut file = std::fs::File::create_new(&path)?;
+        let written = FilterFile(path);
+        file.write_all(&filter)?;
+        Ok(written)
+    }
+}
+
+impl Drop for FilterFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Runs `bash -c command` in the sandbox, feeding it `stdin`.
 ///
 /// When the time runs out, bubblewrap is killed. `--die-with-parent` takes
@@ -156,12 +287,32 @@ pub async fn run(
     stdin: Option<&str>,
     limits: Limits,
 ) -> std::io::Result<Run> {
+    let filter = if jail.network {
+        Some(FilterFile::write(jail.work)?)
+    } else {
+        None
+    };
     let (reader, writer) = std::io::pipe()?;
     let mut child = {
         // The command holds its own copies of the pipe's writing end until
         // it is dropped, and the reader sees the end of the output only once
         // every copy is closed, so it lives in this block alone.
-        let mut command_line = tokio::process::Command::new(jail.bwrap);
+        let mut command_line = match &filter {
+            // The host's shell opens the filter as descriptor 3 and then
+            // becomes bubblewrap, so the process waited on, killed and read
+            // is still bubblewrap's. Every path and the command reach the
+            // shell as arguments it does not interpret.
+            Some(filter) => {
+                let mut shell = tokio::process::Command::new("/bin/sh");
+                shell
+                    .args(["-c", r#"exec "$@" 3<"$0""#])
+                    .arg(&filter.0)
+                    .arg(jail.bwrap)
+                    .args(["--seccomp", "3"]);
+                shell
+            }
+            None => tokio::process::Command::new(jail.bwrap),
+        };
         command_line
             .args(arguments(jail))
             .arg("--")
@@ -242,6 +393,22 @@ pub fn find_bwrap() -> Option<PathBuf> {
 pub fn check() -> Result<PathBuf, String> {
     static ANSWER: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     ANSWER.get_or_init(probe).clone()
+}
+
+/// Bubblewrap, or `None` with a note when this computer has none that
+/// works, in which case the sandbox tests prove nothing and say so.
+#[cfg(test)]
+pub fn for_tests() -> Option<PathBuf> {
+    match check() {
+        Ok(path) => Some(path),
+        Err(reason) => {
+            eprintln!("skipping the sandbox test: {reason}");
+            if std::env::var_os("PENGUIN_MAIL_REQUIRE_SANDBOX").is_some() {
+                panic!("PENGUIN_MAIL_REQUIRE_SANDBOX is set and the sandbox does not work");
+            }
+            None
+        }
+    }
 }
 
 fn probe() -> Result<PathBuf, String> {

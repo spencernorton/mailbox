@@ -12,13 +12,90 @@ use chrono_tz::Tz;
 use mailrs_domain::calendar::repeat::Repeat;
 use mailrs_domain::calendar::{
     Access, Attachment, Calendar, Decline, Declines, Event, Guest, Kind, Occurrence, Reminder,
+    Status,
 };
-use mailrs_domain::translate::gettext;
-use mailrs_domain::{AccountId, EpochMillis};
+use mailrs_domain::translate::{fill, gettext};
+use mailrs_domain::{AccountId, EpochMillis, Provider};
 use mailrs_sync::Offers;
 
 const DAY: EpochMillis = 86_400_000;
 const HOUR: EpochMillis = 3_600_000;
+
+/// How an event marks time on the calendar, matching Outlook's Show As choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Availability {
+    Free,
+    Tentative,
+    Busy,
+    OutOfOffice,
+}
+
+impl Availability {
+    /// Reads the event's availability from its `busy`, `kind`, and `status`.
+    pub fn from_event(event: &Event) -> Availability {
+        if !event.busy {
+            Availability::Free
+        } else if matches!(event.kind, Kind::OutOfOffice(_)) {
+            Availability::OutOfOffice
+        } else if event.status == Status::Tentative {
+            Availability::Tentative
+        } else {
+            Availability::Busy
+        }
+    }
+
+    /// Action parameter target string used in menus.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Availability::Free => "free",
+            Availability::Tentative => "tentative",
+            Availability::Busy => "busy",
+            Availability::OutOfOffice => "oof",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<Availability> {
+        match value {
+            "free" => Some(Availability::Free),
+            "tentative" => Some(Availability::Tentative),
+            "busy" => Some(Availability::Busy),
+            "oof" => Some(Availability::OutOfOffice),
+            _ => None,
+        }
+    }
+
+    /// Localized label shown in menus, popovers, and the event editor.
+    pub fn label(self) -> String {
+        match self {
+            Availability::Free => gettext("Free"),
+            Availability::Tentative => gettext("Tentative"),
+            Availability::Busy => gettext("Busy"),
+            Availability::OutOfOffice => gettext("Out of Office"),
+        }
+    }
+}
+
+/// The Show As choices a provider can round-trip cleanly.
+///
+/// Microsoft Graph stores all four via `showAs`; Google Calendar only stores
+/// `opaque` (Busy) and `transparent` (Free); CalDAV and JMAP store Free,
+/// Tentative (`STATUS:TENTATIVE`), and Busy.
+pub fn available_show_as(provider: Option<Provider>) -> &'static [Availability] {
+    match provider {
+        Some(Provider::Microsoft) => &[
+            Availability::Free,
+            Availability::Tentative,
+            Availability::Busy,
+            Availability::OutOfOffice,
+        ],
+        Some(Provider::Gmail) => &[Availability::Free, Availability::Busy],
+        _ => &[
+            Availability::Free,
+            Availability::Tentative,
+            Availability::Busy,
+        ],
+    }
+}
 
 /// The editor's Type choice for a new event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -123,6 +200,17 @@ pub fn type_title(choice: TypeChoice) -> String {
     }
 }
 
+/// The call the person asked for in the editor's Meeting row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Meeting {
+    #[default]
+    None,
+    /// The account's own server makes the link on save (`Offers::own_calls`).
+    Own,
+    /// A provider's link, written into the place or the notes on save.
+    Link(String),
+}
+
 /// What the draft opened with, to tell what the person changed.
 #[derive(Debug, Clone, PartialEq)]
 struct Opened {
@@ -150,12 +238,16 @@ pub struct Draft {
     /// the event keeps that HTML until the person changes these lines.
     pub notes: String,
     pub busy: bool,
+    pub status: Status,
     pub private: bool,
     pub color: Option<String>,
-    pub add_meet: bool,
+    pub meeting: Meeting,
     /// An ordinary event, out of office or focus time. A working location
     /// or a birthday never reaches the editor.
     pub kind: Kind,
+    /// Account provider when known, so Microsoft `showAs: "oof"` keeps
+    /// all-day spans, places, and guests that Google refuses on out-of-office.
+    pub provider: Option<Provider>,
     /// The files linked to the event, Drive files and files waiting to
     /// upload alike.
     pub attachments: Vec<Attachment>,
@@ -200,10 +292,12 @@ impl Draft {
             reminders: None,
             notes: String::new(),
             busy: true,
+            status: Status::Confirmed,
             private: false,
             color: None,
-            add_meet: false,
+            meeting: Meeting::None,
             kind: Kind::Event,
+            provider: None,
             attachments: Vec::new(),
             attachments_known: true,
             base: None,
@@ -238,10 +332,16 @@ impl Draft {
             reminders: event.reminders.clone(),
             notes: mailrs_mime::notes::text(&event.description),
             busy: event.busy,
+            status: event.status,
             private: event.private,
             color: event.color.clone(),
-            add_meet: false,
+            // A call the event's waiting create or save asks for.
+            meeting: match event.meet_request {
+                Some(_) => Meeting::Own,
+                None => Meeting::None,
+            },
             kind: event.kind.clone(),
+            provider: None,
             attachments: event.attachments.clone().unwrap_or_default(),
             attachments_known: event.attachments.is_some(),
             base: Some(Event::clone(event)),
@@ -252,6 +352,134 @@ impl Draft {
                 day,
             },
             view_zone,
+        }
+    }
+
+    /// Tags the draft with its account's provider.
+    pub fn with_provider(mut self, provider: Option<Provider>) -> Self {
+        self.provider = provider;
+        self
+    }
+
+    /// Creates a new unsaved copy of `occurrence` on `target_account` /
+    /// `target_calendar`, resetting occurrence identity, recurrence, and
+    /// guest responses so saving creates a fresh standalone event.
+    pub fn duplicate(
+        occurrence: &Occurrence,
+        target_account: AccountId,
+        target_calendar: &Calendar,
+        view_zone: Tz,
+        provider: Option<Provider>,
+    ) -> Draft {
+        let event = &occurrence.event;
+        let zone = if event.zone.parse::<Tz>().is_ok() {
+            event.zone.clone()
+        } else if target_calendar.zone.parse::<Tz>().is_ok() {
+            target_calendar.zone.clone()
+        } else {
+            view_zone.name().to_string()
+        };
+        let guests = event
+            .guests
+            .iter()
+            .filter(|g| !g.me)
+            .map(|g| Guest {
+                email: g.email.clone(),
+                name: g.name.clone(),
+                answer: None,
+                organizer: false,
+                me: false,
+            })
+            .collect();
+        let kind = match &event.kind {
+            Kind::OutOfOffice(d) => Kind::OutOfOffice(d.clone()),
+            Kind::Focus(d) => Kind::Focus(d.clone()),
+            _ => Kind::Event,
+        };
+        let same_account = target_account == occurrence.account_id;
+        let day = local_day(occurrence.start, view_zone);
+        Draft {
+            account_id: target_account,
+            calendar: target_calendar.id.clone(),
+            title: event.title.clone(),
+            all_day: event.all_day,
+            start: occurrence.start,
+            end: occurrence.end.max(occurrence.start),
+            zone,
+            repeat: Repeat::Never,
+            place: event.place.clone(),
+            guests,
+            reminders: event.reminders.clone(),
+            notes: mailrs_mime::notes::text(&event.description),
+            busy: event.busy,
+            status: match event.status {
+                Status::Tentative => Status::Tentative,
+                _ => Status::Confirmed,
+            },
+            private: event.private,
+            color: same_account.then(|| event.color.clone()).flatten(),
+            meeting: Meeting::None,
+            kind,
+            provider,
+            attachments: Vec::new(),
+            attachments_known: true,
+            base: None,
+            occurrence: None,
+            opened: Opened {
+                rules: Vec::new(),
+                repeat: Repeat::Never,
+                day,
+            },
+            view_zone,
+        }
+    }
+
+    /// The Show As availability this draft represents.
+    pub fn availability(&self) -> Availability {
+        if !self.busy {
+            Availability::Free
+        } else if matches!(self.kind, Kind::OutOfOffice(_)) {
+            Availability::OutOfOffice
+        } else if self.status == Status::Tentative {
+            Availability::Tentative
+        } else {
+            Availability::Busy
+        }
+    }
+
+    /// Updates `busy`, `status`, and (for Microsoft `OutOfOffice`) `kind`
+    /// to match `value`.
+    pub fn set_availability(&mut self, value: Availability) {
+        let is_microsoft = self.provider == Some(Provider::Microsoft);
+        match value {
+            Availability::Free => {
+                self.busy = false;
+                self.status = Status::Confirmed;
+                if is_microsoft && matches!(self.kind, Kind::OutOfOffice(_)) {
+                    self.kind = Kind::Event;
+                }
+            }
+            Availability::Tentative => {
+                self.busy = true;
+                self.status = Status::Tentative;
+                if is_microsoft && matches!(self.kind, Kind::OutOfOffice(_)) {
+                    self.kind = Kind::Event;
+                }
+            }
+            Availability::Busy => {
+                self.busy = true;
+                self.status = Status::Confirmed;
+                if is_microsoft && matches!(self.kind, Kind::OutOfOffice(_)) {
+                    self.kind = Kind::Event;
+                }
+            }
+            Availability::OutOfOffice => {
+                self.busy = true;
+                self.status = Status::Confirmed;
+                if is_microsoft {
+                    self.kind = Kind::OutOfOffice(Decline::default());
+                }
+            }
         }
     }
 
@@ -270,7 +498,7 @@ impl Draft {
         // all of which the draft keeps, so opening again gives back the
         // draft the editor started from.
         let o = self.occurrence.as_ref()?;
-        Some(Draft::open(o, &self.opened.rules, self.view_zone))
+        Some(Draft::open(o, &self.opened.rules, self.view_zone).with_provider(self.provider))
     }
 
     /// This draft with the time it opened with: the other edits stay.
@@ -289,6 +517,25 @@ impl Draft {
 
     pub fn is_new(&self) -> bool {
         self.base.is_none()
+    }
+
+    /// The zone in which the editor reads and writes the draft's dates.
+    pub fn date_zone(&self) -> Tz {
+        if self.all_day {
+            Tz::UTC
+        } else {
+            self.zone.parse().unwrap_or(self.view_zone)
+        }
+    }
+
+    /// The last date of an all-day span is the date before its exclusive end.
+    pub fn end_date(&self) -> NaiveDate {
+        let end = if self.all_day {
+            (self.end - 1).max(self.start)
+        } else {
+            self.end
+        };
+        local_day(end, self.date_zone())
     }
 
     /// Moves the start and takes the end along, keeping the length.
@@ -543,9 +790,10 @@ impl Draft {
         self.repeat != self.opened.repeat
     }
 
-    /// The event the draft stands for. A new one takes `new_id`; a Meet
-    /// link is asked for under `meet_request` when the person turned it on
-    /// and the event has none yet.
+    /// The event the draft stands for. A new one takes `new_id`; the
+    /// account's own call link is asked for under `meet_request`, or the
+    /// request a waiting event already holds, when the person picked
+    /// [`Meeting::Own`] and the event has none yet.
     ///
     /// On someone else's event the account is only a guest of ([`limited`]),
     /// only the guest's reminders, colour and busy change, since Google
@@ -564,6 +812,10 @@ impl Draft {
             event.reminders = self.reminders.clone();
             event.color = self.color.clone();
             event.busy = self.busy;
+            event.status = self.status;
+            if self.provider == Some(Provider::Microsoft) {
+                event.kind = self.kind.clone();
+            }
             return event;
         }
         event.calendar = self.calendar.clone();
@@ -579,24 +831,28 @@ impl Draft {
         event.place = self.place.trim().to_string();
         event.guests = self.guests.clone();
         event.reminders = self.reminders.clone();
-        // Notes nobody touched go back as Google holds them, since turning
-        // its HTML into lines and back would drop its formatting.
-        if self
+        // Notes nobody touched go back as the provider holds them, since
+        // turning its HTML into lines and back would drop its formatting.
+        let notes_edited = self
             .base
             .as_ref()
-            .is_none_or(|base| mailrs_mime::notes::text(&base.description) != self.notes)
-        {
+            .is_none_or(|base| mailrs_mime::notes::text(&base.description) != self.notes);
+        if notes_edited {
             event.description = mailrs_mime::notes::html(&self.notes);
         }
         event.busy = self.busy;
+        event.status = self.status;
         event.private = self.private;
         event.color = self.color.clone();
         event.rules = self.rules();
-        event.meet_request =
-            (self.add_meet && event.conference.is_none()).then(|| meet_request.to_string());
+        // A call already asked for keeps its request, so the provider
+        // makes it once.
+        let asked = event.meet_request.take();
+        event.meet_request = (self.meeting == Meeting::Own && event.conference.is_none())
+            .then(|| asked.unwrap_or_else(|| meet_request.to_string()));
         event.kind = self.kind.clone();
         event.attachments = self.attachments_known.then(|| self.attachments.clone());
-        if event.kind.decline().is_some() {
+        if event.kind.decline().is_some() && self.provider != Some(Provider::Microsoft) {
             // Google refuses guests, a place and a Meet link on out of
             // office and focus time.
             event.guests.clear();
@@ -604,6 +860,32 @@ impl Draft {
             event.meet_request = None;
             event.all_day = false;
             event.busy = true;
+            event.status = Status::Confirmed;
+        }
+        // A provider's link goes where every guest's calendar shows it: the
+        // free place, else a line in the notes, as if the person had typed
+        // it there. Notes nobody touched stay as they are, so then the link
+        // follows the place.
+        if let Meeting::Link(link) = &self.meeting
+            && (event.kind.decline().is_none() || self.provider == Some(Provider::Microsoft))
+            && !event.place.contains(link.as_str())
+            && !self.notes.contains(link.as_str())
+        {
+            if event.place.is_empty() {
+                event.place = link.clone();
+            } else if !notes_edited {
+                event.place = fill(
+                    &gettext("{place} · {link}"),
+                    &[("place", &event.place), ("link", link)],
+                );
+            } else {
+                let line = fill(&gettext("Join the meeting: {link}"), &[("link", link)]);
+                let notes = match self.notes.trim_end() {
+                    "" => line,
+                    notes => format!("{notes}\n\n{line}"),
+                };
+                event.description = mailrs_mime::notes::html(&notes);
+            }
         }
         event.pending = false;
         event
@@ -617,7 +899,7 @@ impl Draft {
     /// several `RRULE` lines) never rebuilds: it holds what it was opened
     /// with whatever day the series moves to.
     fn rules(&self) -> Vec<String> {
-        let zone: Tz = self.zone.parse().unwrap_or(self.view_zone);
+        let zone = self.date_zone();
         let day = local_day(self.start, zone);
         let follows_day = matches!(
             self.repeat,
@@ -643,7 +925,7 @@ impl Draft {
 
 /// Whether going from `before` to `after` changes something the guests
 /// see: the title, the time, the place, the notes, the guest list, the
-/// Meet link, the repeat, the attachments, or the calendar, whose owner
+/// meeting, the repeat, the attachments, or the calendar, whose owner
 /// becomes the organizer. Reminders, colour, busy or free and privacy are the
 /// account's own, and Google sends nobody mail about them.
 pub fn reaches_guests(before: &Draft, after: &Draft) -> bool {
@@ -654,7 +936,7 @@ pub fn reaches_guests(before: &Draft, after: &Draft) -> bool {
         || before.place.trim() != after.place.trim()
         || before.notes != after.notes
         || before.guests != after.guests
-        || (after.add_meet && !before.add_meet)
+        || before.meeting != after.meeting
         || before.repeat != after.repeat
         || before.calendar != after.calendar
         || before.attachments != after.attachments
@@ -1216,8 +1498,11 @@ mod tests {
     }
 
     #[test]
-    fn the_guests_see_a_meet_link_asked_for() {
-        assert!(reaches(|d| d.add_meet = true));
+    fn the_guests_see_a_meeting_asked_for() {
+        assert!(reaches(|d| d.meeting = Meeting::Own));
+        assert!(reaches(
+            |d| d.meeting = Meeting::Link("https://zoom.us/j/1".into())
+        ));
     }
 
     #[test]
@@ -1319,6 +1604,11 @@ mod tests {
     fn a_timed_event_dropped_on_the_all_day_row_is_written_all_day_in_utc() {
         let mut draft = Draft::open(&weekly(), &weekly().event.rules, Lisbon);
         draft.land(utc_midnight(24), utc_midnight(25), true);
+        assert_eq!(draft.date_zone(), Tz::UTC);
+        assert_eq!(
+            draft.end_date(),
+            NaiveDate::from_ymd_opt(2026, 9, 24).unwrap()
+        );
         let event = draft.to_event("new", "meet");
         assert_eq!(
             (event.all_day, event.start, event.end, event.zone.as_str()),
@@ -1486,7 +1776,7 @@ mod tests {
     #[test]
     fn meet_is_asked_for_only_when_the_event_has_no_link() {
         let mut draft = fresh();
-        draft.add_meet = true;
+        draft.meeting = Meeting::Own;
         assert_eq!(
             draft.to_event("pmnew", "pmmeet").meet_request.as_deref(),
             Some("pmmeet")
@@ -1495,8 +1785,114 @@ mod tests {
         Arc::make_mut(&mut linked.event).conference =
             Some("https://meet.google.com/abc-defg-hij".into());
         let mut draft = Draft::open(&linked, &linked.event.rules, Lisbon);
-        draft.add_meet = true;
+        draft.meeting = Meeting::Own;
         assert_eq!(draft.to_event("pmnew", "pmmeet").meet_request, None);
+    }
+
+    /// A new event still waiting to go out, whose create asks for a call.
+    fn waiting_with_a_call() -> Occurrence {
+        let mut lunch = weekly();
+        let event = Arc::make_mut(&mut lunch.event);
+        event.rules.clear();
+        event.etag.clear();
+        event.pending = true;
+        event.meet_request = Some("r1".into());
+        lunch
+    }
+
+    #[test]
+    fn a_waiting_call_shows_as_picked_and_goes_only_when_the_pick_changes() {
+        let lunch = waiting_with_a_call();
+        let mut draft = Draft::open(&lunch, &[], Lisbon);
+        assert_eq!(draft.meeting, Meeting::Own);
+        // A new title or a drag keeps the call it asked for, under its
+        // own request, so the provider makes one call.
+        draft.title = "Lunch with Ana".into();
+        draft.land(at(24, 12, 0), at(24, 13, 0), false);
+        assert_eq!(
+            draft.to_event("pmnew", "pmmeet").meet_request.as_deref(),
+            Some("r1")
+        );
+        draft.meeting = Meeting::Link("https://zoom.us/j/1".into());
+        let event = draft.to_event("pmnew", "pmmeet");
+        assert_eq!(event.meet_request, None);
+        assert_eq!(event.place, "https://zoom.us/j/1");
+        draft.meeting = Meeting::None;
+        assert_eq!(draft.to_event("pmnew", "pmmeet").meet_request, None);
+    }
+
+    #[test]
+    fn a_meeting_link_goes_in_an_empty_place() {
+        let mut draft = fresh();
+        draft.meeting = Meeting::Link("https://zoom.us/j/1".into());
+        let event = draft.to_event("pmnew", "pmmeet");
+        assert_eq!(event.place, "https://zoom.us/j/1");
+        assert_eq!(event.meet_request, None);
+    }
+
+    #[test]
+    fn a_meeting_link_joins_the_notes_when_the_place_is_taken() {
+        let mut draft = fresh();
+        draft.place = "Room 2".into();
+        draft.notes = "Agenda\n".into();
+        draft.meeting = Meeting::Link("https://zoom.us/j/1".into());
+        let event = draft.to_event("pmnew", "pmmeet");
+        assert_eq!(event.place, "Room 2");
+        assert_eq!(
+            mailrs_mime::notes::text(&event.description),
+            "Agenda\n\nJoin the meeting: https://zoom.us/j/1"
+        );
+        draft.notes.clear();
+        assert_eq!(
+            mailrs_mime::notes::text(&draft.to_event("pmnew", "pmmeet").description),
+            "Join the meeting: https://zoom.us/j/1"
+        );
+    }
+
+    #[test]
+    fn a_meeting_link_already_there_is_not_written_twice() {
+        let mut draft = fresh();
+        draft.place = "Room 2".into();
+        draft.notes = "Call: https://zoom.us/j/1".into();
+        draft.meeting = Meeting::Link("https://zoom.us/j/1".into());
+        let event = draft.to_event("pmnew", "pmmeet");
+        assert_eq!(
+            mailrs_mime::notes::text(&event.description),
+            "Call: https://zoom.us/j/1"
+        );
+        draft.place = "https://zoom.us/j/1".into();
+        draft.notes.clear();
+        let event = draft.to_event("pmnew", "pmmeet");
+        assert_eq!(event.place, "https://zoom.us/j/1");
+        assert_eq!(mailrs_mime::notes::text(&event.description), "");
+    }
+
+    #[test]
+    fn a_meeting_link_leaves_notes_nobody_touched_as_they_were() {
+        let notes = "<b>Agenda</b><ul><li>Budget</li></ul>";
+        let mut occurrence = weekly();
+        let base = Arc::make_mut(&mut occurrence.event);
+        base.description = notes.into();
+        base.place = "Room 2".into();
+        let mut draft = Draft::open(&occurrence, &occurrence.event.rules, Lisbon);
+        draft.meeting = Meeting::Link("https://zoom.us/j/1".into());
+        let event = draft.to_event("pmnew", "pmmeet");
+        assert_eq!(event.description, notes);
+        assert_eq!(event.place, "Room 2 · https://zoom.us/j/1");
+        assert_eq!(
+            crate::meeting::join(&event).map(|join| join.url),
+            Some("https://zoom.us/j/1".into())
+        );
+        // Notes the person edited take the line, as on a new event.
+        draft.notes.push_str("\nBring the numbers");
+        let event = draft.to_event("pmnew", "pmmeet");
+        assert_eq!(event.place, "Room 2");
+        assert!(
+            mailrs_mime::notes::text(&event.description)
+                .ends_with("Bring the numbers\n\nJoin the meeting: https://zoom.us/j/1"),
+            "{}",
+            event.description
+        );
     }
 
     #[test]
@@ -1964,7 +2360,7 @@ mod tests {
         let mut draft = fresh();
         draft.add_guests("ann@example.com");
         draft.place = "Lisbon".into();
-        draft.add_meet = true;
+        draft.meeting = Meeting::Own;
         draft.set_type(TypeChoice::OutOfOffice);
         let event = draft.to_event("pm0new", "req1");
         assert!(matches!(
@@ -1974,6 +2370,10 @@ mod tests {
         assert!(event.guests.is_empty());
         assert!(event.place.is_empty());
         assert_eq!(event.meet_request, None);
+        draft.meeting = Meeting::Link("https://zoom.us/j/1".into());
+        let event = draft.to_event("pm0new", "req1");
+        assert!(event.place.is_empty());
+        assert!(!event.description.contains("zoom.us"));
     }
 
     #[test]
@@ -2235,5 +2635,97 @@ mod tests {
         assert_eq!(draft.take_guests(&text), "typo");
         let emails: Vec<&str> = draft.guests.iter().map(|g| g.email.as_str()).collect();
         assert_eq!(emails, ["ann@example.com", "love@example.com"]);
+    }
+
+    #[test]
+    fn show_as_availability_round_trips_free_tentative_busy_and_microsoft_oof() {
+        let mut draft = fresh().with_provider(Some(Provider::Microsoft));
+        draft.title = "Travel".into();
+        draft.place = "Airport".into();
+        draft.set_all_day(true);
+        draft.set_availability(Availability::Tentative);
+        assert_eq!(draft.availability(), Availability::Tentative);
+        let tentative = draft.to_event("id1", "req1");
+        assert!(tentative.busy);
+        assert_eq!(tentative.status, Status::Tentative);
+        assert_eq!(Availability::from_event(&tentative), Availability::Tentative);
+
+        draft.set_availability(Availability::OutOfOffice);
+        assert_eq!(draft.availability(), Availability::OutOfOffice);
+        let oof = draft.to_event("id2", "req2");
+        assert!(oof.busy);
+        assert_eq!(oof.status, Status::Confirmed);
+        assert!(matches!(oof.kind, Kind::OutOfOffice(_)));
+        assert!(oof.all_day, "Microsoft OOF keeps all-day spans");
+        assert_eq!(oof.place, "Airport", "Microsoft OOF keeps place");
+
+        draft.set_availability(Availability::Free);
+        let free = draft.to_event("id3", "req3");
+        assert!(!free.busy);
+        assert_eq!(free.status, Status::Confirmed);
+        assert_eq!(free.kind, Kind::Event);
+    }
+
+    #[test]
+    fn guest_edit_preserves_tentative_and_microsoft_oof_status() {
+        let mut o = weekly();
+        Arc::make_mut(&mut o.event).guests = vec![
+            Guest {
+                email: "org@example.com".into(),
+                organizer: true,
+                ..Guest::default()
+            },
+            Guest {
+                email: "me@example.com".into(),
+                me: true,
+                ..Guest::default()
+            },
+        ];
+        let mut draft = Draft::open(&o, &[], Lisbon).with_provider(Some(Provider::Microsoft));
+        draft.set_availability(Availability::Tentative);
+        let saved = draft.to_event("id", "req");
+        assert_eq!(saved.status, Status::Tentative);
+        assert!(saved.busy);
+
+        draft.set_availability(Availability::OutOfOffice);
+        let saved_oof = draft.to_event("id", "req");
+        assert!(matches!(saved_oof.kind, Kind::OutOfOffice(_)));
+    }
+
+    #[test]
+    fn duplicate_creates_a_fresh_standalone_copy_with_cleared_guest_answers() {
+        let mut o = weekly();
+        {
+            let e = Arc::make_mut(&mut o.event);
+            e.place = "Room 3".into();
+            e.color = Some("#4a8ee0".into());
+            e.status = Status::Tentative;
+            e.guests = vec![
+                Guest {
+                    email: "me@example.com".into(),
+                    me: true,
+                    organizer: true,
+                    answer: Some(Answer::Yes),
+                    ..Guest::default()
+                },
+                Guest {
+                    email: "ann@example.com".into(),
+                    name: Some("Ann".into()),
+                    answer: Some(Answer::Yes),
+                    ..Guest::default()
+                },
+            ];
+        }
+        let copy = Draft::duplicate(&o, 1, &personal(), Lisbon, Some(Provider::Microsoft));
+        assert!(copy.is_new());
+        assert_eq!(copy.title, "Review");
+        assert_eq!(copy.place, "Room 3");
+        assert_eq!(copy.repeat, Repeat::Never);
+        assert_eq!(copy.status, Status::Tentative);
+        assert_eq!(copy.color.as_deref(), Some("#4a8ee0"));
+        assert_eq!(copy.guests.len(), 1);
+        assert_eq!(copy.guests[0].email, "ann@example.com");
+        assert_eq!(copy.guests[0].answer, None);
+        assert!(!copy.guests[0].organizer);
     }
 }

@@ -980,7 +980,13 @@ mod tests {
             crate::ui::window::check_released().await;
             crate::web::frame::check().await;
             crate::ui::calendar::time_grid::check_clock().await;
+            crate::ui::calendar::time_grid::check_motion().await;
+            crate::ui::calendar::time_grid::check_ghost();
+            crate::ui::calendar::check_undo_shortcut().await;
+            crate::ui::window::check_runs_outlive_the_window().await;
+            crate::ui::window::check_smart_folder().await;
             crate::ui::conversation::checks::metadata_preserves_disclosures().await;
+            crate::ui::calendar::check_meeting_pick().await;
             other
                 .await
                 .expect("another GTK task finishes during the frame check");
@@ -1000,7 +1006,9 @@ mod tests {
         crate::ui::assistant::checks::run();
         crate::ui::calendar::pager::checks::run();
         crate::ui::calendar::popover::checks::run();
+        crate::ui::calendar::agenda::checks::run();
         crate::ui::calendar::attachments::checks::run();
+        crate::ui::calendar::time_axis::checks::run();
         crate::ui::checks::run();
         crate::ui::thread_list::checks::run();
         crate::ui::sidebar::checks::run();
@@ -1018,6 +1026,8 @@ mod tests {
         // The extraction script needs a real engine to run in, and this
         // is the one test binary that starts one.
         an_unsubscribe_page_reads_back_as_its_fixture();
+        #[cfg(target_os = "linux")]
+        a_hung_page_goes_with_its_browser();
     }
 
     /// The three page shapes the rules are tested on, as HTML, read by
@@ -1069,6 +1079,7 @@ mod tests {
         let browser = PageBrowser::with_waits(Waits {
             settle: Duration::from_millis(100),
             again: Duration::from_millis(400),
+            ..Waits::default()
         });
         for (name, written) in pages {
             let url = format!("file://{DIR}{name}.html");
@@ -1143,6 +1154,48 @@ mod tests {
             finish(&browser, &prepared).await
         });
         assert_eq!(ended, Outcome::Done);
+    }
+
+    /// A page whose script never stops answers no read, and the run gives
+    /// up on it. Its view has to go with the browser all the same: a view
+    /// left behind keeps its web process spinning on a core until the app
+    /// quits, one more for each such page an Auto-Unsubscribe run meets.
+    #[cfg(target_os = "linux")]
+    fn a_hung_page_goes_with_its_browser() {
+        use crate::unsubscribe_page::{Browser, PageBrowser, PageError, Waits};
+        use std::time::Duration;
+        use webkit::prelude::*;
+
+        // A view that never loaded anything has no process to end.
+        drop(PageBrowser::new());
+        // The settle is the loop's head start on the read.
+        let browser = PageBrowser::with_waits(Waits {
+            settle: Duration::from_millis(300),
+            script: Duration::from_secs(1),
+            ..Waits::default()
+        });
+        let url = concat!(
+            "file://",
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/unsubscribe_page/fixtures/hangs.html"
+        );
+        let read = glib::MainContext::default().block_on(browser.load(url));
+        assert_eq!(read, Err(PageError::Timeout));
+        let view = browser.engine().view().downgrade();
+        drop(browser);
+        glib::MainContext::default().block_on(async {
+            for _ in 0..60 {
+                if view.upgrade().is_none() {
+                    return;
+                }
+                glib::timeout_future(Duration::from_millis(50)).await;
+            }
+        });
+        if let Some(view) = view.upgrade() {
+            // Ends the spinning process before the check fails.
+            view.terminate_web_process();
+            panic!("the hung page's view outlived its browser");
+        }
     }
 
     fn buffer() -> (gtk::TextView, gtk::TextBuffer, Anchors) {

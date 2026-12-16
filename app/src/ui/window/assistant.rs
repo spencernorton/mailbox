@@ -9,7 +9,7 @@ use std::rc::Rc;
 use mailrs_ai::ToolOutcome;
 use mailrs_domain::translate::gettext;
 use mailrs_domain::{Account, AccountId, EpochMillis, Label, ThreadSummary};
-use mailrs_sync::{MailAction, Outcome, View};
+use mailrs_sync::{MailAction, Mailbox, MovedFrom, Outcome, View};
 use serde_json::Value;
 
 use super::MainWindow;
@@ -67,6 +67,10 @@ impl Desk for Ports {
 
     fn labels(&self) -> HashMap<AccountId, Vec<Label>> {
         self.0.labels()
+    }
+
+    fn moved_from(&self, mailbox: &Mailbox) -> MovedFrom {
+        self.0.moved_from(mailbox)
     }
 
     fn view(&self) -> View {

@@ -67,7 +67,7 @@ where
         body.push_str(event.place.trim());
     }
     let mut buttons = Vec::new();
-    if event.conference.as_deref().is_some_and(joinable) {
+    if crate::meeting::join(event).is_some() {
         buttons.push(Button::Join);
     }
     buttons.push(Button::Snooze);
@@ -146,12 +146,6 @@ pub fn target(key: &Key) -> String {
 
 pub fn key_of(target: &str) -> Option<Key> {
     serde_json::from_str(target).ok()
-}
-
-/// Whether a conference link is one Join may open. Google hands back
-/// `https` links; anything else stays off the notification.
-pub fn joinable(link: &str) -> bool {
-    link.starts_with("https://")
 }
 
 fn date_in<Z: TimeZone>(at: EpochMillis, zone: &Z) -> NaiveDate {
@@ -325,6 +319,29 @@ mod tests {
             ..(*odd.occurrence.event).clone()
         });
         assert_eq!(notice(&odd, TWO_PM, &Lisbon).buttons, vec![Button::Snooze]);
+    }
+
+    #[test]
+    fn join_shows_for_a_call_in_the_place_and_not_for_any_link_in_the_notes() {
+        let plain = due("Review", TWO_PM, TWO_PM + HOUR);
+        let mut zoom = plain.clone();
+        zoom.occurrence.event = Arc::new(Event {
+            place: "https://zoom.us/j/5550100200".into(),
+            ..(*zoom.occurrence.event).clone()
+        });
+        assert_eq!(
+            notice(&zoom, TWO_PM, &Lisbon).buttons,
+            vec![Button::Join, Button::Snooze]
+        );
+        let mut elsewhere = plain;
+        elsewhere.occurrence.event = Arc::new(Event {
+            description: "Links: https://meet.example.com/client-workshop".into(),
+            ..(*elsewhere.occurrence.event).clone()
+        });
+        assert_eq!(
+            notice(&elsewhere, TWO_PM, &Lisbon).buttons,
+            vec![Button::Snooze]
+        );
     }
 
     #[test]

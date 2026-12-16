@@ -177,6 +177,24 @@ impl CalendarView {
         }
     }
 
+    /// Restores a calendar from its account settings and refreshes the view.
+    pub(crate) fn restore_calendar(
+        self: &Rc<Self>,
+        account: AccountId,
+        calendar: String,
+        finished: impl FnOnce(bool) + 'static,
+    ) {
+        let copy = self.core.calendar_copy();
+        self.run_list_edit_then(
+            account,
+            true,
+            None,
+            gettext("Could not change the calendar list: {reason}"),
+            async move { copy.list_calendar(account, &calendar, true).await },
+            finished,
+        );
+    }
+
     /// Runs one change to the calendar list, then reads the list again
     /// and sends the queue, so the change reaches Google now when the
     /// network allows. A refusal for want of a permission asks for it.

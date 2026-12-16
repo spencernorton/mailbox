@@ -10,7 +10,8 @@ const APP_ICON: &str =
 
 /// "Penguin Mail" in Manrope Bold, as outlines, so the page shows the
 /// brand's lettering without loading or bundling the font. It takes its
-/// colour from the page.
+/// colour from the page. A build with a name of its own brings its own
+/// lettering ([`crate::brand`]).
 const WORDMARK: &str = include_str!("wordmark.svg");
 
 /// How a sign-in ended, as far as the page the browser shows is
@@ -82,7 +83,7 @@ pub fn page(outcome: Finished) -> (&'static str, String) {
         // take precedence in some browsers and crop it, so only its viewBox
         // stays.
         icon = APP_ICON.replacen(" width=\"128\" height=\"128\"", "", 1),
-        wordmark = WORDMARK.trim_end(),
+        wordmark = crate::brand::wordmark().unwrap_or(WORDMARK).trim_end(),
         heading = html_escape(&heading),
         detail = html_escape(&detail),
     );

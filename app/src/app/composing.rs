@@ -129,6 +129,7 @@ impl App {
             Rc::clone(&self.core),
             writing,
             Rc::clone(&self.contacts),
+            Some(self.look_up_people(|| None)),
             draft,
             format,
             move |draft, built, when| {

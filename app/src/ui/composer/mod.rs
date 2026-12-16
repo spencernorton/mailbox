@@ -31,7 +31,7 @@ use self::editor::Editor;
 use self::recipients::Recipients;
 use self::saving::{Landed, Saving};
 use self::work::Work;
-use super::autocomplete::Contacts;
+use super::autocomplete::{Contacts, Lookup};
 use super::{labelled_by, name, name_with_shortcut, roving};
 use crate::attachcheck::Promise;
 use crate::compose::{
@@ -352,6 +352,7 @@ impl Composer {
         core: Rc<Core>,
         writing: Writing,
         contacts: Contacts,
+        lookup: Option<Lookup>,
         draft: Draft,
         format: ComposeFormat,
         on_send: impl Fn(Draft, Built, SendWhen) + 'static,
@@ -464,9 +465,19 @@ impl Composer {
         let selected =
             opening_identity(&identities, draft.account_id, &draft.from, last).unwrap_or(0);
         from.set_selected(selected as u32);
-        let to = Recipients::new(&gettext("Recipients"), &draft.to, Rc::clone(&contacts));
-        let cc = Recipients::new(&gettext("Carbon copy"), &draft.cc, Rc::clone(&contacts));
-        let bcc = Recipients::new(&gettext("Blind carbon copy"), &draft.bcc, contacts);
+        let to = Recipients::new(
+            &gettext("Recipients"),
+            &draft.to,
+            Rc::clone(&contacts),
+            lookup.clone(),
+        );
+        let cc = Recipients::new(
+            &gettext("Carbon copy"),
+            &draft.cc,
+            Rc::clone(&contacts),
+            lookup.clone(),
+        );
+        let bcc = Recipients::new(&gettext("Blind carbon copy"), &draft.bcc, contacts, lookup);
         let sending = identities.get(selected).map(|i| i.account_id);
         for field in [&to, &cc, &bcc] {
             field.set_from(sending);
@@ -597,7 +608,10 @@ impl Composer {
             .vexpand(true)
             .build();
         stack.add_named(
-            &gtk::ScrolledWindow::builder().child(&body).build(),
+            &gtk::ScrolledWindow::builder()
+                .child(&body)
+                .css_classes(["composer-canvas"])
+                .build(),
             Some("edit"),
         );
         stack.add_named(&preview.widget(), Some("preview"));

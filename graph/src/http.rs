@@ -195,7 +195,12 @@ impl Graph {
         let base =
             Url::parse(base).map_err(|e| GraphError::OAuth(format!("bad base {base}: {e}")))?;
         let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(60))
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .http2_keep_alive_interval(Some(Duration::from_secs(20)))
+            .http2_keep_alive_while_idle(true)
+            .pool_idle_timeout(Duration::from_secs(90))
             .build()
             .map_err(|e| GraphError::Network(e.to_string()))?;
         Ok(Graph {

@@ -101,11 +101,6 @@ impl ContactPhotos {
         self.textures.path(address)
     }
 
-    /// Whether any contact has a photo. Without one, rows show no face.
-    pub(crate) fn any(&self) -> bool {
-        self.textures.any()
-    }
-
     /// The photo files on disk now, after the address books load or are
     /// forgotten. Every photo read before is let go.
     pub(crate) fn set_files(&self, files: Files) {
@@ -424,11 +419,6 @@ impl<V: Weighed + 'static> Shelf<V> {
     /// each read, for as long as it answers `true`.
     pub(crate) fn on_arrival(&self, listener: impl Fn(&[String]) -> bool + 'static) {
         self.state.borrow_mut().listeners.push(Box::new(listener));
-    }
-
-    /// Whether any contact has a photo on disk.
-    pub(crate) fn any(&self) -> bool {
-        !self.state.borrow().files.is_empty()
     }
 
     /// The photo file of `address`, when there is one.

@@ -48,6 +48,66 @@ window.app-surfaces.app-dark {
   --view-bg-color: #1e1e21;
 }
 
+/* The NorviTech OS build lays glass over the window and the sidebar, so
+   Blur My Shell shows through where the shell blurs app windows. The
+   desktop's 0.72 glass holds primary text, but the thread list and the
+   sidebar carry dim small text on these same surfaces, and at 0.72 that
+   text falls under AA over a bright or dark backdrop. The surfaces
+   therefore strengthen to 0.88 and dark dim text strengthens with them
+   (below); the view colour stays opaque, so the reading pane never sits
+   on glass. `text_contrast.rs` pins both numbers over black, grey and
+   white backdrops, selected-row tints included. */
+window.app-surfaces.norvi-glass {
+  --window-bg-color: alpha(#f6f6f7, 0.88);
+  --sidebar-bg-color: alpha(#ebebed, 0.88);
+}
+window.app-surfaces.norvi-glass.app-dark {
+  --window-bg-color: alpha(#242428, 0.88);
+  --sidebar-bg-color: alpha(#2e2e33, 0.88);
+}
+/* In-window adw::Dialog sheets (Preferences, Customize Mailboxes, Event
+   Editor, alerts) paint inside the parent window overlay with no compositor
+   blur behind them. Restore solid surfaces so underlying text never bleeds
+   through. */
+window.app-surfaces.norvi-glass dialog {
+  --window-bg-color: #f6f6f7;
+  --sidebar-bg-color: #ebebed;
+  --dialog-bg-color: #f6f6f7;
+}
+window.app-surfaces.norvi-glass.app-dark dialog {
+  --window-bg-color: #242428;
+  --sidebar-bg-color: #2e2e33;
+  --dialog-bg-color: #242428;
+}
+/* Dim text on dark glass takes the light strength: at the usual 0.6/0.64
+   it reads under AA once the backdrop lifts the surface. */
+window.norvi-glass.app-dark .thread-row .snippet,
+window.norvi-glass.app-dark .thread-row .date,
+window.norvi-glass.app-dark .list-header-title .subtitle,
+window.norvi-glass.app-dark .mailbox-row .count,
+window.norvi-glass.app-dark .tag-toggle-row { opacity: 0.75; }
+
+/* On the Norvi build the glass runs to the top edge, Helios-style: the
+   mail list column and both top bars clear to transparent, so the one
+   alpha node stays the window itself (0.88 above) and no band is
+   painted twice. Rows keep their own rules — hover, selection and the
+   unread tint paint over the glass as before — and the reading pane's
+   message area keeps the opaque view colour below its bar. */
+window.app-surfaces.norvi-glass .mail-columns > .sidebar-pane { background: transparent; }
+window.app-surfaces.norvi-glass .mail-columns > .sidebar-pane headerbar { background: transparent; box-shadow: none; }
+window.app-surfaces.norvi-glass .thread-list { background: transparent; }
+window.app-surfaces.norvi-glass headerbar.conversation-header { background: transparent; }
+window.app-surfaces.norvi-glass toolbarview.conversation-toolbar > .top-bar { background: transparent; }
+
+/* Norvi's focused sidebar and shared divider material live in
+   norvi/chrome.css, above the desktop's generic navigation-list fill. */
+window.app-surfaces.norvi-glass .sidebar-card { border-radius: 0; }
+window.app-surfaces.norvi-glass .thread-list > row:selected { background: alpha(var(--accent-bg-color), 0.16); color: inherit; }
+window.app-surfaces.norvi-glass .mail-columns > .sidebar-pane toolbarview { background: transparent; }
+window.app-surfaces.norvi-glass .mail-columns > .sidebar-pane stack { background: transparent; }
+window.app-surfaces.norvi-glass .mail-columns > .sidebar-pane scrolledwindow { background: transparent; }
+window.app-surfaces.norvi-glass .mail-columns > .sidebar-pane viewport { background: transparent; }
+
 /* Filled controls that carry white text (the drag count, the chosen
    category, the answer to an invitation) take --accent-fill, not
    --accent-bg-color. libadwaita's orange, #ed5b00, holds white at 3.4:1,
@@ -106,12 +166,13 @@ row.account-heading { transition: background-color 120ms ease, color 120ms ease;
 .thread-row { padding: 0 12px 0 6px; }
 /* Dot 8 px, centred 22 px from the list's start and 20 px below the
    row's top; avatar 34 px centred 52 px in; text from 80 px. */
-.thread-row .unread-dot {
+.thread-row .unread-indicator {
   min-width: 8px; min-height: 8px; border-radius: 999px; margin: 16px 0 0 2px;
   background: transparent;
 }
-.thread-row.unread .unread-dot { background: var(--accent-bg-color); }
-.thread-row .thread-avatar { margin: 9px 0 0 9px; }
+.thread-row.unread .unread-indicator { background: var(--accent-bg-color); }
+.thread-row .thread-avatar { margin: 9px 0 0 9px; border-radius: 999px; }
+.thread-row .inline-portrait { margin: 0; }
 .thread-row .thread-text {
   padding: 9px 0 10px 0; margin-left: 11px;
   border-bottom: 1px solid alpha(currentColor, 0.05);
@@ -142,6 +203,23 @@ row.account-heading { transition: background-color 120ms ease, color 120ms ease;
   font-size: 0.78em; font-weight: 700; padding: 0 6px; border-radius: 999px;
   background: alpha(currentColor, 0.1); opacity: 0.8;
 }
+/* The row's Delete button overlays the top-right edge and swaps with the
+   date on hover (or keyboard focus on the button), reclaiming ~34 px of
+   horizontal width across every thread row. */
+.thread-row .date-slot { transition: opacity 120ms ease; }
+.thread-row .row-delete {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  margin: -4px -4px -4px 0;
+  border-radius: 6px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.thread-list > row:hover .thread-row .row-delete,
+.thread-row .row-delete:focus-visible { opacity: 1; }
+.thread-row .row-delete:focus-visible { background-color: var(--window-bg-color); }
+.thread-list > row:hover .thread-row .date-slot { opacity: 0; }
 .thread-row .marker { opacity: 0.55; }
 .thread-row .starred.marker { opacity: 1; }
 .thread-row .invite.marker { color: var(--accent-color); opacity: 1; }
@@ -176,12 +254,11 @@ row.account-heading { transition: background-color 120ms ease, color 120ms ease;
 .app-dark .mailbox-row .count { opacity: 0.64; }
 .mailbox-row .count.unread { opacity: 1; color: var(--accent-color); }
 /* An account row is a row like any other: same height, same hover, same
-   gap to its neighbour. The heading above the accounts separates them
-   from the unified mailboxes, so the rows themselves need no margin, and
-   padding here would sit under the hover highlight anyway. 10 px on the
-   left lands the colour dot at the mockup's 26 px into the card, since
-   `.mailboxes > row` below already puts the row itself 8 px in. */
-.sidebar-heading { padding: 0 6px 0 10px; }
+   right edge (14 px) so its unread count lines up with every mailbox row
+   above it. 10 px on the left lands the colour dot at the mockup's 26 px
+   into the card, since `.mailboxes > row` below already puts the row
+   itself 8 px in. */
+.sidebar-heading { min-height: 16px; padding: 7px 14px 7px 10px; }
 /* Except after an open account, whose mailboxes would otherwise run into
    the next account's heading. The margin sits outside the hover highlight. */
 row.account-heading.after-open { margin-top: 12px; }
@@ -189,13 +266,30 @@ row.account-heading.after-open { margin-top: 12px; }
 /* 13 px, weight 600, as ruling R3 keeps the account row to a dot and an
    address: no chevron, and the options button only on hover or focus. */
 .sidebar-heading .email { font-size: 0.89em; font-weight: 600; }
-.sidebar-heading button { min-height: 22px; min-width: 22px; padding: 2px; }
-.sidebar-heading .count { font-size: 0.82em; font-weight: 700; color: var(--accent-color); }
+.sidebar-heading .count {
+  font-size: 0.85em;
+  font-weight: 700;
+  font-feature-settings: "tnum";
+  color: var(--accent-color);
+  transition: opacity 120ms ease;
+}
 /* `GtkMenuButton`'s own CSS node is not named `button`, so the class
-   alone selects it. */
-.account-options { opacity: 0; transition: opacity 120ms ease; }
+   alone selects it. Like `.label-options`, it sits over the count and
+   swaps with it on hover, keyboard focus inside `.account-end`, or while
+   the account menu is open. */
+.account-options {
+  margin: -2px -6px -2px 0;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.account-options > button { min-height: 20px; min-width: 20px; padding: 0; }
 row.account-heading:hover .account-options,
+row.account-heading.options-open .account-options,
+.sidebar-heading .account-end:focus-within .account-options,
 .account-options:focus-visible { opacity: 1; }
+row.account-heading:hover .sidebar-heading .account-end .count,
+row.account-heading.options-open .sidebar-heading .account-end .count,
+.sidebar-heading .account-end:focus-within .count { opacity: 0; }
 /* A label row's options button lies over its count (`sidebar::label_menu`)
    and swaps with it on hover, on keyboard focus, and while its menu is
    open. The negative margins keep a 20 px button inside the row's 16 px
@@ -236,7 +330,7 @@ row.account-heading:hover .account-options,
    same height while it holds one line. A Cc row whose chips wrap grows on
    its own, which is why the rows are not held to a shared height. Sizes are
    in em, so the columns still line up at a larger font. */
-.composer-field { padding: 4px 12px; }
+.composer-field { margin: 0 6px; padding: 4px 8px; }
 .composer-field > .composer-label {
   min-width: 4.2em;
   padding-right: 0.85em;
@@ -284,7 +378,7 @@ row.account-heading:hover .account-options,
    entry's inner text node drew a second, rounder one inside it. */
 .composer-field:focus-within {
   outline: 1px solid var(--accent-color);
-  outline-offset: -3px;
+  outline-offset: -2px;
   border-radius: 9px;
 }
 /* A chip's pill and a plain field start at the same edge, so the column
@@ -298,6 +392,11 @@ row.account-heading:hover .account-options,
 .invitation-menu-heading { padding: 6px 10px 2px; font-size: 0.82em; font-weight: 700; opacity: 0.8; }
 .app-dark .invitation-menu-heading { opacity: 0.64; }
 .invitation-menu button { font-weight: 400; }
+.composer-canvas,
+textview.composer-body,
+textview.composer-body > text {
+  background-color: var(--view-bg-color);
+}
 .composer-body { font-size: 1.04em; line-height: 1.5; }
 .cc-toggle { font-size: 0.85em; opacity: 0.7; padding: 2px 8px; min-height: 24px; margin-top: 0.1em; }
 /* Under the From row: the address a suffix or a masked address sends
@@ -448,6 +547,9 @@ flowboxchild:focus-visible > .recipient-chip {
 /* Rows 32 px tall on a 34 px pitch, as mockups.py's `side_row` draws
    them: 7 px above and below the label, and 2 px under each row. */
 .mailbox-row { min-height: 16px; padding: 7px 14px 7px 0; }
+.tag-toggle-row { opacity: 0.75; }
+.app-dark .tag-toggle-row { opacity: 0.64; }
+.tag-toggle-row > label { font-size: 0.85em; font-weight: 600; }
 
 /* The selected mailbox is a rounded card tinted with the accent, 8 px in
    from each side of the card: 18 % in light mode, 28 % in dark, over the
@@ -1087,24 +1189,18 @@ button.event-block.unanswered:hover,
 .event-block.declined .title { text-decoration: line-through; }
 .event-block:focus-visible { outline: 2px solid var(--accent-color); outline-offset: 1px; }
 .all-day-strip button.event-block { border-radius: 6px; }
-/* Out of office: the calendar's tint with stripes of its colour at 22 %
-   across the hours, so the block reads as time taken rather than a
-   meeting. The tint provider in tint.rs sets only the background colour,
-   so the stripes lie over it in either theme. */
-button.event-block.away {
-  background-image: repeating-linear-gradient(135deg,
-    color-mix(in srgb, var(--cal-colour) 22%, transparent) 0px,
-    color-mix(in srgb, var(--cal-colour) 22%, transparent) 4px,
-    transparent 4px,
-    transparent 10px);
+/* Availability lives in the edge. The card keeps its calendar or category tint. */
+.event-block:not(.unanswered).calendar-free .bar {
+  background-color: var(--view-bg-color);
+  box-shadow: inset 0 0 0 1px alpha(currentColor, 0.18);
 }
-.app-dark button.event-block.away {
+.event-block:not(.unanswered).calendar-tentative .bar {
+  background-color: var(--view-bg-color);
   background-image: repeating-linear-gradient(135deg,
-    color-mix(in srgb, var(--cal-colour) 30%, transparent) 0px,
-    color-mix(in srgb, var(--cal-colour) 30%, transparent) 4px,
-    transparent 4px,
-    transparent 10px);
+    var(--cal-colour) 0px, var(--cal-colour) 2px, transparent 2px, transparent 5px);
 }
+.event-block:not(.unanswered).away .bar { background-color: #8b2baa; }
+.app-dark .event-block:not(.unanswered).away .bar { background-color: #d59bec; }
 /* The target of focus time and the cake of a birthday, 12 px in the
    calendar's colour, as strong as the bar beside them. */
 .event-block .kind-icon { color: var(--cal-colour); margin-top: 4px; }
@@ -1171,11 +1267,93 @@ button.day-heading { min-height: 26px; padding: 0 14px; border-radius: 13px; }
   font-weight: 500;
   font-feature-settings: "tnum";
 }
+.hour-label.secondary {
+  font-weight: 400;
+}
+.tz-header {
+  min-height: 26px;
+}
+.tz-column {
+  min-width: 0;
+  min-height: 0;
+  padding: 4px 9px 4px 3px;
+  border-radius: 4px;
+}
+.tz-city {
+  font-size: 0.75em;
+  font-weight: 600;
+}
+.tz-column.primary .tz-city {
+  font-weight: 700;
+}
+.tz-offset {
+  font-size: 0.68em;
+  font-feature-settings: "tnum";
+}
+.tz-column.secondary {
+  border-right: 1px solid alpha(currentColor, 0.08);
+}
+popover.time-options-popover > contents {
+  border-radius: 14px;
+  padding: 14px;
+}
+.time-options-title {
+  font-weight: 700;
+  font-size: 0.96em;
+}
+.time-options-section {
+  font-size: 0.76em;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+}
+.time-options-hint {
+  font-size: 0.84em;
+}
+.tz-picker-list {
+  background: transparent;
+  padding: 2px 0;
+}
+.tz-picker-list > row {
+  border-radius: 8px;
+  min-height: 32px;
+  padding: 4px 8px;
+}
+.tz-picker-row {
+  font-size: 0.9em;
+}
+.tz-picker-offset {
+  font-size: 0.82em;
+  font-feature-settings: "tnum";
+}
+.now-pill {
+  background: var(--accent-fill);
+  color: var(--accent-fg-color);
+  border-radius: 999px;
+  padding: 1px 5px;
+  font-size: 0.72em;
+  font-weight: 700;
+  font-feature-settings: "tnum";
+}
+separator.calendar-sidebar-divider {
+  min-height: 1px;
+  margin: 10px 8px 2px 8px;
+  background: alpha(currentColor, 0.1);
+}
 .all-day-label {
   font-size: 0.65em;
   font-weight: 700;
   letter-spacing: 0.6px;
   text-transform: uppercase;
+}
+.all-day-slot {
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border-radius: 4px;
+}
+.all-day-slot:hover {
+  background: color-mix(in srgb, var(--accent-bg-color) 10%, transparent);
 }
 
 /* The mini month: 13 px numbers at weight 500, today a filled accent
@@ -1235,14 +1413,6 @@ button.calendar-heading.folded .calendar-chevron { opacity: 0.5; }
 .calendar-account:hover .calendar-options,
 .calendar-options:focus-within,
 .calendar-options > button:checked { opacity: 1; }
-/* The menu button's own node is `menubutton`; the button inside it
-   carries the padding, which the negative margin takes back so the text
-   lines up with the headings above. */
-.hidden-calendars { margin-left: -6px; }
-.hidden-calendars > button { padding: 2px 6px; min-height: 0; }
-.hidden-calendars .calendar-name { opacity: 0.75; }
-.app-dark .hidden-calendars .calendar-name { opacity: 0.64; }
-.hidden-count { font-size: 0.85em; font-weight: 700; font-feature-settings: "tnum"; }
 .calendar-lock { opacity: 0.4; }
 .mini-month { margin-top: -2px; }
 checkbutton.calendar-check:not(:checked) + label { opacity: 0.64; }
@@ -1273,6 +1443,29 @@ checkbutton.calendar-check > check:checked {
 .app-dark .quick-account { opacity: 0.64; }
 .quick-calendars { min-width: 220px; }
 .quick-calendars > row { padding: 6px 8px; }
+/* Quick create's tabbed popover (quick.rs): the type and the time on top,
+   the title in a larger weight, the People tab's guest count as a pill
+   in the accent, each guest's free/busy mark, and the card that offers
+   a time that suits everyone. */
+.quick-kind, .quick-kind-static { font-weight: 600; }
+.quick-kind-static { padding: 4px 6px; }
+.quick-create .quick-title { font-size: 1.12em; font-weight: 600; min-height: 38px; }
+.quick-count {
+  min-width: 18px;
+  padding: 0 6px;
+  border-radius: 99px;
+  font-size: 0.8em;
+  font-weight: 700;
+  background: var(--accent-fill);
+  color: var(--accent-fg-color);
+}
+.quick-notes textview, .quick-notes textview > text { background: none; }
+.quick-guests > row { padding: 0; }
+.quick-mark { font-weight: 600; }
+.quick-suggestion { padding: 8px 8px 8px 12px; }
+/* The colour or category list's dot (colour_pick.rs), in the accent until
+   its own colour's rule, written at run time, takes over. */
+.colour-dot { min-width: 12px; min-height: 12px; border-radius: 99px; background: var(--accent-bg-color); }
 /* The calendar sidebar's "Waiting for your answer" section: a small
    capitals heading and a lifted card per invitation, each a door into
    the event it names, and, when the store still holds the message, a
@@ -1322,6 +1515,12 @@ list.waiting-list > row.waiting-card:last-child { margin-bottom: 0; }
 /* A day outside working hours (a weekend, by default): the mockup shades
    nothing here, so this stays as subtle as the hairline above it. */
 .month-cell.shaded { background: color-mix(in srgb, currentColor 4%, transparent); }
+.month-cell.out-of-office {
+  background-color: rgba(122, 69, 184, 0.08);
+}
+.app-dark .month-cell.out-of-office {
+  background-color: rgba(191, 153, 245, 0.08);
+}
 /* The days an event dragged in Month would cover, and the event it
    leaves behind while the pointer holds it. */
 .month-cell.drop-target { background: color-mix(in srgb, var(--accent-bg-color) 18%, transparent); }
@@ -1330,6 +1529,9 @@ list.waiting-list > row.waiting-card:last-child { margin-bottom: 0; }
 /* The agenda: a coloured dot per row, tinted the way an event block's
    bar is, and a heading row per date. */
 .agenda-row { padding: 0 4px; }
+/* A 24 px target whose negative margins keep a row with a call as tall
+   as one without: it asks for 18 px, under the title's line. */
+.agenda-row button.agenda-join { min-height: 24px; min-width: 24px; padding: 0; margin: -3px 0 -3px 4px; }
 /* Each mark takes 12 px, the width of the icons below, so every title
    starts at the same place. */
 .agenda-dot {
@@ -1384,6 +1586,11 @@ list.waiting-list > row.waiting-card:last-child { margin-bottom: 0; }
 .sidebar-section,
 .range-title .week,
 .hour-label,
+.hour-label.secondary,
+.tz-offset,
+.time-options-section,
+.time-options-hint,
+.tz-picker-offset,
 .strip-hour,
 .strip-heading,
 .all-day-label,
@@ -1391,7 +1598,6 @@ list.waiting-list > row.waiting-card:last-child { margin-bottom: 0; }
 .mini-month button.outside,
 .day-heading.dimmed,
 .waiting-heading,
-.hidden-count,
 .agenda-row .dim-label { opacity: 0.8; }
 /* A day outside the month still has to read as one next to the month's
    own days, which are at full strength: 76 % keeps 4.5:1 in light, on
@@ -1401,6 +1607,11 @@ list.waiting-list > row.waiting-card:last-child { margin-bottom: 0; }
 .app-dark .sidebar-section,
 .app-dark .range-title .week,
 .app-dark .hour-label,
+.app-dark .hour-label.secondary,
+.app-dark .tz-offset,
+.app-dark .time-options-section,
+.app-dark .time-options-hint,
+.app-dark .tz-picker-offset,
 .app-dark .strip-hour,
 .app-dark .strip-heading,
 .app-dark .all-day-label,
@@ -1408,7 +1619,6 @@ list.waiting-list > row.waiting-card:last-child { margin-bottom: 0; }
 .app-dark .mini-month button.outside,
 .app-dark .day-heading.dimmed,
 .app-dark .waiting-heading,
-.app-dark .hidden-count,
 .app-dark .agenda-row .dim-label { opacity: 0.55; }
 /* Today keeps its full fill when it sits outside the month shown. */
 .mini-month button.today.outside,
@@ -1509,6 +1719,40 @@ popover.event-popover button.popover-open-mail {
 .toolbar-capsule {
   padding: 2px;
 }
+/* Flattened Norvi conversation action groups keep visual grouping via a
+   quiet vertical hairline between adjacent visible groups. */
+.toolbar-actions { padding: 0 2px; }
+.toolbar-actions.toolbar-after {
+  padding-left: 8px;
+  margin-left: 2px;
+  background-image: linear-gradient(
+    to bottom, transparent 22%, alpha(currentColor, 0.14) 22%, alpha(currentColor, 0.14) 78%, transparent 78%);
+  background-size: 1px 100%;
+  background-repeat: no-repeat;
+  background-position: left center;
+}
+
+/* Active mail filter chips shown directly below the thread-list header bar
+   whenever Unread / Flagged / Attachments filters are active. */
+.filter-bar { padding: 4px 12px 6px 12px; }
+button.filter-chip {
+  font-size: 0.8em;
+  font-weight: 700;
+  min-height: 24px;
+  padding: 0 8px 0 10px;
+  border-radius: 999px;
+  border: none;
+  box-shadow: none;
+  background-color: alpha(var(--accent-bg-color), 0.12);
+  color: oklab(from var(--accent-bg-color) min(l, 0.45) calc(a * min(1, 0.45 / l)) calc(b * min(1, 0.45 / l)));
+}
+button.filter-chip:hover { background-color: alpha(var(--accent-bg-color), 0.18); }
+.app-dark button.filter-chip {
+  background-color: alpha(var(--accent-bg-color), 0.16);
+  color: oklab(from var(--accent-bg-color) max(l, 0.75) a b);
+}
+.app-dark button.filter-chip:hover { background-color: alpha(var(--accent-bg-color), 0.24); }
+button.filter-chip image { -gtk-icon-size: 12px; opacity: 0.8; }
 .toolbar-capsule > button,
 .toolbar-capsule > menubutton > button,
 .toolbar-capsule > splitbutton > button,

@@ -76,6 +76,10 @@ const SPRINT_PLANNING_LINK: &str = "https://meet.google.com/fernwood-sprint";
 /// Quarterly review's video call link.
 const QUARTERLY_REVIEW_LINK: &str = "https://meet.google.com/fernwood-quarterly";
 
+/// Roadmap sync's Zoom link, typed as its place rather than set as a
+/// conference, so Join finds it there.
+const ROADMAP_SYNC_LINK: &str = "https://zoom.us/j/5550100200";
+
 pub const DISPLAY_NAME: &str = "Dana Reyes";
 
 /// One demo account and what its Gmail holds beside the mail.
@@ -794,7 +798,7 @@ impl DemoMail {
 
     /// The Gmail behind a demo Gmail account.
     #[cfg(test)]
-    fn gmail(&self, account_id: AccountId) -> Option<Arc<FakeGmail>> {
+    pub(crate) fn gmail(&self, account_id: AccountId) -> Option<Arc<FakeGmail>> {
         match self.0.get(&account_id)? {
             DemoServer::Gmail(gmail) => Some(Arc::clone(gmail)),
             DemoServer::Imap { .. }
@@ -1391,6 +1395,22 @@ fn account0_events(now: EpochMillis) -> Vec<CalendarEvent> {
         busy: true,
         status: CalendarStatus::Confirmed,
         conference: Some("https://meet.google.com/pmd-demo-call".into()),
+        ..CalendarEvent::default()
+    });
+    // An hour after the call with Rita, so neither the next-event card
+    // nor the first reminder changes.
+    let sync = call + 60 * 60_000;
+    events.push(CalendarEvent {
+        calendar: "primary".into(),
+        id: "demoroadmapsync".into(),
+        uid: "demoroadmapsync@google.com".into(),
+        start: sync,
+        end: sync + 30 * 60_000,
+        zone: LISBON.into(),
+        title: "Roadmap sync".into(),
+        place: ROADMAP_SYNC_LINK.into(),
+        busy: true,
+        status: CalendarStatus::Confirmed,
         ..CalendarEvent::default()
     });
     // Five to ten minutes after the demo starts, sooner than the call
@@ -2886,6 +2906,7 @@ fn moved_ics(now: EpochMillis) -> String {
         "STATUS:CONFIRMED".to_string(),
         "SUMMARY:Sprint planning".to_string(),
         "LOCATION:Meeting Room 1\\, Fernwood HQ".to_string(),
+        format!("X-GOOGLE-CONFERENCE:{SPRINT_PLANNING_LINK}"),
         format!("DTSTAMP:{}", stamp(sent)),
         format!("DTSTART:{}", stamp(start.with_timezone(&chrono::Utc))),
         format!("DTEND:{}", stamp(end.with_timezone(&chrono::Utc))),

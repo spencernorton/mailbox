@@ -312,6 +312,10 @@ pub struct ConversationView {
     /// `toolbar::shows` says, beside the Labels button.
     pub tag_button: gtk::MenuButton,
     /// Opens or closes the assistant beside the mail. The window wires
+    /// Shown in the conversation header when the mail list and conversation
+    /// stack into a single column, so the sidebar stays one click away even
+    /// while reading a full-width email.
+    pub sidebar_button: gtk::ToggleButton,
     /// it to the assistant panel's own toggle path (R12) and hides it
     /// with `set_detached`, since a conversation of its own has no
     /// assistant panel to open.
@@ -359,6 +363,8 @@ pub struct ConversationView {
     /// The menu section holding Archive, Trash and Junk, whose wording
     /// follows the mailbox.
     filing_menu: gio::Menu,
+    /// Menu section populated dynamically by enabled plugins.
+    plugins_menu: gio::Menu,
     /// Everything that can be done to the conversations on screen. More
     /// Actions shows it, and so does a right click in the list.
     thread_menu: gio::Menu,
@@ -403,6 +409,9 @@ pub struct ConversationView {
     tags: Cell<bool>,
     /// Whether the head of the page offers Summarize.
     summarize: Cell<bool>,
+    /// Whether mail that paints its own colours is adapted for a dark
+    /// page, from Preferences.
+    adapt_mail: Cell<bool>,
     /// This view, for the answers WebKit gives later.
     this: Weak<ConversationView>,
 }
@@ -439,11 +448,13 @@ impl ConversationView {
         }
         super::link_preview::attach(&webview);
 
-        let empty = adw::StatusPage::builder()
-            .icon_name("penguin-mail-mark-symbolic")
+        let mut empty = adw::StatusPage::builder()
             .title(gettext("No Conversation Selected"))
-            .css_classes(["compact", "nothing-open"])
-            .build();
+            .css_classes(["compact", "nothing-open"]);
+        if crate::packaging::BUILT_FOR != crate::packaging::Packaging::Norvi {
+            empty = empty.icon_name("penguin-mail-mark-symbolic");
+        }
+        let empty = empty.build();
         // An empty pane recedes: the compact size and a dimmed title
         // (style.css, .nothing-open), below an open conversation's subject.
         let banner = adw::Banner::builder()
@@ -675,6 +686,8 @@ impl ConversationView {
         );
         sender.append_submenu(Some(&gettext("Categorize Sender")), &categories);
         more.append_section(None, &sender);
+        let plugins_menu = gio::Menu::new();
+        more.append_section(None, &plugins_menu);
         buttons.more.set_menu_model(Some(&more));
         let sender_menu = sender.clone();
         let categorize_menu = categories.clone();
@@ -686,6 +699,13 @@ impl ConversationView {
             .title_widget(&gtk::Label::new(None))
             .css_classes(["conversation-header"])
             .build();
+        let sidebar_button = gtk::ToggleButton::builder()
+            .icon_name("sidebar-show-symbolic")
+            .tooltip_text(gettext("Show Mailboxes"))
+            .visible(false)
+            .build();
+        name(&sidebar_button, &gettext("Show Mailboxes"));
+        header.pack_start(&sidebar_button);
         let label_button = adw::SplitButton::builder()
             .icon_name(Filing::Labels.icon())
             .tooltip_text(Filing::Labels.tooltip())
@@ -756,6 +776,7 @@ impl ConversationView {
             page,
             label_button,
             tag_button,
+            sidebar_button,
             assistant_toggle,
             header: header.clone(),
             many,
@@ -779,6 +800,7 @@ impl ConversationView {
             categorize_menu,
             mark_menu,
             filing_menu,
+            plugins_menu,
             thread_menu,
             remind,
             buttons,
@@ -801,6 +823,7 @@ impl ConversationView {
             loose: Cell::new(false),
             tags: Cell::new(false),
             summarize: Cell::new(false),
+            adapt_mail: Cell::new(true),
             this: this.clone(),
         });
 
@@ -1060,6 +1083,25 @@ impl ConversationView {
         }
     }
 
+    /// Adapts mail that paints its own colours for a dark page, or keeps
+    /// it on white paper. A change draws the page again.
+    pub fn set_mail_colors(&self, colors: crate::settings::MailColors) {
+        let adapt = colors == crate::settings::MailColors::Adapt;
+        if self.adapt_mail.replace(adapt) != adapt {
+            self.render(false);
+        }
+    }
+
+    /// Shows one message in its sender's colours, or adapted again.
+    pub fn toggle_original_colors(&self, message_id: &str) {
+        if self
+            .change(|open| open.toggle_original_colors(message_id))
+            .is_some()
+        {
+            self.render(false);
+        }
+    }
+
     /// The window this conversation is in, which a dialog raised from it
     /// sits over.
     pub fn window(&self) -> Option<gtk::Window> {
@@ -1148,6 +1190,19 @@ impl ConversationView {
     /// menu somewhere other than the header to show.
     pub fn thread_menu(&self) -> gio::MenuModel {
         self.thread_menu.clone().upcast()
+    }
+
+    /// Replaces the plugin actions section in the conversation & thread menu.
+    pub fn set_plugin_actions(&self, actions: &[crate::plugins::PluginActionContribution]) {
+        self.plugins_menu.remove_all();
+        for action in actions {
+            let item = gio::MenuItem::new(Some(&action.label), None);
+            item.set_action_and_target_value(
+                Some("win.plugin-action"),
+                Some(&(action.plugin_id.as_str(), action.action_id.as_str()).to_variant()),
+            );
+            self.plugins_menu.append_item(&item);
+        }
     }
 
     pub fn showing_many(&self) -> bool {
@@ -1675,6 +1730,7 @@ impl ConversationView {
                 .and_then(|settings| settings.gtk_font_name())
                 .map(|name| crate::render::css_family(&name))
                 .unwrap_or_default(),
+            adapt_mail: self.adapt_mail.get(),
         }
     }
 
@@ -1889,6 +1945,8 @@ impl ConversationView {
             let capsule = gtk::Box::builder()
                 .css_classes([if draft {
                     "draft-capsule"
+                } else if crate::packaging::BUILT_FOR == crate::packaging::Packaging::Norvi {
+                    "toolbar-actions"
                 } else {
                     "toolbar-capsule"
                 }])
@@ -1940,8 +1998,20 @@ impl ConversationView {
             slot_widget(&self.buttons, &self.label_button, &self.tag_button, slot)
                 .set_visible(chosen.contains(&slot) && toolbar::shows(slot, on));
         }
+        let mut seen_actions = false;
         for (capsule, slots) in self.capsules.borrow().iter() {
-            capsule.set_visible(slots.iter().any(|&slot| toolbar::shows(slot, on)));
+            let visible = slots.iter().any(|&slot| toolbar::shows(slot, on));
+            capsule.set_visible(visible);
+            if capsule.has_css_class("toolbar-actions") {
+                if visible && seen_actions {
+                    capsule.add_css_class("toolbar-after");
+                } else {
+                    capsule.remove_css_class("toolbar-after");
+                }
+                if visible {
+                    seen_actions = true;
+                }
+            }
         }
         self.buttons.more.set_visible(toolbar::more_shows(on));
     }
@@ -2241,6 +2311,26 @@ pub(crate) fn check_custom_theme_accent() {
         gtk::gdk::RGBA::parse(&theme.accent_text).unwrap(),
         gtk::gdk::RGBA::parse(style.accent_color().to_standalone_rgba(true).to_str()).unwrap()
     );
+    // In the Norvi build ("Mailbox"), the empty reading pane shows only the
+    // "No Conversation Selected" text without the old penguin mark icon.
+    let empty = view
+        .stack
+        .child_by_name("empty")
+        .and_downcast::<adw::StatusPage>()
+        .expect("conversation stack has an empty StatusPage");
+    assert_eq!(empty.title(), "No Conversation Selected");
+    if crate::packaging::BUILT_FOR == crate::packaging::Packaging::Norvi {
+        assert!(
+            empty.icon_name().is_none(),
+            "Norvi empty conversation pane omits the old icon, got {:?}",
+            empty.icon_name()
+        );
+    } else {
+        assert_eq!(
+            empty.icon_name().as_deref(),
+            Some("penguin-mail-mark-symbolic")
+        );
+    }
 }
 
 #[cfg(test)]

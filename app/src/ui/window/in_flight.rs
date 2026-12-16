@@ -32,6 +32,9 @@ pub(super) struct Run {
     /// The conversations or messages it was asked to change, then the
     /// ones it changed once it ends.
     count: Cell<usize>,
+    /// The press that started it, which a drop across accounts shares
+    /// with its other accounts' actions.
+    press: Cell<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +62,7 @@ impl Run {
             state: Cell::new(State::Running),
             undo_wanted: Cell::new(false),
             count: Cell::new(count),
+            press: Cell::new(0),
         }
     }
 
@@ -97,8 +101,8 @@ impl Run {
 struct Shown {
     toast: adw::Toast,
     action: MailAction,
-    /// The toast's own words, which stand alone; `None` when it is worded
-    /// by count.
+    /// The toast's own words, which only the same words join; `None` when
+    /// it is worded by count.
     message: Option<String>,
     runs: Rc<RefCell<Vec<Rc<Run>>>>,
 }
@@ -117,6 +121,8 @@ impl Shown {
 struct Held {
     id: u64,
     targets: Vec<Target>,
+    /// A refresh kept one of the rows out.
+    withheld: Cell<bool>,
 }
 
 #[derive(Default)]
@@ -127,6 +133,9 @@ pub(super) struct InFlight {
     /// The newest recorded action, which the keyboard's Undo reaches
     /// while it still runs.
     newest: RefCell<Option<Rc<Run>>>,
+    /// The press whose actions are starting, while one press starts
+    /// several.
+    pressing: Cell<Option<u64>>,
 }
 
 /// One action's rows in [`InFlight`]'s list of held rows.
@@ -136,20 +145,48 @@ pub(super) struct Leaving(u64);
 impl InFlight {
     /// Holds `targets` out of the list until [`Self::arrived`].
     pub(super) fn leave(&self, targets: &[Target]) -> Leaving {
-        let id = self.next.get() + 1;
-        self.next.set(id);
+        let id = self.fresh();
         self.leaving.borrow_mut().push(Held {
             id,
             targets: targets.to_vec(),
+            withheld: Cell::new(false),
         });
         Leaving(id)
     }
 
-    /// The action ended: its rows list again where the store has them.
-    pub(super) fn arrived(&self, leaving: Leaving) {
-        self.leaving
-            .borrow_mut()
-            .retain(|held| held.id != leaving.0);
+    /// A number no held rows or press had before.
+    fn fresh(&self) -> u64 {
+        let id = self.next.get() + 1;
+        self.next.set(id);
+        id
+    }
+
+    /// Runs `start` as one press, whose actions Ctrl+Z takes back
+    /// together, as a drop on a smart folder starts one in each account.
+    pub(super) fn one_press<T>(&self, start: impl FnOnce() -> T) -> T {
+        let was = self.pressing.replace(Some(self.fresh()));
+        let started = start();
+        self.pressing.set(was);
+        started
+    }
+
+    /// The action ended, so refreshes list its rows again. Answers whether
+    /// a refresh kept one out meanwhile, which the window then reads again
+    /// (`MainWindow::perform_from`).
+    pub(super) fn arrived(&self, leaving: Leaving) -> bool {
+        let mut withheld = false;
+        self.leaving.borrow_mut().retain(|held| {
+            let ended = held.id == leaving.0;
+            withheld |= ended && held.withheld.get();
+            !ended
+        });
+        withheld
+    }
+
+    /// Whether a refresh kept out rows of an action still running.
+    #[cfg(test)]
+    pub(super) fn withheld(&self) -> bool {
+        self.leaving.borrow().iter().any(|held| held.withheld.get())
     }
 
     /// Drops the rows running actions took out.
@@ -160,11 +197,23 @@ impl InFlight {
         }
         rows.into_iter()
             .filter(|row| {
-                !leaving
-                    .iter()
-                    .any(|held| held.targets.iter().any(|target| covers(target, row)))
+                let mut kept = true;
+                for held in leaving.iter() {
+                    if held.targets.iter().any(|target| covers(target, row)) {
+                        held.withheld.set(true);
+                        kept = false;
+                    }
+                }
+                kept
             })
             .collect()
+    }
+
+    /// An action the window never announced, such as the assistant's, went
+    /// on the undo stack, so the keyboard's Undo reaches the stack's top
+    /// rather than the newest announced action.
+    pub(super) fn recorded_unannounced(&self) {
+        self.newest.replace(None);
     }
 
     /// The newest action, when it still runs.
@@ -173,16 +222,19 @@ impl InFlight {
     }
 
     /// The actions the toast on screen speaks for, with `run` added, when
-    /// `run` joins it: the same action, worded by count.
+    /// `run` joins it.
     fn join(
         &self,
         action: &MailAction,
-        worded_by_count: bool,
+        message: Option<&str>,
         run: &Rc<Run>,
     ) -> Option<Rc<RefCell<Vec<Rc<Run>>>>> {
         let shown = self.shown.borrow();
         let on_screen = shown.as_ref()?;
-        if !(worded_by_count && on_screen.message.is_none() && on_screen.action == *action) {
+        if !joins(
+            (&on_screen.action, on_screen.message.as_deref()),
+            (action, message),
+        ) {
             return None;
         }
         on_screen.runs.borrow_mut().push(Rc::clone(run));
@@ -199,12 +251,38 @@ impl InFlight {
     }
 }
 
+/// Whether an action shares the toast on screen, given each one's action
+/// and words: the same action worded by count, or the same words. One drop
+/// onto a smart folder moves each account's mail into a different folder
+/// under one "Moved to" toast, whose Undo then takes all of it back.
+fn joins(on_screen: (&MailAction, Option<&str>), incoming: (&MailAction, Option<&str>)) -> bool {
+    match (on_screen.1, incoming.1) {
+        (None, None) => on_screen.0 == incoming.0,
+        (shown, said) => shown == said,
+    }
+}
+
+/// The actions the keyboard's Undo takes back while a toast is on screen,
+/// given the actions the toast speaks for and the newest action: those of
+/// the newest press, as one drop on a smart folder starts in each account.
+/// A press before it is left for the next Ctrl+Z, even under one toast.
+fn keyboard_undo_runs(runs: &[Rc<Run>], newest: &Rc<Run>) -> Vec<Rc<Run>> {
+    match runs.iter().any(|run| Rc::ptr_eq(run, newest)) {
+        true => runs
+            .iter()
+            .filter(|run| run.press.get() == newest.press.get())
+            .cloned()
+            .collect(),
+        false => vec![Rc::clone(newest)],
+    }
+}
+
 impl MainWindow {
     /// Starts showing a recorded action: its toast at once, or the toast on
     /// screen counting it too, which then starts its time again. `message`
-    /// words the toast in place of the count, and such a toast stands
-    /// alone. An action with no words gets no toast, and the keyboard's
-    /// Undo still reaches it.
+    /// words the toast in place of the count, and such a toast joins only
+    /// one with the same words. An action with no words gets no toast, and
+    /// the keyboard's Undo still reaches it.
     pub(super) fn announce(
         self: &Rc<Self>,
         action: &MailAction,
@@ -212,10 +290,13 @@ impl MainWindow {
         message: Option<String>,
     ) -> Rc<Run> {
         let run = Rc::new(Run::new(count));
+        let press = self.in_flight.pressing.get();
+        run.press
+            .set(press.unwrap_or_else(|| self.in_flight.fresh()));
         self.in_flight.newest.replace(Some(Rc::clone(&run)));
         let runs = self
             .in_flight
-            .join(action, message.is_none(), &run)
+            .join(action, message.as_deref(), &run)
             .unwrap_or_else(|| Rc::new(RefCell::new(vec![Rc::clone(&run)])));
         self.show_toast(action.clone(), message, runs);
         run
@@ -310,6 +391,28 @@ impl MainWindow {
         true
     }
 
+    /// The keyboard's Undo while the toast on screen speaks for several
+    /// actions of the newest press: all of them, and the toast goes, so
+    /// the next Ctrl+Z reaches the action before them. False when the
+    /// newest press started one action, or no toast shows it.
+    pub(super) fn undo_shown(self: &Rc<Self>) -> bool {
+        let runs = {
+            let shown = self.in_flight.shown.borrow();
+            let newest = self.in_flight.newest.borrow().clone();
+            match (shown.as_ref(), newest) {
+                (Some(shown), Some(newest)) => keyboard_undo_runs(&shown.runs.borrow(), &newest),
+                _ => Vec::new(),
+            }
+        };
+        // shortcut: once the toast goes (timed out, replaced, or a later press on it taken back), Ctrl+Z goes back to one account per press; group the drop's records in the core undo stack if that matters.
+        if runs.len() < 2 {
+            return false;
+        }
+        self.in_flight.take_down();
+        self.undo_runs(&runs);
+        true
+    }
+
     /// The toast's Undo: each action it speaks for, newest first. One
     /// still running is undone when it ends.
     fn undo_runs(self: &Rc<Self>, runs: &[Rc<Run>]) {
@@ -376,9 +479,166 @@ impl MainWindow {
     }
 }
 
+/// Ctrl+Z in `win` takes back one press while its toast shows: the last
+/// of two moves into one folder, though their toast joined them. An
+/// action recorded with no toast after it, as the assistant's, is newer
+/// than the press on the toast, which Ctrl+Z then leaves.
+#[cfg(test)]
+pub(super) fn check_keyboard_undo(win: &Rc<MainWindow>) {
+    use mailrs_sync::TriageAction;
+
+    let move_to = MailAction::Triage(TriageAction::MoveTo("Label_1".into()));
+    let words = || Some("Moved to Receipts".to_string());
+    let first = win.announce(&move_to, 1, words());
+    let newest = win.announce(&move_to, 1, words());
+    win.undo();
+    assert!(
+        newest.undo_wanted.get() && !first.undo_wanted.get(),
+        "Ctrl+Z takes back the newest move and leaves the one before"
+    );
+
+    // A drop across two accounts, as one press under the toast.
+    let moved = || win.announce(&move_to, 1, words());
+    let across = || win.in_flight.one_press(|| [moved(), moved()]);
+    across();
+    let unrecorded = Outcome {
+        done: Vec::new(),
+        failed: Vec::new(),
+        recorded: None,
+    };
+    win.mail_changed(&move_to, &unrecorded);
+    assert!(
+        win.undo_shown(),
+        "a change kept off the undo stack leaves Ctrl+Z on the drop"
+    );
+    let dropped = across();
+    let assistant = Outcome {
+        recorded: Some(Recorded::for_tests(9)),
+        ..unrecorded
+    };
+    win.mail_changed(&move_to, &assistant);
+    assert!(
+        !win.undo_shown() && !win.undo_newest(),
+        "Ctrl+Z after the assistant's move goes to the undo stack, not the drop on the toast"
+    );
+    let read_after = across();
+    win.inboxes_read();
+    assert!(
+        !win.undo_shown() && !win.undo_newest(),
+        "Ctrl+Z after the tray's Mark All as Read goes to the undo stack"
+    );
+    assert!(
+        dropped
+            .iter()
+            .chain(&read_after)
+            .all(|run| !run.undo_wanted.get())
+    );
+}
+
+/// An archive taken in a smart folder over Gmail's Clients label takes its
+/// row at once and keeps it out of the refreshes while Gmail waits. Gmail
+/// only takes the conversation out of the Inbox, so it is still in Clients,
+/// and the end of the archive reads it back into the list.
+#[cfg(test)]
+pub(super) async fn check_held_rows_list_again(
+    win: &Rc<MainWindow>,
+    account_id: mailrs_domain::AccountId,
+    gmail: &mailrs_sync::fake::FakeGmail,
+) {
+    use std::time::Duration;
+
+    use mailrs_domain::SmartMailbox;
+    use mailrs_sync::{History, TriageAction};
+
+    let listed = || win.list.lists(account_id, "t-invite");
+    let wait_for = async |want: bool| {
+        for _ in 0..200 {
+            if listed() == want {
+                return;
+            }
+            glib::timeout_future(Duration::from_millis(50)).await;
+        }
+    };
+    win.show_mailbox(super::Mailbox::Smart(SmartMailbox {
+        id: "clients".into(),
+        name: "Clients".into(),
+        folder: Some("Clients".into()),
+        account: None,
+        match_all: true,
+        conditions: Vec::new(),
+        unread_count: Default::default(),
+        trash_sent_without_asking: false,
+    }));
+    wait_for(true).await;
+    assert!(
+        listed(),
+        "the smart folder Clients lists the contract draft"
+    );
+    // The end of a reminder, a dismissed follow-up or a plugin's item
+    // leaves the list on screen alone when these say they listed it again,
+    // so in a smart folder they must answer that they did not. The archive
+    // below calls none of them.
+    assert!(
+        !win.reminders_changed() && !win.follow_ups_changed() && !win.refresh_plugin_views(),
+        "only Remind Me, Send Later, the Outbox, Follow Up and a plugin's folder are listed again \
+         by these"
+    );
+    // One message is too few for a batch, so Gmail gets a `modify`.
+    let mut held = gmail.hold("users.messages.modify");
+    win.perform(
+        vec![Target::thread(account_id, "t-invite")],
+        MailAction::Triage(TriageAction::Archive),
+        History::Record,
+        None,
+    );
+    assert!(
+        !listed(),
+        "an archive taken in the smart folder takes the row at once"
+    );
+    {
+        let entered = std::pin::pin!(held.entered());
+        let late = std::pin::pin!(glib::timeout_future(Duration::from_secs(10)));
+        assert!(
+            matches!(
+                futures::future::select(entered, late).await,
+                futures::future::Either::Left(_)
+            ),
+            "the archive reaches Gmail's users.messages.modify"
+        );
+    }
+    // The store has the archive before Gmail answers, and the refresh its
+    // change asks for runs meanwhile. This window gets no engine events,
+    // so the check asks for that refresh itself.
+    win.listing
+        .changed(vec![(account_id, "t-invite".to_owned())]);
+    for _ in 0..200 {
+        if win.in_flight.withheld() {
+            break;
+        }
+        glib::timeout_future(Duration::from_millis(50)).await;
+    }
+    assert!(
+        win.in_flight.withheld() && !listed(),
+        "a refresh while Gmail waits keeps the row out"
+    );
+    let whole = win.listing.generation();
+    held.release();
+    wait_for(true).await;
+    assert!(
+        listed(),
+        "the archived conversation, still in Clients, lists there again once Gmail has it"
+    );
+    assert_eq!(
+        win.listing.generation(),
+        whole,
+        "the end of the archive reads the conversation again rather than listing Clients whole"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use mailrs_domain::Target;
+    use mailrs_sync::TriageAction;
 
     use super::*;
 
@@ -393,6 +653,31 @@ mod tests {
             "undone once it ends"
         );
         assert_eq!(run.undo(), Pressed::Nothing, "and only once");
+    }
+
+    /// Ctrl+Z takes back every action of the newest press, such as each
+    /// account's share of one drop on a smart folder, and leaves an
+    /// earlier press under the same toast for the next Ctrl+Z.
+    #[test]
+    fn the_keyboard_takes_back_the_newest_press_whole() {
+        let run = |press| {
+            let run = Rc::new(Run::new(1));
+            run.press.set(press);
+            run
+        };
+        let (earlier, first, newest) = (run(1), run(2), run(2));
+        let runs = [Rc::clone(&earlier), Rc::clone(&first), Rc::clone(&newest)];
+
+        let taken = keyboard_undo_runs(&runs, &newest);
+        assert_eq!(taken.len(), 2);
+        assert!(Rc::ptr_eq(&taken[0], &first) && Rc::ptr_eq(&taken[1], &newest));
+
+        let elsewhere = run(3);
+        let older = keyboard_undo_runs(&runs, &elsewhere);
+        assert!(
+            older.len() == 1 && Rc::ptr_eq(&older[0], &elsewhere),
+            "a newer action off the toast is the one taken back"
+        );
     }
 
     #[test]
@@ -433,13 +718,43 @@ mod tests {
             ..Default::default()
         };
         let leaving = in_flight.leave(&[Target::thread(1, "t1")]);
+        let untouched = in_flight.leave(&[Target::thread(1, "t3")]);
         let kept = in_flight.keep_out(vec![row("t1"), row("t2")]);
         assert_eq!(
             kept.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
             ["t2"]
         );
-        in_flight.arrived(leaving);
+        // A later refresh that keeps nothing out leaves the mark.
+        in_flight.keep_out(vec![row("t2")]);
+        // The unmarked action ends first, while the marked one still runs,
+        // and a newer unmarked one starts.
+        assert!(!in_flight.arrived(untouched), "no refresh listed t3");
+        let later = in_flight.leave(&[Target::thread(1, "t4")]);
+        assert!(in_flight.arrived(leaving), "a refresh kept t1 out");
+        assert!(!in_flight.arrived(later), "none kept t4 out");
         assert_eq!(in_flight.keep_out(vec![row("t1")]).len(), 1);
+    }
+
+    #[test]
+    fn a_drop_across_accounts_shares_one_toast() {
+        let move_to = |folder: &str| MailAction::Triage(TriageAction::MoveTo(folder.into()));
+        let trash = MailAction::Triage(TriageAction::Trash);
+        let moved = Some("Moved to Receipts");
+        // Each account files into its own folder id under the same words.
+        assert!(joins(
+            (&move_to("Label_1"), moved),
+            (&move_to("INBOX.Receipts"), moved)
+        ));
+        assert!(!joins(
+            (&move_to("Label_1"), moved),
+            (&move_to("Label_2"), Some("Moved to Bills"))
+        ));
+        assert!(joins((&trash, None), (&trash, None)), "worded by count");
+        assert!(!joins((&trash, None), (&move_to("Label_1"), None)));
+        assert!(
+            !joins((&trash, None), (&trash, Some("Blocked ann@example.com"))),
+            "words stand apart from a count"
+        );
     }
 
     fn record() -> Recorded {

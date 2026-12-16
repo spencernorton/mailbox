@@ -37,6 +37,7 @@ pub mod narrow_header;
 pub mod own_project;
 pub mod permission;
 pub mod pgp;
+pub mod plugins_prefs;
 pub mod post_band;
 pub mod preferences;
 pub mod queued;
@@ -46,6 +47,7 @@ pub mod rules;
 #[cfg(feature = "packaging-appimage")]
 pub mod sandbox_setup;
 pub mod search_suggest;
+pub(crate) mod sender_logo;
 pub mod sender_prefs;
 pub mod sidebar;
 pub mod smart_editor;
@@ -63,7 +65,7 @@ pub mod welcome;
 pub mod when;
 pub mod window;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::ComboRowExt;
@@ -249,6 +251,17 @@ pub fn name(widget: &impl IsA<gtk::Widget>, spoken: &str) {
     widget
         .as_ref()
         .update_property(&[gtk::accessible::Property::Label(spoken)]);
+}
+
+/// Opens `link` in the browser, only when it is `https:`: a calendar
+/// event's link is whatever the organizer typed, and a `file:` or
+/// custom scheme must not open from a click on a meeting.
+pub fn open_https(link: &str, from: &impl IsA<gtk::Widget>) {
+    if !link.starts_with("https://") {
+        return;
+    }
+    let window = from.as_ref().root().and_downcast::<gtk::Window>();
+    gtk::UriLauncher::new(link).launch(window.as_ref(), gio::Cancellable::NONE, |_| {});
 }
 
 /// What a link button holds when it opens a page in the browser: the
@@ -575,6 +588,39 @@ pub fn passing_popover(
         glib::idle_add_local_once(move || popover.unparent());
     });
     popover
+}
+
+/// Whether the desktop lets things move: animations on, and no ask for
+/// reduced motion. That setting is read by name: GTK added it in 4.22,
+/// newer than the GTK this builds against (Cargo.toml `v4_18`), and an
+/// older GTK falls back to the animations setting alone.
+pub(crate) fn animations_on() -> bool {
+    const REDUCED: &str = "gtk-interface-reduced-motion";
+    let Some(settings) = gtk::Settings::default() else {
+        return false;
+    };
+    settings.is_gtk_enable_animations()
+        && (settings.find_property(REDUCED).is_none()
+            || glib::EnumValue::from_value(&settings.property_value(REDUCED))
+                .is_none_or(|(_, value)| value.nick() != "reduce"))
+}
+
+/// Runs `f` once `widget` has been laid out after the change just made:
+/// a frame's tick comes before its layout, so the second tick follows a
+/// finished one.
+pub(crate) fn after_layout(widget: &impl IsA<gtk::Widget>, f: impl FnOnce() + 'static) {
+    let f = Cell::new(Some(f));
+    let ticks = Cell::new(0);
+    widget.add_tick_callback(move |_, _| {
+        ticks.set(ticks.get() + 1);
+        if ticks.get() < 2 {
+            return glib::ControlFlow::Continue;
+        }
+        if let Some(f) = f.take() {
+            f();
+        }
+        glib::ControlFlow::Break
+    });
 }
 
 /// Widget checks, run from the one GTK test (`composer::richbuffer`).

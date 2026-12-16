@@ -94,17 +94,145 @@ fn the_dim_labels_of_the_list_header_sidebar_and_next_event_pass_aa() {
     for (dark, prefix) in [(false, ""), (true, ".app-dark ")] {
         for (part, under) in [
             (".mailbox-row .count", "--sidebar-bg-color"),
-            (".hidden-calendars .calendar-name", "--sidebar-bg-color"),
+            (".tag-toggle-row", "--sidebar-bg-color"),
             (".list-header-title .subtitle", "--window-bg-color"),
             // The next event's card is the view colour on the sidebar.
             (".next-event .when", "--view-bg-color"),
             (".popover-when", "--view-bg-color"),
             (".quick-account", "--view-bg-color"),
             ("popover.event-popover .popover-kind", "--view-bg-color"),
+            (".tz-offset", "--view-bg-color"),
+            (".hour-label.secondary", "--view-bg-color"),
+            (".time-options-section", "--view-bg-color"),
+            (".time-options-hint", "--view-bg-color"),
+            (".tz-picker-offset", "--view-bg-color"),
         ] {
             assert_passes(dark, &format!("{prefix}{part}"), &[surface(dark, under)]);
         }
     }
+}
+
+/// The Norvi glass runs to the top edge: the mail list column, its top
+/// bar, the list itself and the reading pane's top bar all clear, so the
+/// window stays the one alpha node and no band is painted twice.
+#[test]
+fn the_norvi_glass_clears_the_list_and_top_bars() {
+    for selector in [
+        "window.app-surfaces.norvi-glass .mail-columns > .sidebar-pane",
+        "window.app-surfaces.norvi-glass .mail-columns > .sidebar-pane headerbar",
+        "window.app-surfaces.norvi-glass .thread-list",
+        "window.app-surfaces.norvi-glass headerbar.conversation-header",
+        "window.app-surfaces.norvi-glass toolbarview.conversation-toolbar > .top-bar",
+        "window.app-surfaces.norvi-glass .mail-columns > .sidebar-pane toolbarview",
+        "window.app-surfaces.norvi-glass .mail-columns > .sidebar-pane scrolledwindow",
+        "window.app-surfaces.norvi-glass .mail-columns > .sidebar-pane viewport",
+    ] {
+        let body = rules()
+            .into_iter()
+            .find(|(head, _)| head.trim() == selector)
+            .unwrap_or_else(|| panic!("style.css clears {selector} on Norvi glass"))
+            .1;
+        assert!(
+            body.contains("background: transparent"),
+            "{selector} clears its background"
+        );
+    }
+}
+
+/// The opacity the Norvi glass rules give `part` in dark mode.
+fn norvi_glass_opacity(part: &str) -> f64 {
+    rules()
+        .into_iter()
+        .find(|(head, _)| head.contains("norvi-glass") && head.contains(part))
+        .and_then(|(_, body)| {
+            let at = body.find("opacity:")?;
+            let rest = &body[at + "opacity:".len()..];
+            rest[..rest.find(';')?].trim().parse().ok()
+        })
+        .unwrap_or_else(|| panic!("style.css strengthens {part} on Norvi glass"))
+}
+
+/// The Norvi glass strengthens the window and sidebar colours to 0.88 and
+/// leaves the view colour opaque. The thread list sits on the window
+/// colour and the folder counts on the sidebar, so their dim text must
+/// hold AA over whatever shows through: black, grey and white backdrops,
+/// with the selected row's accent tint over the window as well.
+#[test]
+fn the_norvi_glass_holds_aa_for_dim_text_over_any_backdrop() {
+    for (glass, base) in [
+        ("window.app-surfaces.norvi-glass", "window.app-surfaces"),
+        (
+            "window.app-surfaces.norvi-glass.app-dark",
+            "window.app-surfaces.app-dark",
+        ),
+    ] {
+        for name in ["--window-bg-color", "--sidebar-bg-color"] {
+            let want = format!("alpha({}, 0.88)", surface_from(base, name));
+            assert_eq!(custom_property(glass, name).as_deref(), Some(want.as_str()));
+        }
+        let body = rules()
+            .into_iter()
+            .find(|(head, _)| head.trim().ends_with(glass))
+            .unwrap_or_else(|| panic!("style.css has a {glass} rule"))
+            .1;
+        assert!(
+            !body.contains("--view-bg-color"),
+            "{glass} leaves the view colour opaque"
+        );
+    }
+    for dark in [false, true] {
+        let window = surface(dark, "--window-bg-color");
+        let sidebar = surface(dark, "--sidebar-bg-color");
+        let mut window_backs = Vec::new();
+        let mut sidebar_backs = Vec::new();
+        for backdrop in ["#000000", "#808080", "#ffffff"] {
+            let win = tint(&window, 0.88, backdrop);
+            window_backs.push(win.clone());
+            let shares: &[f64] = if dark { &[0.26, 0.31] } else { &[0.16, 0.21] };
+            for share in shares {
+                window_backs.extend(ACCENTS.iter().map(|accent| tint(accent, *share, &win)));
+            }
+            sidebar_backs.push(tint(&sidebar, 0.88, backdrop));
+        }
+        let prefix = if dark { ".app-dark " } else { "" };
+        for part in [
+            ".thread-row .snippet",
+            ".thread-row .date",
+            ".list-header-title .subtitle",
+        ] {
+            let strength = if dark {
+                norvi_glass_opacity(part)
+            } else {
+                opacity(&format!("{prefix}{part}"))
+            };
+            for background in &window_backs {
+                let ratio = dimmed_text_contrast(dark, strength, background);
+                assert!(
+                    ratio >= AA,
+                    "{part} at {strength} on glass {background} (dark={dark}) is {ratio:.2}:1"
+                );
+            }
+        }
+        for part in [".mailbox-row .count", ".tag-toggle-row"] {
+            let strength = if dark {
+                norvi_glass_opacity(part)
+            } else {
+                opacity(&format!("{prefix}{part}"))
+            };
+            for background in &sidebar_backs {
+                let ratio = dimmed_text_contrast(dark, strength, background);
+                assert!(
+                    ratio >= AA,
+                    "{part} at {strength} on glass {background} (dark={dark}) is {ratio:.2}:1"
+                );
+            }
+        }
+    }
+}
+
+/// A surface colour from an exact selector, as `surface` does by mode.
+fn surface_from(selector: &str, name: &str) -> String {
+    custom_property(selector, name).unwrap_or_else(|| panic!("{selector} sets {name}"))
 }
 
 /// `rgba(r,g,b,a)` drawn over the hex colour `under`.
@@ -364,5 +492,49 @@ fn the_masked_chip_passes_aa_for_every_accent() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn the_filter_chip_passes_aa_for_every_accent() {
+    for (dark, selector) in [
+        (false, "button.filter-chip"),
+        (true, ".app-dark button.filter-chip"),
+    ] {
+        let share = accent_share(selector);
+        let under = surface(dark, "--window-bg-color");
+        for accent in ACCENTS {
+            let drawn = accent_text(selector, dark, accent);
+            let tinted = tint(accent, share, &under);
+            let ratio = contrast(&drawn, &tinted);
+            assert!(
+                ratio >= AA,
+                "{selector} in {accent}: {drawn} on {tinted} is {ratio:.2}:1"
+            );
+        }
+    }
+}
+
+#[test]
+fn norvi_glass_dialogs_keep_opaque_surfaces() {
+    for (dialog, base) in [
+        ("window.app-surfaces.norvi-glass dialog", "window.app-surfaces"),
+        (
+            "window.app-surfaces.norvi-glass.app-dark dialog",
+            "window.app-surfaces.app-dark",
+        ),
+    ] {
+        for name in ["--window-bg-color", "--sidebar-bg-color"] {
+            assert_eq!(
+                custom_property(dialog, name).as_deref(),
+                Some(surface_from(base, name).as_str()),
+                "{dialog} restores opaque {name}"
+            );
+        }
+        assert_eq!(
+            custom_property(dialog, "--dialog-bg-color").as_deref(),
+            Some(surface_from(base, "--window-bg-color").as_str()),
+            "{dialog} restores opaque --dialog-bg-color"
+        );
     }
 }

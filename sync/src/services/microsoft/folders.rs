@@ -70,7 +70,8 @@ impl<G: GraphApi> Microsoft<G> {
             .filter_map(|((_, role), folder)| folder.map(|f| (*role, f.id)))
             .collect();
         let mut listed = Vec::new();
-        let (mut paths, mut totals) = (
+        let (mut paths, mut totals, mut unreads) = (
+            std::collections::HashMap::new(),
             std::collections::HashMap::new(),
             std::collections::HashMap::new(),
         );
@@ -103,6 +104,7 @@ impl<G: GraphApi> Microsoft<G> {
                     }
                     paths.insert(folder.id.clone(), name.clone());
                     totals.insert(folder.id.clone(), folder.total_item_count);
+                    unreads.insert(folder.id.clone(), folder.unread_item_count);
                     listed.push(RemoteMailbox {
                         id: folder.id,
                         name,
@@ -123,6 +125,8 @@ impl<G: GraphApi> Microsoft<G> {
             }
         }
         let categories = self.graph().categories().await.map_err(backend)?;
+        let category_colors = super::category_color_map(&categories);
+        let category_entries = super::category_color_entries(&categories);
         let (mut tags, mut category_ids) = (
             std::collections::BTreeMap::new(),
             std::collections::BTreeMap::new(),
@@ -144,8 +148,12 @@ impl<G: GraphApi> Microsoft<G> {
         known.roles = roles.into_iter().collect();
         known.names = paths;
         known.totals = totals;
+        known.unreads = unreads;
         known.tags = tags;
         known.category_ids = category_ids;
+        known.category_colors = category_colors;
+        known.category_entries = category_entries;
+        known.categories_loaded = true;
         known.listed = true;
         Ok(listed)
     }

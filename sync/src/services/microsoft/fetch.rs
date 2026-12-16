@@ -8,7 +8,11 @@ use mailrs_mime::{Part, Parts};
 
 use super::{GraphApi, Microsoft, backend, tag_id, tag_name, window_since};
 use crate::BackendError;
-use crate::services::{Backfill, Found, LIST_PAGE_SIZE, RawMessage, RemoteRef, Want};
+use crate::services::{Backfill, Found, LIST_PAGE_SIZE, OlderMail, RawMessage, RemoteRef, Want};
+
+/// Messages per page of older mail. Each carries its whole body as text,
+/// so the pages are smaller than a listing of ids.
+const OLDER_PAGE_SIZE: u32 = 50;
 
 /// The most a whole-message fetch takes: a message the export or the
 /// engine asks for raw. Graph's own limit on a message is 150 MB, which no
@@ -187,6 +191,85 @@ impl<G: GraphApi> Microsoft<G> {
             ..Listing::default()
         };
         self.listing_page(&listing, cursor).await
+    }
+
+    /// One page of the mail older than the window, outside the Trash, the
+    /// Junk and the Drafts, with plain-text bodies, for the search index.
+    pub(super) async fn older_page(
+        &self,
+        days: i64,
+        cursor: Option<&str>,
+    ) -> Result<OlderMail, BackendError> {
+        // With no window the store holds everything already.
+        let Some(before) = window_since(days) else {
+            return Ok(OlderMail::default());
+        };
+        let listing = Listing {
+            received_before: Some(before),
+            top: OLDER_PAGE_SIZE,
+            fields: Fields::Text,
+            ..Listing::default()
+        };
+        let page = match self.graph().list_messages(&listing, cursor).await {
+            Ok(page) => page,
+            Err(
+                GraphError::NotFound
+                | GraphError::SyncStateLost
+                | GraphError::Http { status: 400, .. },
+            ) if cursor.is_some() => return Err(BackendError::StateLost),
+            Err(err) => return Err(backend(err)),
+        };
+        let skipped: Vec<String> = [Role::Trash, Role::Junk, Role::Drafts]
+            .iter()
+            .filter_map(|role| self.known().roles.get(role).cloned())
+            .collect();
+        let mail = page
+            .value
+            .iter()
+            .filter(|m| {
+                m.parent_folder_id
+                    .as_ref()
+                    .is_none_or(|folder| !skipped.contains(folder))
+            })
+            .map(|m| {
+                let words = m.body.as_ref().map(|b| b.content.clone()).unwrap_or_default();
+                (self.meta_of(m), words)
+            })
+            .collect();
+        Ok(OlderMail {
+            mail,
+            next: page.next_link,
+        })
+    }
+
+    /// The plain text of each of these messages the mailbox still holds,
+    /// twenty to a `$batch`. A message gone from the server, or one Graph
+    /// refuses on its own, is left out, so one bad message never holds up
+    /// the rest. An answer that will change (the sign-in, the network,
+    /// slowing down, a server error) fails the call, to be tried again
+    /// later ([`passing`]).
+    pub(super) async fn plain_texts(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<(String, String)>, BackendError> {
+        let answers = self.graph().texts(ids).await.map_err(passing)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for (id, answer) in ids.iter().zip(answers) {
+            match answer {
+                Ok(text) => out.push((id.clone(), text)),
+                Err(
+                    err @ (GraphError::NeedsReauth
+                    | GraphError::Network(_)
+                    | GraphError::Throttled { .. }
+                    | GraphError::AccessDenied { .. }
+                    | GraphError::Http { status: 500.., .. }),
+                ) => return Err(passing(err)),
+                Err(err) => {
+                    tracing::debug!(%err, "Graph gave no text for one message");
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub(super) async fn folder_page(
@@ -382,5 +465,17 @@ impl<G: GraphApi> Microsoft<G> {
             .attachment(id, &attachment, PART_LIMIT)
             .await
             .map_err(backend)
+    }
+}
+
+/// `err` as the backend says it, with a server error (status 500 and up)
+/// read as offline, as a calendar server's is (`dav_read`), so the caller
+/// waits and asks again instead of giving up on the messages.
+fn passing(err: GraphError) -> BackendError {
+    match err {
+        GraphError::Http {
+            status, message, ..
+        } if status >= 500 => BackendError::Offline(format!("HTTP {status}: {message}")),
+        other => backend(other),
     }
 }

@@ -8,7 +8,28 @@
 use mailrs_domain::Folder;
 use mailrs_domain::translate::gettext;
 
+use crate::settings::{FavoriteMailbox, SidebarLayout};
 use crate::ui::{Mailbox, Standard};
+
+pub(crate) fn is_norvi() -> bool {
+    crate::packaging::BUILT_FOR == crate::packaging::Packaging::Norvi
+}
+
+/// Mailbox starts with its inbox under Mailboxes. A saved favorite for
+/// that same inbox is represented there too, under its ordinary name.
+pub(crate) fn favorites(layout: &SidebarLayout, norvi: bool) -> Vec<FavoriteMailbox> {
+    if norvi {
+        layout
+            .favorites
+            .iter()
+            .flatten()
+            .filter(|favorite| favorite.key != "all:inbox")
+            .cloned()
+            .collect()
+    } else {
+        layout.favorites()
+    }
+}
 
 /// A heading in the sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +111,54 @@ pub const LAYOUT: [(Section, &[Place]); 2] = [
     ),
 ];
 
+/// A group or a folder under Mailboxes, with the same key in the sidebar
+/// and its editor. VIPs and Flagged carry their indented rows with them.
+pub(crate) enum MailboxEntry<'a> {
+    Place(Place),
+    Plugin(&'a mailrs_sync::PluginMailbox),
+}
+
+impl MailboxEntry<'_> {
+    pub(crate) fn key(&self) -> String {
+        match self {
+            Self::Place(place) => place.key(),
+            Self::Plugin(folder) => format!("plugin:{}:{}", folder.plugin_id, folder.folder_id),
+        }
+    }
+
+    pub(crate) fn shown_by_default(&self, norvi: bool) -> bool {
+        match self {
+            Self::Place(Place::Unified(Standard::Inbox)) => norvi,
+            Self::Place(Place::Unified(Standard::Flagged) | Place::FollowUp) => false,
+            _ => true,
+        }
+    }
+}
+
+pub(crate) fn mailboxes<'a>(
+    layout: &SidebarLayout,
+    plugins: &'a [mailrs_sync::PluginMailbox],
+    norvi: bool,
+) -> Vec<MailboxEntry<'a>> {
+    let mut entries = [
+        Place::Unified(Standard::Inbox),
+        Place::Vips,
+        Place::Unified(Standard::Flagged),
+        Place::FollowUp,
+    ]
+    .into_iter()
+    .filter(|place| norvi || *place != Place::Vips)
+    .chain(LAYOUT[1].1.iter().copied())
+    .map(MailboxEntry::Place)
+    .chain(plugins.iter().map(MailboxEntry::Plugin))
+    .collect::<Vec<_>>();
+    entries.sort_by_key(|entry| {
+        let key = entry.key();
+        layout.mailboxes.iter().position(|saved| saved == &key)
+    });
+    entries
+}
+
 /// The Outbox row's icon: its own tray, or a warning while `stuck`
 /// messages wait there because sending them failed. The warning used to
 /// show all the time, so the sidebar wore an alert sign with nothing
@@ -101,9 +170,19 @@ pub fn outbox_icon(stuck: i64) -> &'static str {
     }
 }
 
-/// Rows that show only while they hold something: the flag colours.
-pub fn hidden_until_used(mailbox: &Mailbox) -> bool {
+/// Rows that show only while they hold something: flag colours everywhere,
+/// plus empty transient queues (Muted, Outbox, Send Later, Remind Me) in the
+/// Norvi build so Accounts sits higher without scrolling.
+pub fn hidden_until_used(mailbox: &Mailbox, norvi: bool) -> bool {
     matches!(mailbox, Mailbox::Flag(_))
+        || (norvi
+            && matches!(
+                mailbox,
+                Mailbox::Outbox
+                    | Mailbox::Scheduled
+                    | Mailbox::Reminders
+                    | Mailbox::Unified(Standard::Muted)
+            ))
 }
 
 #[cfg(test)]
@@ -184,6 +263,29 @@ mod tests {
     }
 
     #[test]
+    fn mailbox_puts_the_inbox_in_mailboxes_and_keeps_explicit_pins() {
+        let mut layout = SidebarLayout::default();
+        assert!(favorites(&layout, true).is_empty());
+        let entries = mailboxes(&layout, &[], true);
+        assert_eq!(entries[0].key(), "all:inbox");
+        assert!(entries[0].shown_by_default(true));
+        assert!(!entries[0].shown_by_default(false));
+        assert!(!entries[2].shown_by_default(true), "Flagged is opt-in");
+        assert!(!entries[3].shown_by_default(true), "Follow Up is opt-in");
+        layout.favorites = Some(layout.favorites());
+        assert!(
+            favorites(&layout, true)
+                .iter()
+                .all(|favorite| favorite.key != "all:inbox")
+        );
+        assert!(
+            favorites(&layout, true)
+                .iter()
+                .any(|favorite| favorite.key == "all:flagged")
+        );
+    }
+
+    #[test]
     fn an_empty_mailbox_keeps_its_row() {
         for mailbox in [
             Mailbox::Scheduled,
@@ -191,9 +293,29 @@ mod tests {
             Mailbox::FollowUp,
             Mailbox::Outbox,
         ] {
-            assert!(!hidden_until_used(&mailbox), "{mailbox:?}");
+            assert!(!hidden_until_used(&mailbox, false), "{mailbox:?}");
         }
-        assert!(hidden_until_used(&Mailbox::Flag(FlagColor::Blue)));
+        assert!(hidden_until_used(&Mailbox::Flag(FlagColor::Blue), false));
+    }
+
+    #[test]
+    fn norvi_hides_empty_transient_queues_until_used() {
+        for mailbox in [
+            Mailbox::Scheduled,
+            Mailbox::Reminders,
+            Mailbox::Outbox,
+            Mailbox::Unified(Standard::Muted),
+            Mailbox::Flag(FlagColor::Blue),
+        ] {
+            assert!(hidden_until_used(&mailbox, true), "{mailbox:?}");
+        }
+        for mailbox in [
+            Mailbox::Unified(Standard::Inbox),
+            Mailbox::Unified(Standard::Sent),
+            Mailbox::Unified(Standard::Drafts),
+        ] {
+            assert!(!hidden_until_used(&mailbox, true), "{mailbox:?}");
+        }
     }
 
     #[test]

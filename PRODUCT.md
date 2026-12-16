@@ -55,7 +55,7 @@ supported and checked.
 - Languages: American English source strings, British English generated from them, French, German, Greek,
   Indonesian, Italian, Japanese, Korean, Polish, Romanian, Russian, Spanish, European Portuguese, Simplified
   Chinese, Traditional Chinese (Taiwan), Turkish, Ukrainian and Vietnamese kept complete.
-- Terms are defined in `CONTEXT.md`; the code's rules are in `AGENTS.md`.
+- Terms are defined in `CONTEXT.md`; how to build, check and send changes is in `CONTRIBUTING.md`.
 
 ## Brand Commitments
 
