@@ -2381,6 +2381,9 @@ impl Dialog {
         // The band follows the page on screen.
         let shown = on(|this| this.show_band());
         self.nav.connect_visible_page_notify(move |_| shown());
+        let left_consent = on(|this| this.left_consent());
+        self.nav
+            .connect_visible_page_notify(move |_| left_consent());
         // Back from the lookup page ends the lookup: Continue works again,
         // and an answer that comes later does not push the password page
         // over the address the person went back to.
@@ -2507,15 +2510,20 @@ impl Dialog {
         }
         // A page already under the one on screen is gone back to, so the
         // stack never holds a page twice.
-        let stacked = (0..self.nav.navigation_stack().n_items())
-            .filter_map(|i| self.nav.navigation_stack().item(i))
-            .filter_map(|page| page.downcast::<adw::NavigationPage>().ok())
-            .any(|page| page.tag().as_deref() == Some(tag));
-        if stacked {
+        if self.in_stack(tag) {
             self.nav.pop_to_tag(tag);
         } else {
             self.nav.push_by_tag(tag);
         }
+    }
+
+    /// Whether page `tag` is on the stack, on screen or under it.
+    fn in_stack(&self, tag: &str) -> bool {
+        let stack = self.nav.navigation_stack();
+        (0..stack.n_items())
+            .filter_map(|i| stack.item(i))
+            .filter_map(|page| page.downcast::<adw::NavigationPage>().ok())
+            .any(|page| page.tag().as_deref() == Some(tag))
     }
 
     /// A tile: the browser for Google and Microsoft, the address page for

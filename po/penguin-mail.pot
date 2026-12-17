@@ -4214,7 +4214,7 @@ msgid ""
 msgstr ""
 
 #. Translators: Google is a name; keep it as it is.
-#: app/src/route_choice.rs:185 app/src/ui/add_account.rs:3900
+#: app/src/route_choice.rs:185 app/src/ui/add_account.rs:3908
 msgid "Use your Google project again"
 msgstr ""
 
@@ -4981,7 +4981,7 @@ msgstr ""
 msgid "Time left"
 msgstr ""
 
-#: app/src/ui/add_account.rs:920 app/src/ui/add_account.rs:3986
+#: app/src/ui/add_account.rs:920 app/src/ui/add_account.rs:3994
 msgid "Penguin Mail stops waiting after five minutes."
 msgstr ""
 
@@ -4993,8 +4993,8 @@ msgstr ""
 msgid "Copy Link"
 msgstr ""
 
-#: app/src/ui/add_account.rs:945 app/src/ui/add_account.rs:4316
-#: app/src/ui/add_account.rs:4385 app/src/ui/assistant_mcp_prefs.rs:365
+#: app/src/ui/add_account.rs:945 app/src/ui/add_account.rs:4324
+#: app/src/ui/add_account.rs:4393 app/src/ui/assistant_mcp_prefs.rs:365
 #: app/src/ui/calendar/editor.rs:369 app/src/ui/calendar/manage.rs:305
 #: app/src/ui/calendar/manage.rs:455 app/src/ui/calendar/manage.rs:506
 #: app/src/ui/calendar/scope.rs:113 app/src/ui/composer/editor.rs:346
@@ -5013,8 +5013,8 @@ msgid "Cancel"
 msgstr ""
 
 #: app/src/ui/add_account.rs:1087 app/src/ui/add_account.rs:1242
-#: app/src/ui/add_account.rs:3171 app/src/ui/add_account.rs:3261
-#: app/src/ui/add_account.rs:3718 app/src/ui/gmail_password_page.rs:128
+#: app/src/ui/add_account.rs:3179 app/src/ui/add_account.rs:3269
+#: app/src/ui/add_account.rs:3726 app/src/ui/gmail_password_page.rs:128
 #: app/src/ui/gmail_password_page.rs:133 app/src/ui/gmail_password_page.rs:262
 #: app/src/ui/window.rs:1746
 msgid "Sign In"
@@ -5051,7 +5051,7 @@ msgstr ""
 msgid "Server Settings"
 msgstr ""
 
-#: app/src/ui/add_account.rs:1180 app/src/ui/add_account.rs:3318
+#: app/src/ui/add_account.rs:1180 app/src/ui/add_account.rs:3326
 msgid "Outgoing"
 msgstr ""
 
@@ -5064,11 +5064,11 @@ msgid "Servers"
 msgstr ""
 
 #: app/src/ui/add_account.rs:1195 app/src/ui/add_account.rs:1197
-#: app/src/ui/add_account.rs:2811 app/src/ui/add_account.rs:2815
+#: app/src/ui/add_account.rs:2819 app/src/ui/add_account.rs:2823
 msgid "Use these servers"
 msgstr ""
 
-#: app/src/ui/add_account.rs:1199 app/src/ui/add_account.rs:2813
+#: app/src/ui/add_account.rs:1199 app/src/ui/add_account.rs:2821
 msgid ""
 "Penguin Mail guessed these servers. Your password goes to them only after "
 "you check the box."
@@ -5215,7 +5215,7 @@ msgstr ""
 msgid "Leave the user name empty to sign in with your address."
 msgstr ""
 
-#: app/src/ui/add_account.rs:1774 app/src/ui/add_account.rs:3631
+#: app/src/ui/add_account.rs:1774 app/src/ui/add_account.rs:3639
 msgid "Use These Settings"
 msgstr ""
 
@@ -5242,95 +5242,95 @@ msgstr ""
 msgid "Add a Calendar"
 msgstr ""
 
-#: app/src/ui/add_account.rs:2573 app/src/ui/add_account.rs:4725
+#: app/src/ui/add_account.rs:2581 app/src/ui/add_account.rs:4733
 msgid "Looking up {domain}"
 msgstr ""
 
-#: app/src/ui/add_account.rs:2842
+#: app/src/ui/add_account.rs:2850
 msgid "{domain} uses {provider}"
 msgstr ""
 
-#: app/src/ui/add_account.rs:2866
+#: app/src/ui/add_account.rs:2874
 msgid ""
 "Not your {provider} website password. Make one with mail access in "
 "{provider}'s settings and paste it here."
 msgstr ""
 
-#: app/src/ui/add_account.rs:3163 app/src/ui/add_account.rs:3256
-#: app/src/ui/add_account.rs:3776 app/src/ui/add_account.rs:4796
+#: app/src/ui/add_account.rs:3171 app/src/ui/add_account.rs:3264
+#: app/src/ui/add_account.rs:3784 app/src/ui/add_account.rs:4804
 #: app/src/ui/gmail_password_page.rs:261
 msgid "Signing In…"
 msgstr ""
 
-#: app/src/ui/add_account.rs:3337
+#: app/src/ui/add_account.rs:3345
 msgid "Could not reach {host}"
 msgstr ""
 
-#: app/src/ui/add_account.rs:3339
+#: app/src/ui/add_account.rs:3347
 msgid "Your password was not sent."
 msgstr ""
 
-#: app/src/ui/add_account.rs:3609
+#: app/src/ui/add_account.rs:3617
 msgid "Looking Up…"
 msgstr ""
 
-#: app/src/ui/add_account.rs:3717 app/src/ui/calendar/sidebar.rs:1276
+#: app/src/ui/add_account.rs:3725 app/src/ui/calendar/sidebar.rs:1276
 msgid "Sign In Again"
 msgstr ""
 
-#: app/src/ui/add_account.rs:3919 app/src/ui/own_project.rs:761
+#: app/src/ui/add_account.rs:3927 app/src/ui/own_project.rs:761
 #: app/src/ui/preferences/google_route.rs:259 app/src/ui/window.rs:2535
 msgid "Open Google Cloud"
 msgstr ""
 
-#: app/src/ui/add_account.rs:3974 app/src/ui/add_account.rs:4366
+#: app/src/ui/add_account.rs:3982 app/src/ui/add_account.rs:4374
 msgid "Sign in with {provider} in your browser"
 msgstr ""
 
-#: app/src/ui/add_account.rs:3979 app/src/ui/add_account.rs:4371
+#: app/src/ui/add_account.rs:3987 app/src/ui/add_account.rs:4379
 msgid ""
 "{provider}'s sign-in page is open in your browser. When you finish there, "
 "this window moves on."
 msgstr ""
 
-#: app/src/ui/add_account.rs:4006
+#: app/src/ui/add_account.rs:4014
 msgid ""
 "This copy of Penguin Mail was built without Microsoft sign-in. Get a release "
 "from github.com/c9dev/penguin-mail/releases."
 msgstr ""
 
-#: app/src/ui/add_account.rs:4019
+#: app/src/ui/add_account.rs:4027
 msgid ""
 "Signing in with your own Google client. Google's sign-in page is open in "
 "your browser. When you finish there, this window moves on."
 msgstr ""
 
-#: app/src/ui/add_account.rs:4251
+#: app/src/ui/add_account.rs:4259
 msgid "Link copied"
 msgstr ""
 
-#: app/src/ui/add_account.rs:4378
+#: app/src/ui/add_account.rs:4386
 msgid "Penguin Mail stops waiting after ten minutes."
 msgstr ""
 
-#: app/src/ui/add_account.rs:4401
+#: app/src/ui/add_account.rs:4409
 msgid "Canceling…"
 msgstr ""
 
-#: app/src/ui/add_account.rs:4465
+#: app/src/ui/add_account.rs:4473
 msgid "{account} is added"
 msgstr ""
 
-#: app/src/ui/add_account.rs:4485
+#: app/src/ui/add_account.rs:4493
 msgid "{account} is ready"
 msgstr ""
 
 #. Translators: the button that goes back to a step of the Google project setup.
-#: app/src/ui/add_account.rs:4643
+#: app/src/ui/add_account.rs:4651
 msgid "Go to Step {number}"
 msgstr ""
 
-#: app/src/ui/add_account.rs:4799
+#: app/src/ui/add_account.rs:4807
 msgid ""
 "This server cannot tell its messages apart, so Penguin Mail cannot download "
 "from it safely."
