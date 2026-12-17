@@ -429,7 +429,10 @@ async fn held_on_imap(
 /// refreshes with: an account on an app password whose token its own
 /// project issued asks that project again, so the project stays in the
 /// keyring. Any other, and one whose project is no longer on this
-/// computer, asks the built-in client.
+/// computer, asks the built-in client. A build without the built-in
+/// client asks the person's own project instead: the one the environment
+/// names, else the one the setup made, which is where Grant Access leads
+/// such an account.
 /// The own client a calendar consent for `id`, which signs in as
 /// `sign_in`, goes through, or `None` for the built-in client. An account
 /// on Online Accounts that came from its own project keeps the project
@@ -449,11 +452,16 @@ async fn consent_own(
 }
 
 /// Whether [`calendar_consent`] for `account` goes through the built-in
-/// client, so Google shows the built-in client's consent screen.
+/// client, so Google shows the built-in client's consent screen. A build
+/// without one never does: its consent goes through the person's own
+/// project.
 pub async fn consent_through_built_in(
     connector: &Connector,
     account: &Account,
 ) -> Result<bool, SyncError> {
+    if connector.clients.google.is_none() {
+        return Ok(false);
+    }
     let id = account.id;
     let sign_in = connector
         .db
@@ -488,9 +496,16 @@ pub async fn calendar_consent(
     if provider != Provider::Gmail || sign_in.route() != MailRoute::Imap {
         return Err(BrowserSignInError::NeedsRoute);
     }
-    let own = consent_own(config, secrets, id, &sign_in).await?;
+    let own = match consent_own(config, secrets, id, &sign_in).await? {
+        Some(own) => Some(ClientChoice::own(&own, ClientSource::Kept)),
+        // A build without the built-in client brings the calendar through
+        // the person's own project: the environment's, else the setup's.
+        // With neither, no page opens.
+        None if clients.google.is_none() => Some(google_sign_in(clients, None)?),
+        None => None,
+    };
     let (oauth, client) = match &own {
-        Some(own) => (own.oauth(), SignInClient::Own),
+        Some(choice) => (choice.oauth.clone(), SignInClient::Own),
         None => (
             clients
                 .google
@@ -518,7 +533,13 @@ pub async fn calendar_consent(
         granted: granted.as_deref(),
         asked: &asked,
     };
-    Ok(google_signed_in_as(db, secrets, token, now_millis(), kept, own.as_ref()).await?)
+    let kept_own = own.as_ref().and_then(|choice| choice.own.as_ref());
+    let signed = google_signed_in_as(db, secrets, token, now_millis(), kept, kept_own).await?;
+    // A project the setup made serves the next Google account too.
+    if let Some(choice) = &own {
+        keep_chosen_project(secrets, choice).await;
+    }
+    Ok(signed)
 }
 
 async fn with_microsoft(

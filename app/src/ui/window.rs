@@ -2516,8 +2516,21 @@ impl MainWindow {
         }
     }
 
-    /// Offers `account` its Google calendar and contacts.
+    /// Offers `account` its Google calendar and contacts. A copy with no
+    /// Google client of its own, nor one the environment names, brings them
+    /// through a project of the person's own, as signing in again does.
     fn connect_calendar(self: &Rc<Self>, account: Account) {
+        let own_account = self
+            .app
+            .upgrade()
+            .and_then(|app| app.google_sign_in(account.id))
+            .is_some_and(|sign_in| sign_in.client() == SignInClient::Own);
+        if !self.core.demo && !self.core.built_with_sign_in(Browser::Google, own_account) {
+            return self.present_add_account(Opening::OwnProject {
+                start: OwnStart::Resume,
+                address: Some(account.email),
+            });
+        }
         self.present_add_account(Opening::Consent(account));
     }
 

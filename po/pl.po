@@ -4390,8 +4390,8 @@ msgstr "To konto nie jest połączone."
 msgid "Could not save: {reason}"
 msgstr "Nie udało się zapisać: {reason}"
 
-#: app/src/protection/draft.rs:212 app/src/ui/window.rs:3321
-#: app/src/ui/window.rs:3344
+#: app/src/protection/draft.rs:212 app/src/ui/window.rs:3334
+#: app/src/ui/window.rs:3357
 msgid "Could not open the draft: {reason}"
 msgstr "Nie udało się otworzyć szkicu: {reason}"
 
@@ -4605,12 +4605,12 @@ msgid "Deleted by {who} without being read"
 msgstr "Usunięto przez {who} bez przeczytania"
 
 #. Translators: Gmail and Penguin Mail are names; keep them as they are.
-#: app/src/route_choice.rs:86
+#: app/src/route_choice.rs:93
 msgid "Choose how Penguin Mail signs in to Gmail"
 msgstr "Wybierz, jak Penguin Mail loguje się do Gmail"
 
 #. Translators: Gmail and Google are names; keep them as they are.
-#: app/src/route_choice.rs:112
+#: app/src/route_choice.rs:119
 msgid ""
 "Want every Gmail feature? Your own Google project gives you all of them, "
 "free."
@@ -4618,54 +4618,62 @@ msgstr ""
 "Chcesz mieć wszystkie funkcje Gmail? Własny projekt Google daje Ci je "
 "wszystkie, za darmo."
 
-#: app/src/route_choice.rs:130 app/src/ui/goa_page.rs:289
+#: app/src/route_choice.rs:137 app/src/ui/goa_page.rs:289
 msgid "Use the Google account on this computer"
 msgstr "Użyj konta Google z tego komputera"
 
-#: app/src/route_choice.rs:132 app/src/ui/goa_page.rs:81
+#: app/src/route_choice.rs:139 app/src/ui/goa_page.rs:81
 #: app/src/ui/goa_page.rs:335 app/src/ui/goa_page.rs:351
 #: app/src/ui/goa_page.rs:362 app/src/ui/goa_page.rs:387
 msgid "Add your Google account to this computer"
 msgstr "Dodaj swoje konto Google do tego komputera"
 
-#: app/src/route_choice.rs:135
+#: app/src/route_choice.rs:142
 msgid "Already signed in on this computer"
 msgstr "Już zalogowano na tym komputerze"
 
-#: app/src/route_choice.rs:137 app/src/route_choice.rs:149
+#. Translators: Google is a name; keep it as it is.
+#: app/src/route_choice.rs:154
+msgid "Use a password from Google"
+msgstr "Użyj hasła od Google"
+
+#: app/src/route_choice.rs:158
+msgid "Quickest. About 2 minutes"
+msgstr "Najszybciej. Około 2 minut"
+
+#: app/src/route_choice.rs:169
 msgid "Quick. Mail, calendar and contacts."
 msgstr "Szybko. Poczta, kalendarz i kontakty."
 
 #. Translators: Google is a name; keep it as it is.
-#: app/src/route_choice.rs:147
-msgid "Use a password from Google"
-msgstr "Użyj hasła od Google"
-
-#: app/src/route_choice.rs:151
-msgid "Quickest. About 2 minutes"
-msgstr "Najszybciej. Około 2 minut"
+#: app/src/route_choice.rs:172
+#, fuzzy
+#| msgid "Quick. Mail, calendar and contacts."
+msgid ""
+"Quick. Mail only; the calendar and contacts need your own Google project."
+msgstr "Szybko. Poczta, kalendarz i kontakty."
 
 #. Translators: Google is a name; keep it as it is.
-#: app/src/route_choice.rs:161 app/src/ui/add_account.rs:3879
+#: app/src/route_choice.rs:180 app/src/ui/add_account.rs:3879
 msgid "Use your Google project again"
 msgstr "Użyj ponownie swojego projektu Google"
 
 #. Translators: Gmail is a name; keep it as it is.
-#: app/src/route_choice.rs:163
+#: app/src/route_choice.rs:182
 msgid "Every Gmail feature, with the project you set up before."
 msgstr "Każda funkcja Gmaila, z projektem skonfigurowanym wcześniej."
 
-#: app/src/route_choice.rs:172
+#: app/src/route_choice.rs:191
 msgid "Set up a different project"
 msgstr "Skonfiguruj inny projekt"
 
 #. Translators: Google is a name; keep it as it is.
-#: app/src/route_choice.rs:175 app/src/ui/window.rs:3674
+#: app/src/route_choice.rs:194 app/src/ui/window.rs:3687
 msgid "Set up your own Google project"
 msgstr "Skonfiguruj własny projekt Google"
 
 #. Translators: Gmail is a name; keep it as it is.
-#: app/src/route_choice.rs:178
+#: app/src/route_choice.rs:197
 msgid "Every Gmail feature, on any computer. About 10 minutes, once."
 msgstr ""
 "Wszystkie funkcje Gmail, na każdym komputerze. Około 10 minut, jednorazowo."
@@ -4834,8 +4842,8 @@ msgstr "API Anthropic"
 msgid "Claude Subscription"
 msgstr "Subskrypcja Claude"
 
-#: app/src/settings/mod.rs:328 app/src/ui/window.rs:4083
-#: app/src/ui/window.rs:4171
+#: app/src/settings/mod.rs:328 app/src/ui/window.rs:4096
+#: app/src/ui/window.rs:4184
 msgid "Assistant"
 msgstr "Asystent"
 
@@ -5261,7 +5269,7 @@ msgstr "Otwórz Penguin Mail"
 msgid "New Message"
 msgstr "Nowa wiadomość"
 
-#: app/src/tray.rs:250 app/src/ui/sidebar.rs:2657 app/src/ui/window.rs:4089
+#: app/src/tray.rs:250 app/src/ui/sidebar.rs:2657 app/src/ui/window.rs:4102
 msgid "Check for Mail"
 msgstr "Sprawdź pocztę"
 
@@ -5279,7 +5287,7 @@ msgstr "Co nowego w wersji {version}"
 msgid "Check for Updates"
 msgstr "Sprawdź aktualizacje"
 
-#: app/src/tray.rs:266 app/src/ui/window.rs:4110
+#: app/src/tray.rs:266 app/src/ui/window.rs:4123
 #: app/src/ui/window/shortcuts.rs:654
 msgid "Quit"
 msgstr "Zakończ"
@@ -5301,7 +5309,7 @@ msgstr "Co nowego"
 msgid "Website"
 msgstr "Witryna"
 
-#: app/src/ui/about.rs:179 app/src/ui/window.rs:4109
+#: app/src/ui/about.rs:179 app/src/ui/window.rs:4122
 msgid "Donate"
 msgstr "Wesprzyj projekt"
 
@@ -5309,7 +5317,7 @@ msgstr "Wesprzyj projekt"
 msgid "License"
 msgstr "Licencja"
 
-#: app/src/ui/about.rs:203 app/src/ui/window.rs:4108
+#: app/src/ui/about.rs:203 app/src/ui/window.rs:4121
 msgid "About Penguin Mail"
 msgstr "O programie Penguin Mail"
 
@@ -5748,7 +5756,7 @@ msgid "Sign In Again"
 msgstr "Zaloguj się ponownie"
 
 #: app/src/ui/add_account.rs:3898 app/src/ui/own_project.rs:761
-#: app/src/ui/preferences/google_route.rs:259 app/src/ui/window.rs:2531
+#: app/src/ui/preferences/google_route.rs:259 app/src/ui/window.rs:2544
 msgid "Open Google Cloud"
 msgstr "Otwórz Google Cloud"
 
@@ -5813,7 +5821,7 @@ msgstr ""
 "Ten serwer nie potrafi rozróżniać wiadomości, więc Penguin Mail nie może ich "
 "bezpiecznie pobierać."
 
-#: app/src/ui/add_account/routes.rs:349
+#: app/src/ui/add_account/routes.rs:352
 msgid "Filters, aliases and the automatic reply aren't available this way."
 msgstr "Filtry, aliasy i automatyczna odpowiedź nie są dostępne w ten sposób."
 
@@ -5838,13 +5846,13 @@ msgstr "Napisz szkic odpowiedzi w otwartej rozmowie"
 msgid "Choose a Model"
 msgstr "Wybierz model"
 
-#: app/src/ui/assistant.rs:127 app/src/ui/window.rs:4218
-#: app/src/ui/window.rs:4219
+#: app/src/ui/assistant.rs:127 app/src/ui/window.rs:4231
+#: app/src/ui/window.rs:4232
 msgid "Detach"
 msgstr "Odłącz"
 
 #: app/src/ui/assistant.rs:128 app/src/ui/key_import.rs:213
-#: app/src/ui/key_import.rs:217 app/src/ui/window.rs:4920
+#: app/src/ui/key_import.rs:217 app/src/ui/window.rs:4933
 msgid "Close"
 msgstr "Zamknij"
 
@@ -6070,7 +6078,7 @@ msgstr "Edytuj {server}"
 
 #: app/src/ui/assistant_mcp_prefs.rs:137 app/src/ui/calendar/editor.rs:2116
 #: app/src/ui/composer/mod.rs:2267 app/src/ui/composer/recipients.rs:326
-#: app/src/ui/sender_prefs.rs:215 app/src/ui/window.rs:3830
+#: app/src/ui/sender_prefs.rs:215 app/src/ui/window.rs:3843
 msgid "Remove"
 msgstr "Usuń"
 
@@ -9331,7 +9339,7 @@ msgid "Export…"
 msgstr "Eksportuj…"
 
 #: app/src/ui/conversation.rs:279 app/src/ui/conversation.rs:667
-#: app/src/ui/window.rs:4099
+#: app/src/ui/window.rs:4112
 msgid "Customize Toolbar…"
 msgstr "Dostosuj pasek narzędzi…"
 
@@ -9887,7 +9895,7 @@ msgstr ""
 msgid "Allow Hide My Email"
 msgstr "Zezwól na Ukryj mój e-mail"
 
-#: app/src/ui/hide_my_email.rs:652 app/src/ui/window.rs:4312
+#: app/src/ui/hide_my_email.rs:652 app/src/ui/window.rs:4325
 msgid "Add an account first"
 msgstr "Najpierw dodaj konto"
 
@@ -11343,7 +11351,7 @@ msgstr "Przenieś konto {account} w dół"
 #: app/src/ui/preferences/dialog.rs:27 app/src/ui/preferences/dialog.rs:33
 #: app/src/ui/preferences/dialog.rs:82 app/src/ui/preferences/dialog.rs:83
 #: app/src/ui/preferences/dialog.rs:353 app/src/ui/preferences/dialog.rs:355
-#: app/src/ui/window.rs:4106 app/src/ui/window/shortcuts.rs:626
+#: app/src/ui/window.rs:4119 app/src/ui/window/shortcuts.rs:626
 msgid "Preferences"
 msgstr "Preferencje"
 
@@ -11914,7 +11922,7 @@ msgstr "Automatyczna odpowiedź…"
 msgid "Rules…"
 msgstr "Reguły…"
 
-#: app/src/ui/sidebar.rs:2564 app/src/ui/window.rs:4092
+#: app/src/ui/sidebar.rs:2564 app/src/ui/window.rs:4105
 msgid "Hide My Email…"
 msgstr "Ukryj mój e-mail…"
 
@@ -12581,7 +12589,7 @@ msgstr "Nie udało się wczytać poczty: {reason}"
 msgid "Added {account}. Downloading mail…"
 msgstr "Dodano {account}. Pobieranie poczty…"
 
-#: app/src/ui/window.rs:376 app/src/ui/window.rs:3436
+#: app/src/ui/window.rs:376 app/src/ui/window.rs:3449
 msgid "{account} is signed in again."
 msgstr "Ponownie zalogowano na konto {account}."
 
@@ -12744,57 +12752,57 @@ msgstr "Nie udało się odczytać kont: {reason}"
 msgid "Could not delete the mail: {reason}"
 msgstr "Nie udało się usunąć poczty: {reason}"
 
-#: app/src/ui/window.rs:2529
+#: app/src/ui/window.rs:2542
 msgid "Turn On the {service}"
 msgstr "Włącz {service}"
 
-#: app/src/ui/window.rs:2762 app/src/ui/window.rs:2765
+#: app/src/ui/window.rs:2775 app/src/ui/window.rs:2778
 msgid "Move to Inbox"
 msgstr "Przenieś do skrzynki odbiorczej"
 
-#: app/src/ui/window.rs:2935 app/src/ui/window.rs:2940
+#: app/src/ui/window.rs:2948 app/src/ui/window.rs:2953
 #, fuzzy
 #| msgid "Search models"
 msgid "Search all folders"
 msgstr "Szukaj modeli"
 
-#: app/src/ui/window.rs:3009
+#: app/src/ui/window.rs:3022
 msgid "Select mail from one account to tag it."
 msgstr "Wybierz pocztę z jednego konta, aby nadać znaczniki."
 
-#: app/src/ui/window.rs:3021
+#: app/src/ui/window.rs:3034
 msgid "This account has no tags yet. Make one in Outlook."
 msgstr "To konto nie ma jeszcze znaczników. Utwórz znacznik w Outlooku."
 
-#: app/src/ui/window.rs:3114
+#: app/src/ui/window.rs:3127
 msgid "Add an account to reply or forward"
 msgstr "Dodaj konto, aby odpowiadać lub przekazywać dalej"
 
-#: app/src/ui/window.rs:3219
+#: app/src/ui/window.rs:3232
 msgid "Could not include {file}: {reason}"
 msgstr "Nie udało się dołączyć {file}: {reason}"
 
-#: app/src/ui/window.rs:3300
+#: app/src/ui/window.rs:3313
 msgid "The server had already sent this message."
 msgstr "Serwer już wysłał tę wiadomość."
 
-#: app/src/ui/window.rs:3305
+#: app/src/ui/window.rs:3318
 msgid "This message was canceled in another app and is no longer in Drafts."
 msgstr "Tę wiadomość anulowano w innej aplikacji i nie ma jej już w Szkicach."
 
-#: app/src/ui/window.rs:3621
+#: app/src/ui/window.rs:3634
 msgid "Continue in your browser"
 msgstr "Kontynuuj w przeglądarce"
 
-#: app/src/ui/window.rs:3671
+#: app/src/ui/window.rs:3684
 msgid "This copy of Penguin Mail was built without Google sign-in."
 msgstr "Ta kopia Penguin Mail nie obsługuje logowania Google."
 
-#: app/src/ui/window.rs:3693
+#: app/src/ui/window.rs:3706
 msgid "Get a Release"
 msgstr "Pobierz wydanie"
 
-#: app/src/ui/window.rs:3816
+#: app/src/ui/window.rs:3829
 msgid ""
 "Could not check for messages the server holds to send later, so {account} "
 "stays: {reason}"
@@ -12802,86 +12810,86 @@ msgstr ""
 "Nie udało się sprawdzić wiadomości oczekujących na serwerze na późniejsze "
 "wysłanie, więc konto {account} pozostaje: {reason}"
 
-#: app/src/ui/window.rs:3827
+#: app/src/ui/window.rs:3840
 msgid "Remove {account}?"
 msgstr "Usunąć konto {account}?"
 
-#: app/src/ui/window.rs:3846
+#: app/src/ui/window.rs:3859
 msgid "Remove Anyway"
 msgstr "Usuń mimo to"
 
-#: app/src/ui/window.rs:3859
+#: app/src/ui/window.rs:3872
 msgid "Removed {account}"
 msgstr "Usunięto konto {account}"
 
-#: app/src/ui/window.rs:3861
+#: app/src/ui/window.rs:3874
 msgid "Could not remove {account}: {reason}"
 msgstr "Nie udało się usunąć konta {account}: {reason}"
 
-#: app/src/ui/window.rs:4070
+#: app/src/ui/window.rs:4083
 msgid "Refresh"
 msgstr "Odśwież"
 
-#: app/src/ui/window.rs:4074
+#: app/src/ui/window.rs:4087
 msgid "Show Declined Events"
 msgstr "Pokaż odrzucone wydarzenia"
 
-#: app/src/ui/window.rs:4090
+#: app/src/ui/window.rs:4103
 msgid "Add Account…"
 msgstr "Dodaj konto…"
 
-#: app/src/ui/window.rs:4091
+#: app/src/ui/window.rs:4104
 msgid "New Smart Mailbox…"
 msgstr "Nowa inteligentna skrzynka…"
 
-#: app/src/ui/window.rs:4103
+#: app/src/ui/window.rs:4116
 #, fuzzy
 #| msgid "Customize Toolbar…"
 msgid "Customize Mailboxes…"
 msgstr "Dostosuj pasek narzędzi…"
 
-#: app/src/ui/window.rs:4107 app/src/ui/window/shortcuts.rs:827
+#: app/src/ui/window.rs:4120 app/src/ui/window/shortcuts.rs:827
 msgid "Keyboard Shortcuts"
 msgstr "Skróty klawiszowe"
 
-#: app/src/ui/window.rs:4116 app/src/ui/window.rs:4118
+#: app/src/ui/window.rs:4129 app/src/ui/window.rs:4131
 msgid "Main Menu"
 msgstr "Menu główne"
 
-#: app/src/ui/window.rs:4183 app/src/ui/window.rs:4184
+#: app/src/ui/window.rs:4196 app/src/ui/window.rs:4197
 msgid "Dock"
 msgstr "Zadokuj"
 
-#: app/src/ui/window.rs:4313
+#: app/src/ui/window.rs:4326
 msgid "Add a mail account first"
 msgstr "Najpierw dodaj konto pocztowe"
 
 #. Translators: {account} is an email address.
-#: app/src/ui/window.rs:4564
+#: app/src/ui/window.rs:4577
 msgid "The calendar and contacts of {account} are connected."
 msgstr "Kalendarz i kontakty konta {account} są połączone."
 
-#: app/src/ui/window.rs:4680
+#: app/src/ui/window.rs:4693
 msgid "Open a message from the person first"
 msgstr "Najpierw otwórz wiadomość od tej osoby"
 
-#: app/src/ui/window.rs:4803
+#: app/src/ui/window.rs:4816
 msgid "Penguin Mail shows the new language after a restart"
 msgstr "Penguin Mail pokaże nowy język po ponownym uruchomieniu"
 
-#: app/src/ui/window.rs:4805 app/src/update/mod.rs:130
+#: app/src/ui/window.rs:4818 app/src/update/mod.rs:130
 msgid "Restart"
 msgstr "Uruchom ponownie"
 
-#: app/src/ui/window.rs:4869
+#: app/src/ui/window.rs:4882
 msgid "Show Rules"
 msgstr "Pokaż reguły"
 
-#: app/src/ui/window.rs:4895
+#: app/src/ui/window.rs:4908
 msgid "Messages That Will Not Download"
 msgstr "Wiadomości, których nie można pobrać"
 
-#: app/src/ui/window.rs:4897
+#: app/src/ui/window.rs:4910
 msgid ""
 "Penguin Mail could not download these from {address}'s server. It tries "
 "again at each check, except for a message too large to download."

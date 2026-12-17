@@ -14,7 +14,8 @@ impl Dialog {
         self.goa_after_address.set(false);
         let platform = Platform::this();
         if platform != Platform::Linux {
-            return self.show_routes(platform, ready_now(Goa::Absent), expected);
+            let ready = ready_now(Goa::Absent, self.brings_calendar());
+            return self.show_routes(platform, ready, expected);
         }
         if !self.running.begin() {
             return;
@@ -25,7 +26,8 @@ impl Dialog {
             this.running.end();
             this.update_buttons();
             let goa = route_choice::goa_state(&list, expected.as_deref());
-            this.show_routes(platform, ready_now(goa), expected);
+            let ready = ready_now(goa, this.brings_calendar());
+            this.show_routes(platform, ready, expected);
         });
     }
 
@@ -76,7 +78,8 @@ impl Dialog {
             this.saved.replace(Some(own));
             let expected = this.route_expected.borrow().clone();
             let platform = Platform::this();
-            this.routes_for(platform, ready_now(this.routes_goa.get()), expected);
+            let ready = ready_now(this.routes_goa.get(), this.brings_calendar());
+            this.routes_for(platform, ready, expected);
         });
     }
 
@@ -225,7 +228,7 @@ impl Dialog {
             let saved = this.saved.borrow().is_some();
             let ready = Ready {
                 saved_project: saved,
-                ..ready_now(goa)
+                ..ready_now(goa, this.brings_calendar())
             };
             let weak = Rc::downgrade(&this);
             this.routes.show(&other_ways(ready), None, move |route| {
@@ -411,7 +414,9 @@ impl Dialog {
     }
 
     /// A Gmail account works: the window hears of it, and the page that
-    /// offers its calendar and contacts follows.
+    /// offers its calendar and contacts follows. A copy that cannot bring
+    /// them itself says what is missing on the last page instead, whose
+    /// Grant Access leads to the person's own project.
     pub(super) fn gmail_signed_in(self: &Rc<Self>, account: Account, ticket: add_account::Ticket) {
         if self.again.is_some() {
             return self.finish(Done::SignedInAgain(account));
@@ -422,6 +427,13 @@ impl Dialog {
         });
         if !self.asking.wants(ticket) {
             return;
+        }
+        if !self.brings_calendar() {
+            self.typed.replace(Address::parse(&account.email));
+            let missing = crate::permission::withheld_permissions(crate::offered::withheld_for(
+                self.core.account(account.id).as_ref().map(|s| s.services()),
+            ));
+            return self.show_added(&account, Some(post::stamp_for("Google")), Some(&missing));
         }
         self.fit_consent_note(&account);
         self.consenting.replace(Some(account));
@@ -450,6 +462,14 @@ impl Dialog {
                 GmailAction::TryAgain => this.sign_in_gmail(),
             }
         });
+    }
+
+    /// Whether this copy brings a Gmail account's calendar and contacts
+    /// through Google's consent alone: its own client, or one the
+    /// environment names. Without either they come through a project of
+    /// the person's own. The demo has its own.
+    pub(super) fn brings_calendar(&self) -> bool {
+        self.core.demo || self.core.built_with_sign_in(Browser::Google, false)
     }
 
     /// Fits the consent page's note to `account`: hidden until the store

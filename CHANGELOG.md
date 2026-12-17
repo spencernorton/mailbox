@@ -4,6 +4,12 @@ Each release of Mailbox, newest first, and before it the releases of
 Penguin Mail it carries on from. GitHub shows the same text on the
 [releases page](https://github.com/spencernorton/mailbox/releases).
 
+## Unreleased
+
+### Fixed
+
+- A Gmail account added through Online Accounts or an app password no longer ends at a Google sign-in that cannot work. Mailbox has no Google sign-in of its own, so it brings such an account's calendar and contacts through your own Google project, and Add Account now says the quick ways bring mail only.
+
 ## 1.1.0 — 2026-12-16
 
 The first release of Mailbox, NorviTech's build of Penguin Mail 1.0.12.

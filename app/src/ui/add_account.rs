@@ -4914,9 +4914,9 @@ fn preview(this: &Rc<Dialog>, stage: &str) {
         "routes" | "routes-mac" => {
             // Every row is ready, so the screenshots show them all.
             if stage == "routes" {
-                this.show_routes(Platform::Linux, ready_now(Goa::Holds), None);
+                this.show_routes(Platform::Linux, ready_now(Goa::Holds, true), None);
             } else {
-                this.show_routes(Platform::MacOs, ready_now(Goa::Absent), None);
+                this.show_routes(Platform::MacOs, ready_now(Goa::Absent, true), None);
             }
         }
         stage if stage.starts_with("gmail-password") => {
