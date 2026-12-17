@@ -70,6 +70,59 @@ pub const NORVI_BRAND: mailrs_domain::brand::Brand = mailrs_domain::brand::Brand
     forms: include_str!("../data/norvi/name-forms.tsv"),
 };
 
+/// Where a build's own links lead: who makes it, its source, its site,
+/// its donations, and the guides its help buttons open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Links {
+    /// Who makes this build, as the About window names them.
+    pub developer: &'static str,
+    pub developer_site: &'static str,
+    /// The source repository, which holds the changelog, the issues, the
+    /// licence and the releases.
+    pub repository: &'static str,
+    /// The product's own page.
+    pub website: &'static str,
+    pub donate: &'static str,
+    /// The setup guide, whose sections help links open by their anchors.
+    pub setup_guide: &'static str,
+    /// The help for the setup of a Google project of the person's own,
+    /// whose six steps are at `#step-1` to `#step-6`.
+    pub own_project_help: &'static str,
+    /// The name the assistant's web requests give before the version.
+    pub agent: &'static str,
+}
+
+/// Penguin Mail's links, for every build but Mailbox.
+pub const PENGUIN_MAIL_LINKS: Links = Links {
+    developer: "Pivotd",
+    developer_site: "https://pivotd.com",
+    repository: "https://github.com/c9dev/penguin-mail",
+    website: "https://github.com/c9dev/penguin-mail",
+    donate: "https://github.com/sponsors/g0shed",
+    setup_guide: "https://github.com/c9dev/penguin-mail/blob/main/docs/setup.md",
+    own_project_help: "https://penguin-mail.com/help/gmail-own-project",
+    agent: "PenguinMail",
+};
+
+/// Mailbox's links: NorviTech's site and the Mailbox repository.
+pub const MAILBOX_LINKS: Links = Links {
+    developer: "NorviTech",
+    developer_site: "https://norvitech.com",
+    repository: "https://github.com/spencernorton/mailbox",
+    website: "https://norvitech.com/mailbox/",
+    donate: "https://buy.stripe.com/8x26oH2U44f65TRe574wM04",
+    setup_guide: "https://github.com/spencernorton/mailbox/blob/main/docs/setup.md",
+    own_project_help: "https://github.com/spencernorton/mailbox/blob/main/docs/gmail-own-project.md",
+    agent: "Mailbox",
+};
+
+/// This build's links.
+pub const LINKS: Links = if cfg!(feature = "packaging-norvi") {
+    MAILBOX_LINKS
+} else {
+    PENGUIN_MAIL_LINKS
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Packaging {
     /// The Ubuntu .deb, the tarball, or `scripts/install.sh`.
@@ -188,6 +241,69 @@ impl UpdatedBy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_uses_its_own_links() {
+        let expected = if cfg!(feature = "packaging-norvi") {
+            MAILBOX_LINKS
+        } else {
+            PENGUIN_MAIL_LINKS
+        };
+        assert_eq!(LINKS, expected);
+    }
+
+    /// Mailbox sends its people to its own project and to NorviTech, never
+    /// to Penguin Mail's issues, donations or help.
+    #[test]
+    fn mailbox_links_lead_to_mailbox() {
+        let Links {
+            developer,
+            developer_site,
+            repository,
+            website,
+            donate,
+            setup_guide,
+            own_project_help,
+            agent,
+        } = MAILBOX_LINKS;
+        assert_eq!((developer, agent), ("NorviTech", "Mailbox"));
+        for link in [
+            developer_site,
+            repository,
+            website,
+            donate,
+            setup_guide,
+            own_project_help,
+        ] {
+            assert!(link.starts_with("https://"), "{link}");
+            for upstream in ["c9dev", "penguin-mail", "pivotd", "g0shed"] {
+                assert!(!link.contains(upstream), "{link} names {upstream}");
+            }
+        }
+        for guide in [setup_guide, own_project_help] {
+            assert!(
+                guide.starts_with(&format!("{repository}/blob/main/docs/")),
+                "{guide}"
+            );
+            assert!(
+                !guide.contains('#'),
+                "help links add their own anchor: {guide}"
+            );
+        }
+    }
+
+    #[test]
+    fn penguin_mail_keeps_its_links() {
+        assert_eq!(
+            PENGUIN_MAIL_LINKS.repository,
+            "https://github.com/c9dev/penguin-mail"
+        );
+        assert_eq!(
+            PENGUIN_MAIL_LINKS.own_project_help,
+            "https://penguin-mail.com/help/gmail-own-project"
+        );
+        assert_eq!(PENGUIN_MAIL_LINKS.agent, "PenguinMail");
+    }
 
     #[cfg(feature = "packaging-norvi")]
     #[test]

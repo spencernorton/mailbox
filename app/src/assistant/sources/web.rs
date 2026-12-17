@@ -222,11 +222,19 @@ fn builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .timeout(TIMEOUT)
         .connect_timeout(Duration::from_secs(10))
-        .user_agent(concat!(
-            "PenguinMail/",
-            env!("CARGO_PKG_VERSION"),
-            " (+https://github.com/c9dev/penguin-mail)"
-        ))
+        .user_agent(agent())
+}
+
+/// What the assistant's web requests call themselves: the build's name,
+/// its version and its repository.
+fn agent() -> String {
+    let links = crate::packaging::LINKS;
+    format!(
+        "{}/{} (+{})",
+        links.agent,
+        env!("CARGO_PKG_VERSION"),
+        links.repository
+    )
 }
 
 /// Looks a host name up and gives back its addresses.

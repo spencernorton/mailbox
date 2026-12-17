@@ -880,7 +880,7 @@ fn failure_given(err: &anyhow::Error, proposal: &Proposal, plug: Plug) -> Failur
                 failure.line = format!("{} {}", failure.line, failure.body);
                 failure.links.push(Link {
                     label: gettext("Set Up Proton Mail Bridge"),
-                    url: "https://github.com/c9dev/penguin-mail/blob/main/docs/setup.md#proton-mail-bridge".into(),
+                    url: format!("{}#proton-mail-bridge", crate::packaging::LINKS.setup_guide),
                 });
             }
             failure

@@ -10,8 +10,8 @@ use mailrs_sync::sign_in::{BrowserSignInError, ClientSource};
 
 use crate::core::BrowserTimedOut;
 
-/// The instructions with screenshots, on the website.
-pub const HELP: &str = "https://penguin-mail.com/help/gmail-own-project";
+/// The instructions for the six steps, on the build's own site.
+pub const HELP: &str = crate::packaging::LINKS.own_project_help;
 
 /// Google Cloud's page of the project's keys, for a project whose id is
 /// not known.

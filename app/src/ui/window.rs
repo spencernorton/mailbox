@@ -382,8 +382,10 @@ fn signed_in_toast(browser: Browser, account: &Account) -> String {
     }
 }
 
-/// Where release builds, which carry the Google client, are published.
-const RELEASES: &str = "https://github.com/c9dev/penguin-mail/releases";
+/// Where release builds, which carry the sign-in clients, are published.
+fn releases() -> String {
+    format!("{}/releases", crate::packaging::LINKS.repository)
+}
 
 /// A toast's title as Pango markup. A toast reads its title as markup, so
 /// a label called "R&D" would otherwise show nothing at all.
@@ -3712,7 +3714,11 @@ impl MainWindow {
             .build();
         let window = self.window.clone();
         toast.connect_button_clicked(move |_| {
-            gtk::UriLauncher::new(RELEASES).launch(Some(&window), gio::Cancellable::NONE, |_| {});
+            gtk::UriLauncher::new(&releases()).launch(
+                Some(&window),
+                gio::Cancellable::NONE,
+                |_| {},
+            );
         });
         self.toasts.add_toast(toast);
     }
