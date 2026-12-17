@@ -4708,7 +4708,7 @@ msgid ""
 msgstr "Schnell. E-Mail, Kalender und Kontakte."
 
 #. Translators: Google is a name; keep it as it is.
-#: app/src/route_choice.rs:185 app/src/ui/add_account.rs:3882
+#: app/src/route_choice.rs:185 app/src/ui/add_account.rs:3889
 msgid "Use your Google project again"
 msgstr "Ihr Google-Projekt wieder verwenden"
 
@@ -5447,7 +5447,7 @@ msgstr "Servereinstellungen manuell eingeben"
 msgid "Add a calendar without mail"
 msgstr "Kalender ohne E-Mail hinzufügen"
 
-#: app/src/ui/add_account.rs:688 app/src/ui/add_account.rs:2051
+#: app/src/ui/add_account.rs:688 app/src/ui/add_account.rs:2055
 msgid "Add Account"
 msgstr "Konto hinzufügen"
 
@@ -5506,7 +5506,7 @@ msgstr "Im Browser anmelden"
 msgid "Time left"
 msgstr "Verbleibende Zeit"
 
-#: app/src/ui/add_account.rs:920 app/src/ui/add_account.rs:3967
+#: app/src/ui/add_account.rs:920 app/src/ui/add_account.rs:3975
 msgid "Penguin Mail stops waiting after five minutes."
 msgstr "Penguin Mail hört nach fünf Minuten auf zu warten."
 
@@ -5518,8 +5518,8 @@ msgstr "Seite erneut öffnen"
 msgid "Copy Link"
 msgstr "Link kopieren"
 
-#: app/src/ui/add_account.rs:945 app/src/ui/add_account.rs:4296
-#: app/src/ui/add_account.rs:4365 app/src/ui/assistant_mcp_prefs.rs:365
+#: app/src/ui/add_account.rs:945 app/src/ui/add_account.rs:4305
+#: app/src/ui/add_account.rs:4374 app/src/ui/assistant_mcp_prefs.rs:365
 #: app/src/ui/calendar/editor.rs:369 app/src/ui/calendar/manage.rs:305
 #: app/src/ui/calendar/manage.rs:455 app/src/ui/calendar/manage.rs:506
 #: app/src/ui/calendar/scope.rs:113 app/src/ui/composer/editor.rs:346
@@ -5538,8 +5538,8 @@ msgid "Cancel"
 msgstr "Abbrechen"
 
 #: app/src/ui/add_account.rs:1087 app/src/ui/add_account.rs:1242
-#: app/src/ui/add_account.rs:3159 app/src/ui/add_account.rs:3249
-#: app/src/ui/add_account.rs:3706 app/src/ui/gmail_password_page.rs:128
+#: app/src/ui/add_account.rs:3166 app/src/ui/add_account.rs:3256
+#: app/src/ui/add_account.rs:3713 app/src/ui/gmail_password_page.rs:128
 #: app/src/ui/gmail_password_page.rs:133 app/src/ui/gmail_password_page.rs:262
 #: app/src/ui/window.rs:1742
 msgid "Sign In"
@@ -5578,7 +5578,7 @@ msgstr ""
 msgid "Server Settings"
 msgstr "Servereinstellungen"
 
-#: app/src/ui/add_account.rs:1180 app/src/ui/add_account.rs:3306
+#: app/src/ui/add_account.rs:1180 app/src/ui/add_account.rs:3313
 msgid "Outgoing"
 msgstr "Ausgehend"
 
@@ -5591,11 +5591,11 @@ msgid "Servers"
 msgstr "Server"
 
 #: app/src/ui/add_account.rs:1195 app/src/ui/add_account.rs:1197
-#: app/src/ui/add_account.rs:2799 app/src/ui/add_account.rs:2803
+#: app/src/ui/add_account.rs:2806 app/src/ui/add_account.rs:2810
 msgid "Use these servers"
 msgstr "Diese Server verwenden"
 
-#: app/src/ui/add_account.rs:1199 app/src/ui/add_account.rs:2801
+#: app/src/ui/add_account.rs:1199 app/src/ui/add_account.rs:2808
 msgid ""
 "Penguin Mail guessed these servers. Your password goes to them only after "
 "you check the box."
@@ -5749,7 +5749,7 @@ msgid "Leave the user name empty to sign in with your address."
 msgstr ""
 "Lassen Sie den Benutzernamen leer, um sich mit Ihrer Adresse anzumelden."
 
-#: app/src/ui/add_account.rs:1774 app/src/ui/add_account.rs:3619
+#: app/src/ui/add_account.rs:1774 app/src/ui/add_account.rs:3626
 msgid "Use These Settings"
 msgstr "Diese Einstellungen verwenden"
 
@@ -5778,15 +5778,15 @@ msgstr "Kalender hinzufügen"
 msgid "Add a Calendar"
 msgstr "Kalender hinzufügen"
 
-#: app/src/ui/add_account.rs:2561 app/src/ui/add_account.rs:4705
+#: app/src/ui/add_account.rs:2568 app/src/ui/add_account.rs:4714
 msgid "Looking up {domain}"
 msgstr "{domain} wird gesucht"
 
-#: app/src/ui/add_account.rs:2830
+#: app/src/ui/add_account.rs:2837
 msgid "{domain} uses {provider}"
 msgstr "{domain} verwendet {provider}"
 
-#: app/src/ui/add_account.rs:2854
+#: app/src/ui/add_account.rs:2861
 msgid ""
 "Not your {provider} website password. Make one with mail access in "
 "{provider}'s settings and paste it here."
@@ -5795,38 +5795,38 @@ msgstr ""
 "Einstellungen von {provider} eines mit E-Mail-Zugriff und fügen Sie es hier "
 "ein."
 
-#: app/src/ui/add_account.rs:3151 app/src/ui/add_account.rs:3244
-#: app/src/ui/add_account.rs:3764 app/src/ui/add_account.rs:4776
+#: app/src/ui/add_account.rs:3158 app/src/ui/add_account.rs:3251
+#: app/src/ui/add_account.rs:3771 app/src/ui/add_account.rs:4785
 #: app/src/ui/gmail_password_page.rs:261
 msgid "Signing In…"
 msgstr "Anmeldung läuft …"
 
-#: app/src/ui/add_account.rs:3325
+#: app/src/ui/add_account.rs:3332
 msgid "Could not reach {host}"
 msgstr "{host} ist nicht erreichbar"
 
-#: app/src/ui/add_account.rs:3327
+#: app/src/ui/add_account.rs:3334
 msgid "Your password was not sent."
 msgstr "Ihr Passwort wurde nicht gesendet."
 
-#: app/src/ui/add_account.rs:3597
+#: app/src/ui/add_account.rs:3604
 msgid "Looking Up…"
 msgstr "Suche läuft …"
 
-#: app/src/ui/add_account.rs:3705 app/src/ui/calendar/sidebar.rs:1276
+#: app/src/ui/add_account.rs:3712 app/src/ui/calendar/sidebar.rs:1276
 msgid "Sign In Again"
 msgstr "Erneut anmelden"
 
-#: app/src/ui/add_account.rs:3901 app/src/ui/own_project.rs:761
+#: app/src/ui/add_account.rs:3908 app/src/ui/own_project.rs:761
 #: app/src/ui/preferences/google_route.rs:259 app/src/ui/window.rs:2531
 msgid "Open Google Cloud"
 msgstr "Google Cloud öffnen"
 
-#: app/src/ui/add_account.rs:3955 app/src/ui/add_account.rs:4346
+#: app/src/ui/add_account.rs:3963 app/src/ui/add_account.rs:4355
 msgid "Sign in with {provider} in your browser"
 msgstr "Mit {provider} im Browser anmelden"
 
-#: app/src/ui/add_account.rs:3960 app/src/ui/add_account.rs:4351
+#: app/src/ui/add_account.rs:3968 app/src/ui/add_account.rs:4360
 msgid ""
 "{provider}'s sign-in page is open in your browser. When you finish there, "
 "this window moves on."
@@ -5834,7 +5834,7 @@ msgstr ""
 "Die Anmeldeseite von {provider} ist in Ihrem Browser geöffnet. Wenn Sie dort "
 "fertig sind, geht es in diesem Fenster weiter."
 
-#: app/src/ui/add_account.rs:3987
+#: app/src/ui/add_account.rs:3995
 msgid ""
 "This copy of Penguin Mail was built without Microsoft sign-in. Get a release "
 "from github.com/c9dev/penguin-mail/releases."
@@ -5843,7 +5843,7 @@ msgstr ""
 "Sie eine Veröffentlichung von github.com/c9dev/penguin-mail/releases "
 "herunter."
 
-#: app/src/ui/add_account.rs:4000
+#: app/src/ui/add_account.rs:4008
 msgid ""
 "Signing in with your own Google client. Google's sign-in page is open in "
 "your browser. When you finish there, this window moves on."
@@ -5852,32 +5852,32 @@ msgstr ""
 "in Ihrem Browser geöffnet. Wenn Sie dort fertig sind, geht es in diesem "
 "Fenster weiter."
 
-#: app/src/ui/add_account.rs:4231
+#: app/src/ui/add_account.rs:4240
 msgid "Link copied"
 msgstr "Link kopiert"
 
-#: app/src/ui/add_account.rs:4358
+#: app/src/ui/add_account.rs:4367
 msgid "Penguin Mail stops waiting after ten minutes."
 msgstr "Penguin Mail hört nach zehn Minuten auf zu warten."
 
-#: app/src/ui/add_account.rs:4381
+#: app/src/ui/add_account.rs:4390
 msgid "Canceling…"
 msgstr "Wird abgebrochen …"
 
-#: app/src/ui/add_account.rs:4445
+#: app/src/ui/add_account.rs:4454
 msgid "{account} is added"
 msgstr "{account} wurde hinzugefügt"
 
-#: app/src/ui/add_account.rs:4465
+#: app/src/ui/add_account.rs:4474
 msgid "{account} is ready"
 msgstr "{account} ist bereit"
 
 #. Translators: the button that goes back to a step of the Google project setup.
-#: app/src/ui/add_account.rs:4623
+#: app/src/ui/add_account.rs:4632
 msgid "Go to Step {number}"
 msgstr "Zu Schritt {number}"
 
-#: app/src/ui/add_account.rs:4779
+#: app/src/ui/add_account.rs:4788
 msgid ""
 "This server cannot tell its messages apart, so Penguin Mail cannot download "
 "from it safely."
@@ -5885,7 +5885,7 @@ msgstr ""
 "Dieser Server kann seine Nachrichten nicht auseinanderhalten, daher kann "
 "Penguin Mail nicht sicher von ihm herunterladen."
 
-#: app/src/ui/add_account/routes.rs:352
+#: app/src/ui/add_account/routes.rs:358
 msgid "Filters, aliases and the automatic reply aren't available this way."
 msgstr ""
 "Filter, Aliasse und die automatische Antwort sind auf diese Weise nicht "

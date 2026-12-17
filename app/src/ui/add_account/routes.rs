@@ -85,6 +85,12 @@ impl Dialog {
 
     pub(super) fn chose_route(self: &Rc<Self>, route: Route) {
         self.goa_after_address.set(false);
+        // A setup a calendar consent opened earlier offered no other way
+        // to sign in; one from the route page does, unless the account
+        // signs in again.
+        if matches!(route, Route::SavedProject | Route::OwnProject) {
+            self.own.signing_again(self.signing_again.get());
+        }
         match route {
             Route::SavedProject => {
                 let saved = self.saved.borrow().clone();
@@ -473,28 +479,37 @@ impl Dialog {
         };
         let button = self.consent.continue_button.clone();
         button.set_sensitive(false);
-        // A dialog closed while the store answers opens no page.
+        // A dialog closed, or a page left, while the store answers opens
+        // no page.
         let ticket = self.asking.ask();
         let this = Rc::clone(self);
         glib::spawn_future_local(async move {
             let needs_project = this.core.consent_needs_project(account.clone()).await;
+            // The project kept from an earlier setup, read here rather than
+            // taken from the route page's, which may not have answered yet.
+            let saved = if needs_project {
+                this.core.saved_project().await
+            } else {
+                None
+            };
             button.set_sensitive(true);
-            if !this.asking.wants(ticket) {
+            if !this.asking.wants(ticket) || this.showing() != Some(route_page::CONSENT_TAG) {
                 return;
             }
             if needs_project {
-                return this.consent_through_setup(&account);
+                return this.consent_through_setup(&account, saved);
             }
             this.run_browser(Browser::Google, None, Flow::Consent(account), None);
         });
     }
 
     /// Opens the setup of a project of the person's own for the calendar
-    /// of `account`, which it signs in as: at the project kept from an
-    /// earlier setup, else where the setup stopped.
-    fn consent_through_setup(self: &Rc<Self>, account: &Account) {
+    /// of `account`, which it signs in as: at `saved`, the project kept
+    /// from an earlier setup, else where the setup stopped. The account
+    /// is already added, so the setup offers no other way to sign in.
+    fn consent_through_setup(self: &Rc<Self>, account: &Account, saved: Option<OwnClient>) {
         self.route_expected.replace(Some(account.email.clone()));
-        let saved = self.saved.borrow().clone();
+        self.own.signing_again(true);
         let start = match saved {
             Some(own) => OwnStart::Saved(own),
             None => OwnStart::Resume,

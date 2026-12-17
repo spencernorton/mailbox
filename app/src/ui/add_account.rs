@@ -1936,6 +1936,10 @@ struct Dialog {
     /// The provider the browser page waits for, for Try Again and the
     /// stamp on a failure.
     browser_provider: Cell<Browser>,
+    /// Whether the browser page waits for a calendar consent rather than
+    /// a sign-in, for Try Again and Cancel. The setup that the consent
+    /// page opens signs in through the person's project instead.
+    browser_consent: Cell<bool>,
     /// How long the browser page counts down from.
     browser_wait: Cell<Duration>,
     /// The JMAP session the browser page waits for, while it does.
@@ -2103,6 +2107,7 @@ impl Dialog {
             browser_timer: RefCell::new(None),
             browser_expected: RefCell::new(None),
             browser_provider: Cell::new(Browser::Google),
+            browser_consent: Cell::new(false),
             browser_wait: Cell::new(crate::core::BROWSER_WAIT),
             browser_jmap: RefCell::new(None),
             browser_canceling: Cell::new(false),
@@ -2272,7 +2277,9 @@ impl Dialog {
         });
         let retry = on(|this| {
             let consenting = this.consenting.borrow().clone();
-            if let Some(account) = consenting {
+            if this.browser_consent.get()
+                && let Some(account) = consenting
+            {
                 return this.run_browser(Browser::Google, None, Flow::Consent(account), None);
             }
             let expected = this.browser_expected.borrow().clone();
@@ -3949,6 +3956,7 @@ impl Dialog {
         self.browser.own_step.set_visible(false);
         self.browser.progress.set_visible(true);
         self.browser_provider.set(browser);
+        self.browser_consent.set(matches!(flow, Flow::Consent(_)));
         let provider = browser.name();
         let page = &self.browser;
         page.title.set_text(&fill(
@@ -4200,8 +4208,9 @@ impl Dialog {
         }
         self.asking.forget();
         self.stop_browser();
-        // A canceled calendar consent counts as Not Now.
-        if self.consenting.borrow().is_some() {
+        // A canceled calendar consent counts as Not Now. A sign-in the
+        // setup started goes back to the setup, as any other does.
+        if self.browser_consent.get() && self.consenting.borrow().is_some() {
             self.window.close();
             return;
         }

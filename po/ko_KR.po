@@ -4461,7 +4461,7 @@ msgid ""
 msgstr "빠름. 메일, 캘린더, 연락처."
 
 #. Translators: Google is a name; keep it as it is.
-#: app/src/route_choice.rs:185 app/src/ui/add_account.rs:3882
+#: app/src/route_choice.rs:185 app/src/ui/add_account.rs:3889
 msgid "Use your Google project again"
 msgstr "Google 프로젝트 다시 사용"
 
@@ -5179,7 +5179,7 @@ msgstr "서버 설정 직접 입력"
 msgid "Add a calendar without mail"
 msgstr "메일 없이 캘린더 추가"
 
-#: app/src/ui/add_account.rs:688 app/src/ui/add_account.rs:2051
+#: app/src/ui/add_account.rs:688 app/src/ui/add_account.rs:2055
 msgid "Add Account"
 msgstr "계정 추가"
 
@@ -5238,7 +5238,7 @@ msgstr "브라우저에서 로그인"
 msgid "Time left"
 msgstr "남은 시간"
 
-#: app/src/ui/add_account.rs:920 app/src/ui/add_account.rs:3967
+#: app/src/ui/add_account.rs:920 app/src/ui/add_account.rs:3975
 msgid "Penguin Mail stops waiting after five minutes."
 msgstr "5분 후 기다리기를 중단합니다."
 
@@ -5250,8 +5250,8 @@ msgstr "페이지 다시 열기"
 msgid "Copy Link"
 msgstr "링크 복사"
 
-#: app/src/ui/add_account.rs:945 app/src/ui/add_account.rs:4296
-#: app/src/ui/add_account.rs:4365 app/src/ui/assistant_mcp_prefs.rs:365
+#: app/src/ui/add_account.rs:945 app/src/ui/add_account.rs:4305
+#: app/src/ui/add_account.rs:4374 app/src/ui/assistant_mcp_prefs.rs:365
 #: app/src/ui/calendar/editor.rs:369 app/src/ui/calendar/manage.rs:305
 #: app/src/ui/calendar/manage.rs:455 app/src/ui/calendar/manage.rs:506
 #: app/src/ui/calendar/scope.rs:113 app/src/ui/composer/editor.rs:346
@@ -5270,8 +5270,8 @@ msgid "Cancel"
 msgstr "취소"
 
 #: app/src/ui/add_account.rs:1087 app/src/ui/add_account.rs:1242
-#: app/src/ui/add_account.rs:3159 app/src/ui/add_account.rs:3249
-#: app/src/ui/add_account.rs:3706 app/src/ui/gmail_password_page.rs:128
+#: app/src/ui/add_account.rs:3166 app/src/ui/add_account.rs:3256
+#: app/src/ui/add_account.rs:3713 app/src/ui/gmail_password_page.rs:128
 #: app/src/ui/gmail_password_page.rs:133 app/src/ui/gmail_password_page.rs:262
 #: app/src/ui/window.rs:1742
 msgid "Sign In"
@@ -5310,7 +5310,7 @@ msgstr ""
 msgid "Server Settings"
 msgstr "서버 설정"
 
-#: app/src/ui/add_account.rs:1180 app/src/ui/add_account.rs:3306
+#: app/src/ui/add_account.rs:1180 app/src/ui/add_account.rs:3313
 msgid "Outgoing"
 msgstr "발신"
 
@@ -5323,11 +5323,11 @@ msgid "Servers"
 msgstr "서버"
 
 #: app/src/ui/add_account.rs:1195 app/src/ui/add_account.rs:1197
-#: app/src/ui/add_account.rs:2799 app/src/ui/add_account.rs:2803
+#: app/src/ui/add_account.rs:2806 app/src/ui/add_account.rs:2810
 msgid "Use these servers"
 msgstr "이 서버 사용"
 
-#: app/src/ui/add_account.rs:1199 app/src/ui/add_account.rs:2801
+#: app/src/ui/add_account.rs:1199 app/src/ui/add_account.rs:2808
 msgid ""
 "Penguin Mail guessed these servers. Your password goes to them only after "
 "you check the box."
@@ -5477,7 +5477,7 @@ msgstr "사용자 이름"
 msgid "Leave the user name empty to sign in with your address."
 msgstr "사용자 이름을 비워 두면 이메일 주소로 로그인합니다."
 
-#: app/src/ui/add_account.rs:1774 app/src/ui/add_account.rs:3619
+#: app/src/ui/add_account.rs:1774 app/src/ui/add_account.rs:3626
 msgid "Use These Settings"
 msgstr "이 설정 사용"
 
@@ -5506,15 +5506,15 @@ msgstr "캘린더 추가"
 msgid "Add a Calendar"
 msgstr "캘린더 추가"
 
-#: app/src/ui/add_account.rs:2561 app/src/ui/add_account.rs:4705
+#: app/src/ui/add_account.rs:2568 app/src/ui/add_account.rs:4714
 msgid "Looking up {domain}"
 msgstr "{domain} 조회 중"
 
-#: app/src/ui/add_account.rs:2830
+#: app/src/ui/add_account.rs:2837
 msgid "{domain} uses {provider}"
 msgstr "{domain}에서는 {provider} 사용"
 
-#: app/src/ui/add_account.rs:2854
+#: app/src/ui/add_account.rs:2861
 msgid ""
 "Not your {provider} website password. Make one with mail access in "
 "{provider}'s settings and paste it here."
@@ -5522,38 +5522,38 @@ msgstr ""
 "{provider} 웹사이트 비밀번호가 아닙니다. {provider} 설정에서 메일 접근 권한"
 "이 있는 앱 비밀번호를 만들어 여기에 붙여넣으세요."
 
-#: app/src/ui/add_account.rs:3151 app/src/ui/add_account.rs:3244
-#: app/src/ui/add_account.rs:3764 app/src/ui/add_account.rs:4776
+#: app/src/ui/add_account.rs:3158 app/src/ui/add_account.rs:3251
+#: app/src/ui/add_account.rs:3771 app/src/ui/add_account.rs:4785
 #: app/src/ui/gmail_password_page.rs:261
 msgid "Signing In…"
 msgstr "로그인 중…"
 
-#: app/src/ui/add_account.rs:3325
+#: app/src/ui/add_account.rs:3332
 msgid "Could not reach {host}"
 msgstr "{host}에 연결할 수 없습니다"
 
-#: app/src/ui/add_account.rs:3327
+#: app/src/ui/add_account.rs:3334
 msgid "Your password was not sent."
 msgstr "비밀번호를 전송하지 않았습니다."
 
-#: app/src/ui/add_account.rs:3597
+#: app/src/ui/add_account.rs:3604
 msgid "Looking Up…"
 msgstr "조회 중…"
 
-#: app/src/ui/add_account.rs:3705 app/src/ui/calendar/sidebar.rs:1276
+#: app/src/ui/add_account.rs:3712 app/src/ui/calendar/sidebar.rs:1276
 msgid "Sign In Again"
 msgstr "다시 로그인"
 
-#: app/src/ui/add_account.rs:3901 app/src/ui/own_project.rs:761
+#: app/src/ui/add_account.rs:3908 app/src/ui/own_project.rs:761
 #: app/src/ui/preferences/google_route.rs:259 app/src/ui/window.rs:2531
 msgid "Open Google Cloud"
 msgstr "Google Cloud 열기"
 
-#: app/src/ui/add_account.rs:3955 app/src/ui/add_account.rs:4346
+#: app/src/ui/add_account.rs:3963 app/src/ui/add_account.rs:4355
 msgid "Sign in with {provider} in your browser"
 msgstr "브라우저에서 {provider}에 로그인"
 
-#: app/src/ui/add_account.rs:3960 app/src/ui/add_account.rs:4351
+#: app/src/ui/add_account.rs:3968 app/src/ui/add_account.rs:4360
 msgid ""
 "{provider}'s sign-in page is open in your browser. When you finish there, "
 "this window moves on."
@@ -5561,7 +5561,7 @@ msgstr ""
 "브라우저에서 {provider}의 로그인 페이지를 열었습니다. 완료하면 이 창에서 다"
 "음 단계로 넘어갑니다."
 
-#: app/src/ui/add_account.rs:3987
+#: app/src/ui/add_account.rs:3995
 msgid ""
 "This copy of Penguin Mail was built without Microsoft sign-in. Get a release "
 "from github.com/c9dev/penguin-mail/releases."
@@ -5569,7 +5569,7 @@ msgstr ""
 "이 Penguin Mail은 Microsoft 로그인 기능 없이 빌드되었습니다. github.com/"
 "c9dev/penguin-mail/releases에서 배포 버전을 받으세요."
 
-#: app/src/ui/add_account.rs:4000
+#: app/src/ui/add_account.rs:4008
 msgid ""
 "Signing in with your own Google client. Google's sign-in page is open in "
 "your browser. When you finish there, this window moves on."
@@ -5577,38 +5577,38 @@ msgstr ""
 "내 Google 클라이언트로 로그인합니다. 브라우저에서 Google 로그인 페이지를 열었"
 "습니다. 완료하면 이 창에서 다음 단계로 넘어갑니다."
 
-#: app/src/ui/add_account.rs:4231
+#: app/src/ui/add_account.rs:4240
 msgid "Link copied"
 msgstr "링크를 복사했습니다"
 
-#: app/src/ui/add_account.rs:4358
+#: app/src/ui/add_account.rs:4367
 msgid "Penguin Mail stops waiting after ten minutes."
 msgstr "10분 후 기다리기를 중단합니다."
 
-#: app/src/ui/add_account.rs:4381
+#: app/src/ui/add_account.rs:4390
 msgid "Canceling…"
 msgstr "취소 중…"
 
-#: app/src/ui/add_account.rs:4445
+#: app/src/ui/add_account.rs:4454
 msgid "{account} is added"
 msgstr "{account} 추가됨"
 
-#: app/src/ui/add_account.rs:4465
+#: app/src/ui/add_account.rs:4474
 msgid "{account} is ready"
 msgstr "{account} 준비 완료"
 
 #. Translators: the button that goes back to a step of the Google project setup.
-#: app/src/ui/add_account.rs:4623
+#: app/src/ui/add_account.rs:4632
 msgid "Go to Step {number}"
 msgstr "{number}단계로 가기"
 
-#: app/src/ui/add_account.rs:4779
+#: app/src/ui/add_account.rs:4788
 msgid ""
 "This server cannot tell its messages apart, so Penguin Mail cannot download "
 "from it safely."
 msgstr "서버에서 메시지를 구별할 수 없어 안전하게 다운로드할 수 없습니다."
 
-#: app/src/ui/add_account/routes.rs:352
+#: app/src/ui/add_account/routes.rs:358
 msgid "Filters, aliases and the automatic reply aren't available this way."
 msgstr "이 방법에서는 필터, 별칭, 자동 답장을 사용할 수 없습니다."
 
