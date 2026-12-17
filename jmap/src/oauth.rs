@@ -193,7 +193,11 @@ fn http() -> Result<reqwest::Client, JmapError> {
     reqwest::Client::builder()
         .timeout(TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("Penguin Mail/", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!(
+            "{}/{}",
+            mailrs_domain::brand::name(),
+            env!("CARGO_PKG_VERSION")
+        ))
         .build()
         .map_err(network)
 }

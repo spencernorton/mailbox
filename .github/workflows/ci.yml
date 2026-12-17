@@ -76,7 +76,9 @@ jobs:
           grep -q '<developer id="com.norvitech">' "$listing"
           grep -q '<name translate="no">NorviTech</name>' "$listing"
           grep -q '<url type="homepage">https://norvitech.com/mailbox/</url>' "$listing"
-          if grep -E '<url type="(homepage|bugtracker|help|vcs-browser|donation)">.*(c9dev|penguin-mail\.com|g0shed)' "$listing"; then
+          grep -q '/docs/screenshots/mailbox-light.png</image>' "$listing"
+          grep -q '/docs/screenshots/mailbox-dark.png</image>' "$listing"
+          if grep -E '(<url type="(homepage|bugtracker|help|vcs-browser|donation)">|<image[^>]*>).*(c9dev|penguin-mail\.com|g0shed)' "$listing"; then
             echo "the listing still leads to Penguin Mail" >&2
             exit 1
           fi

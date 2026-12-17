@@ -2096,21 +2096,21 @@ msgstr ""
 "προσωπικό σας φάκελο. {network} Η επιλογή Να επιτρέπεται πάντα καλύπτει μόνο "
 "αυτήν ακριβώς την εντολή και την τυπική είσοδο."
 
-#: app/src/assistant/sources/web.rs:78
+#: app/src/assistant/sources/web.rs:75
 msgid "Add a Brave Search API key."
 msgstr "Προσθέστε ένα κλειδί API του Brave Search."
 
-#: app/src/assistant/sources/web.rs:80
+#: app/src/assistant/sources/web.rs:77
 msgid "Enter the address of a SearXNG server."
 msgstr "Εισαγάγετε τη διεύθυνση ενός διακομιστή SearXNG."
 
-#: app/src/assistant/sources/web.rs:90
+#: app/src/assistant/sources/web.rs:87
 msgid "Choose Brave Search or SearXNG for a local model to search with."
 msgstr ""
 "Επιλέξτε Brave Search ή SearXNG, ώστε ένα τοπικό μοντέλο να μπορεί να κάνει "
 "αναζητήσεις."
 
-#: app/src/assistant/sources/web.rs:362
+#: app/src/assistant/sources/web.rs:359
 msgid ""
 "Open this web page?\n"
 "\n"
@@ -4743,7 +4743,7 @@ msgid ""
 msgstr "Γρήγορο. Αλληλογραφία, ημερολόγιο και επαφές."
 
 #. Translators: Google is a name; keep it as it is.
-#: app/src/route_choice.rs:185 app/src/ui/add_account.rs:3907
+#: app/src/route_choice.rs:185 app/src/ui/add_account.rs:3917
 msgid "Use your Google project again"
 msgstr "Χρήση ξανά του έργου σας στη Google"
 
@@ -4757,7 +4757,8 @@ msgid "Set up a different project"
 msgstr "Ρύθμιση διαφορετικού έργου"
 
 #. Translators: Google is a name; keep it as it is.
-#: app/src/route_choice.rs:199 app/src/ui/window.rs:3693
+#: app/src/route_choice.rs:199 app/src/ui/add_account.rs:3921
+#: app/src/ui/window.rs:3693
 msgid "Set up your own Google project"
 msgstr "Ρύθμιση δικού σας έργου Google"
 
@@ -5549,7 +5550,7 @@ msgstr "Σύνδεση στο πρόγραμμα περιήγησης"
 msgid "Time left"
 msgstr "Χρόνος που απομένει"
 
-#: app/src/ui/add_account.rs:920 app/src/ui/add_account.rs:3993
+#: app/src/ui/add_account.rs:920 app/src/ui/add_account.rs:4004
 msgid "Penguin Mail stops waiting after five minutes."
 msgstr "Το Penguin Mail σταματά να περιμένει μετά από πέντε λεπτά."
 
@@ -5561,8 +5562,8 @@ msgstr "Άνοιγμα σελίδας ξανά"
 msgid "Copy Link"
 msgstr "Αντιγραφή συνδέσμου"
 
-#: app/src/ui/add_account.rs:945 app/src/ui/add_account.rs:4323
-#: app/src/ui/add_account.rs:4392 app/src/ui/assistant_mcp_prefs.rs:365
+#: app/src/ui/add_account.rs:945 app/src/ui/add_account.rs:4334
+#: app/src/ui/add_account.rs:4403 app/src/ui/assistant_mcp_prefs.rs:365
 #: app/src/ui/calendar/editor.rs:369 app/src/ui/calendar/manage.rs:305
 #: app/src/ui/calendar/manage.rs:455 app/src/ui/calendar/manage.rs:506
 #: app/src/ui/calendar/scope.rs:113 app/src/ui/composer/editor.rs:346
@@ -5821,7 +5822,7 @@ msgstr "Προσθήκη ημερολογίου"
 msgid "Add a Calendar"
 msgstr "Προσθήκη ημερολογίου"
 
-#: app/src/ui/add_account.rs:2573 app/src/ui/add_account.rs:4732
+#: app/src/ui/add_account.rs:2573 app/src/ui/add_account.rs:4743
 msgid "Looking up {domain}"
 msgstr "Αναζήτηση του {domain}"
 
@@ -5838,7 +5839,7 @@ msgstr ""
 "αλληλογραφία στις ρυθμίσεις του {provider} και επικολλήστε τον εδώ."
 
 #: app/src/ui/add_account.rs:3163 app/src/ui/add_account.rs:3256
-#: app/src/ui/add_account.rs:3776 app/src/ui/add_account.rs:4803
+#: app/src/ui/add_account.rs:3776 app/src/ui/add_account.rs:4814
 #: app/src/ui/gmail_password_page.rs:261
 msgid "Signing In…"
 msgstr "Σύνδεση…"
@@ -5859,16 +5860,20 @@ msgstr "Αναζήτηση…"
 msgid "Sign In Again"
 msgstr "Νέα σύνδεση"
 
-#: app/src/ui/add_account.rs:3926 app/src/ui/own_project.rs:761
+#: app/src/ui/add_account.rs:3901 app/src/ui/window.rs:3690
+msgid "This copy of Penguin Mail was built without Google sign-in."
+msgstr "Αυτό το αντίγραφο του Penguin Mail δημιουργήθηκε χωρίς σύνδεση Google."
+
+#: app/src/ui/add_account.rs:3937 app/src/ui/own_project.rs:761
 #: app/src/ui/preferences/google_route.rs:259 app/src/ui/window.rs:2537
 msgid "Open Google Cloud"
 msgstr "Άνοιγμα του Google Cloud"
 
-#: app/src/ui/add_account.rs:3981 app/src/ui/add_account.rs:4373
+#: app/src/ui/add_account.rs:3992 app/src/ui/add_account.rs:4384
 msgid "Sign in with {provider} in your browser"
 msgstr "Συνδεθείτε με {provider} στο πρόγραμμα περιήγησης"
 
-#: app/src/ui/add_account.rs:3986 app/src/ui/add_account.rs:4378
+#: app/src/ui/add_account.rs:3997 app/src/ui/add_account.rs:4389
 msgid ""
 "{provider}'s sign-in page is open in your browser. When you finish there, "
 "this window moves on."
@@ -5876,7 +5881,7 @@ msgstr ""
 "Η σελίδα σύνδεσης του {provider} είναι ανοιχτή στο πρόγραμμα περιήγησης. "
 "Όταν τελειώσετε εκεί, αυτό το παράθυρο θα συνεχίσει."
 
-#: app/src/ui/add_account.rs:4013
+#: app/src/ui/add_account.rs:4024
 msgid ""
 "This copy of Penguin Mail was built without Microsoft sign-in. Get a release "
 "from github.com/c9dev/penguin-mail/releases."
@@ -5884,7 +5889,7 @@ msgstr ""
 "Αυτό το αντίγραφο του Penguin Mail δημιουργήθηκε χωρίς σύνδεση Microsoft. "
 "Κατεβάστε μια έκδοση από το github.com/c9dev/penguin-mail/releases."
 
-#: app/src/ui/add_account.rs:4026
+#: app/src/ui/add_account.rs:4037
 msgid ""
 "Signing in with your own Google client. Google's sign-in page is open in "
 "your browser. When you finish there, this window moves on."
@@ -5893,32 +5898,32 @@ msgstr ""
 "ανοιχτή στο πρόγραμμα περιήγησης. Όταν τελειώσετε εκεί, αυτό το παράθυρο θα "
 "συνεχίσει."
 
-#: app/src/ui/add_account.rs:4258
+#: app/src/ui/add_account.rs:4269
 msgid "Link copied"
 msgstr "Ο σύνδεσμος αντιγράφηκε"
 
-#: app/src/ui/add_account.rs:4385
+#: app/src/ui/add_account.rs:4396
 msgid "Penguin Mail stops waiting after ten minutes."
 msgstr "Το Penguin Mail σταματά να περιμένει μετά από δέκα λεπτά."
 
-#: app/src/ui/add_account.rs:4408
+#: app/src/ui/add_account.rs:4419
 msgid "Canceling…"
 msgstr "Ακύρωση…"
 
-#: app/src/ui/add_account.rs:4472
+#: app/src/ui/add_account.rs:4483
 msgid "{account} is added"
 msgstr "Ο λογαριασμός {account} προστέθηκε"
 
-#: app/src/ui/add_account.rs:4492
+#: app/src/ui/add_account.rs:4503
 msgid "{account} is ready"
 msgstr "Ο λογαριασμός {account} είναι έτοιμος"
 
 #. Translators: the button that goes back to a step of the Google project setup.
-#: app/src/ui/add_account.rs:4650
+#: app/src/ui/add_account.rs:4661
 msgid "Go to Step {number}"
 msgstr "Μετάβαση στο βήμα {number}"
 
-#: app/src/ui/add_account.rs:4806
+#: app/src/ui/add_account.rs:4817
 msgid ""
 "This server cannot tell its messages apart, so Penguin Mail cannot download "
 "from it safely."
@@ -12926,10 +12931,6 @@ msgstr ""
 #: app/src/ui/window.rs:3622
 msgid "Continue in your browser"
 msgstr "Συνεχίστε στο πρόγραμμα περιήγησης"
-
-#: app/src/ui/window.rs:3690
-msgid "This copy of Penguin Mail was built without Google sign-in."
-msgstr "Αυτό το αντίγραφο του Penguin Mail δημιουργήθηκε χωρίς σύνδεση Google."
 
 #: app/src/ui/window.rs:3712
 msgid "Get a Release"

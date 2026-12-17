@@ -334,6 +334,43 @@ mod tests {
         assert!(rules.contains(&developer), "debian/rules lacks {developer}");
     }
 
+    /// debian/rules takes the listing's screenshots from this repository,
+    /// where each one is a file, with Mailbox's own inbox in place of
+    /// Penguin Mail's.
+    #[test]
+    fn the_package_listing_shows_mailboxs_screenshots() {
+        let rules = include_str!("../../debian/rules");
+        let listing = include_str!("../data/io.github.c9dev.PenguinMail.metainfo.xml");
+        let theirs = "https://raw.githubusercontent.com/c9dev/penguin-mail/main/";
+        let ours = "https://raw.githubusercontent.com/spencernorton/mailbox/main/";
+        let every = format!("s|{theirs}|{ours}|");
+        assert!(rules.contains(&every), "debian/rules lacks {every}");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut shown = 0;
+        for image in listing.split("<image>").skip(1) {
+            let url = image.split("</image>").next().expect("a closed image");
+            let path = url
+                .strip_prefix(theirs)
+                .expect("a screenshot upstream keeps");
+            // The inbox, light and dark, is Mailbox's own picture.
+            let path = match path {
+                "docs/screenshots/inbox.png" => "docs/screenshots/mailbox-light.png",
+                "docs/screenshots/dark.png" => "docs/screenshots/mailbox-dark.png",
+                other => other,
+            };
+            if path.ends_with("mailbox-light.png") || path.ends_with("mailbox-dark.png") {
+                let swap = format!("{ours}{path}<|");
+                assert!(rules.contains(&swap), "debian/rules lacks {swap}");
+            }
+            assert!(
+                root.join(path).is_file(),
+                "{path} is not in this repository"
+            );
+            shown += 1;
+        }
+        assert!(shown > 0, "the listing shows screenshots");
+    }
+
     #[test]
     fn penguin_mail_keeps_its_links() {
         assert_eq!(

@@ -3892,8 +3892,18 @@ impl Dialog {
         chosen: Option<OwnClient>,
         address: Option<String>,
     ) -> bool {
-        if let Some(BrowserSignInError::OwnClientMissing) = err.downcast_ref::<BrowserSignInError>()
-        {
+        // The account's own project is gone, or this copy has no Google
+        // client at all and signs in to Google only through the person's
+        // own project. Either way the setup is the way on, not a release.
+        let said = match err.downcast_ref::<BrowserSignInError>() {
+            Some(BrowserSignInError::OwnClientMissing) => Some((err.to_string(), true)),
+            Some(BrowserSignInError::NoClient(Browser::Google)) => Some((
+                gettext("This copy of Penguin Mail was built without Google sign-in."),
+                false,
+            )),
+            _ => None,
+        };
+        if let Some((said, gone)) = said {
             // A consent names no address, and the setup that takes the key
             // again signs in as the account it was for, which is added, so
             // it offers no other way to sign in.
@@ -3907,9 +3917,10 @@ impl Dialog {
                     gettext("Use your Google project again"),
                     OwnStart::Saved(own),
                 ),
-                None => (go_to_step(OwnStep::File), OwnStart::At(OwnStep::File)),
+                None if gone => (go_to_step(OwnStep::File), OwnStart::At(OwnStep::File)),
+                None => (gettext("Set up your own Google project"), OwnStart::Resume),
             };
-            self.show_own_problem(err.to_string(), Vec::new(), Some(back));
+            self.show_own_problem(said, Vec::new(), Some(back));
             return true;
         }
         let source = self

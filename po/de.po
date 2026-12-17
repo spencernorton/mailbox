@@ -2089,20 +2089,20 @@ msgstr ""
 "persönlichen Ordner. {network} „Immer erlauben“ gilt nur für genau diesen "
 "Befehl und diese Standardeingabe."
 
-#: app/src/assistant/sources/web.rs:78
+#: app/src/assistant/sources/web.rs:75
 msgid "Add a Brave Search API key."
 msgstr "Fügen Sie einen API-Schlüssel für Brave Search hinzu."
 
-#: app/src/assistant/sources/web.rs:80
+#: app/src/assistant/sources/web.rs:77
 msgid "Enter the address of a SearXNG server."
 msgstr "Geben Sie die Adresse eines SearXNG-Servers ein."
 
-#: app/src/assistant/sources/web.rs:90
+#: app/src/assistant/sources/web.rs:87
 msgid "Choose Brave Search or SearXNG for a local model to search with."
 msgstr ""
 "Wählen Sie Brave Search oder SearXNG, damit ein lokales Modell suchen kann."
 
-#: app/src/assistant/sources/web.rs:362
+#: app/src/assistant/sources/web.rs:359
 msgid ""
 "Open this web page?\n"
 "\n"
@@ -4708,7 +4708,7 @@ msgid ""
 msgstr "Schnell. E-Mail, Kalender und Kontakte."
 
 #. Translators: Google is a name; keep it as it is.
-#: app/src/route_choice.rs:185 app/src/ui/add_account.rs:3907
+#: app/src/route_choice.rs:185 app/src/ui/add_account.rs:3917
 msgid "Use your Google project again"
 msgstr "Ihr Google-Projekt wieder verwenden"
 
@@ -4723,7 +4723,8 @@ msgid "Set up a different project"
 msgstr "Ein anderes Projekt einrichten"
 
 #. Translators: Google is a name; keep it as it is.
-#: app/src/route_choice.rs:199 app/src/ui/window.rs:3693
+#: app/src/route_choice.rs:199 app/src/ui/add_account.rs:3921
+#: app/src/ui/window.rs:3693
 msgid "Set up your own Google project"
 msgstr "Eigenes Google-Projekt einrichten"
 
@@ -5506,7 +5507,7 @@ msgstr "Im Browser anmelden"
 msgid "Time left"
 msgstr "Verbleibende Zeit"
 
-#: app/src/ui/add_account.rs:920 app/src/ui/add_account.rs:3993
+#: app/src/ui/add_account.rs:920 app/src/ui/add_account.rs:4004
 msgid "Penguin Mail stops waiting after five minutes."
 msgstr "Penguin Mail hört nach fünf Minuten auf zu warten."
 
@@ -5518,8 +5519,8 @@ msgstr "Seite erneut öffnen"
 msgid "Copy Link"
 msgstr "Link kopieren"
 
-#: app/src/ui/add_account.rs:945 app/src/ui/add_account.rs:4323
-#: app/src/ui/add_account.rs:4392 app/src/ui/assistant_mcp_prefs.rs:365
+#: app/src/ui/add_account.rs:945 app/src/ui/add_account.rs:4334
+#: app/src/ui/add_account.rs:4403 app/src/ui/assistant_mcp_prefs.rs:365
 #: app/src/ui/calendar/editor.rs:369 app/src/ui/calendar/manage.rs:305
 #: app/src/ui/calendar/manage.rs:455 app/src/ui/calendar/manage.rs:506
 #: app/src/ui/calendar/scope.rs:113 app/src/ui/composer/editor.rs:346
@@ -5778,7 +5779,7 @@ msgstr "Kalender hinzufügen"
 msgid "Add a Calendar"
 msgstr "Kalender hinzufügen"
 
-#: app/src/ui/add_account.rs:2573 app/src/ui/add_account.rs:4732
+#: app/src/ui/add_account.rs:2573 app/src/ui/add_account.rs:4743
 msgid "Looking up {domain}"
 msgstr "{domain} wird gesucht"
 
@@ -5796,7 +5797,7 @@ msgstr ""
 "ein."
 
 #: app/src/ui/add_account.rs:3163 app/src/ui/add_account.rs:3256
-#: app/src/ui/add_account.rs:3776 app/src/ui/add_account.rs:4803
+#: app/src/ui/add_account.rs:3776 app/src/ui/add_account.rs:4814
 #: app/src/ui/gmail_password_page.rs:261
 msgid "Signing In…"
 msgstr "Anmeldung läuft …"
@@ -5817,16 +5818,20 @@ msgstr "Suche läuft …"
 msgid "Sign In Again"
 msgstr "Erneut anmelden"
 
-#: app/src/ui/add_account.rs:3926 app/src/ui/own_project.rs:761
+#: app/src/ui/add_account.rs:3901 app/src/ui/window.rs:3690
+msgid "This copy of Penguin Mail was built without Google sign-in."
+msgstr "Diese Ausgabe von Penguin Mail wurde ohne Google-Anmeldung gebaut."
+
+#: app/src/ui/add_account.rs:3937 app/src/ui/own_project.rs:761
 #: app/src/ui/preferences/google_route.rs:259 app/src/ui/window.rs:2537
 msgid "Open Google Cloud"
 msgstr "Google Cloud öffnen"
 
-#: app/src/ui/add_account.rs:3981 app/src/ui/add_account.rs:4373
+#: app/src/ui/add_account.rs:3992 app/src/ui/add_account.rs:4384
 msgid "Sign in with {provider} in your browser"
 msgstr "Mit {provider} im Browser anmelden"
 
-#: app/src/ui/add_account.rs:3986 app/src/ui/add_account.rs:4378
+#: app/src/ui/add_account.rs:3997 app/src/ui/add_account.rs:4389
 msgid ""
 "{provider}'s sign-in page is open in your browser. When you finish there, "
 "this window moves on."
@@ -5834,7 +5839,7 @@ msgstr ""
 "Die Anmeldeseite von {provider} ist in Ihrem Browser geöffnet. Wenn Sie dort "
 "fertig sind, geht es in diesem Fenster weiter."
 
-#: app/src/ui/add_account.rs:4013
+#: app/src/ui/add_account.rs:4024
 msgid ""
 "This copy of Penguin Mail was built without Microsoft sign-in. Get a release "
 "from github.com/c9dev/penguin-mail/releases."
@@ -5843,7 +5848,7 @@ msgstr ""
 "Sie eine Veröffentlichung von github.com/c9dev/penguin-mail/releases "
 "herunter."
 
-#: app/src/ui/add_account.rs:4026
+#: app/src/ui/add_account.rs:4037
 msgid ""
 "Signing in with your own Google client. Google's sign-in page is open in "
 "your browser. When you finish there, this window moves on."
@@ -5852,32 +5857,32 @@ msgstr ""
 "in Ihrem Browser geöffnet. Wenn Sie dort fertig sind, geht es in diesem "
 "Fenster weiter."
 
-#: app/src/ui/add_account.rs:4258
+#: app/src/ui/add_account.rs:4269
 msgid "Link copied"
 msgstr "Link kopiert"
 
-#: app/src/ui/add_account.rs:4385
+#: app/src/ui/add_account.rs:4396
 msgid "Penguin Mail stops waiting after ten minutes."
 msgstr "Penguin Mail hört nach zehn Minuten auf zu warten."
 
-#: app/src/ui/add_account.rs:4408
+#: app/src/ui/add_account.rs:4419
 msgid "Canceling…"
 msgstr "Wird abgebrochen …"
 
-#: app/src/ui/add_account.rs:4472
+#: app/src/ui/add_account.rs:4483
 msgid "{account} is added"
 msgstr "{account} wurde hinzugefügt"
 
-#: app/src/ui/add_account.rs:4492
+#: app/src/ui/add_account.rs:4503
 msgid "{account} is ready"
 msgstr "{account} ist bereit"
 
 #. Translators: the button that goes back to a step of the Google project setup.
-#: app/src/ui/add_account.rs:4650
+#: app/src/ui/add_account.rs:4661
 msgid "Go to Step {number}"
 msgstr "Zu Schritt {number}"
 
-#: app/src/ui/add_account.rs:4806
+#: app/src/ui/add_account.rs:4817
 msgid ""
 "This server cannot tell its messages apart, so Penguin Mail cannot download "
 "from it safely."
@@ -12839,10 +12844,6 @@ msgstr ""
 #: app/src/ui/window.rs:3622
 msgid "Continue in your browser"
 msgstr "Im Browser fortfahren"
-
-#: app/src/ui/window.rs:3690
-msgid "This copy of Penguin Mail was built without Google sign-in."
-msgstr "Diese Ausgabe von Penguin Mail wurde ohne Google-Anmeldung gebaut."
 
 #: app/src/ui/window.rs:3712
 msgid "Get a Release"

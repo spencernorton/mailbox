@@ -284,7 +284,11 @@ fn http_client(https_only: bool) -> Result<reqwest::Client, DavError> {
         // where `same_site` allows.
         .redirect(reqwest::redirect::Policy::none())
         .timeout(REQUEST_LIMIT)
-        .user_agent(concat!("Penguin Mail/", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!(
+            "{}/{}",
+            mailrs_domain::brand::name(),
+            env!("CARGO_PKG_VERSION")
+        ))
         .build()
         .map_err(|err| DavError::Network(err.to_string()))
 }
