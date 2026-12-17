@@ -2381,9 +2381,6 @@ impl Dialog {
         // The band follows the page on screen.
         let shown = on(|this| this.show_band());
         self.nav.connect_visible_page_notify(move |_| shown());
-        let left_consent = on(|this| this.left_consent());
-        self.nav
-            .connect_visible_page_notify(move |_| left_consent());
         // Back from the lookup page ends the lookup: Continue works again,
         // and an answer that comes later does not push the password page
         // over the address the person went back to.
@@ -2510,20 +2507,15 @@ impl Dialog {
         }
         // A page already under the one on screen is gone back to, so the
         // stack never holds a page twice.
-        if self.in_stack(tag) {
+        let stacked = (0..self.nav.navigation_stack().n_items())
+            .filter_map(|i| self.nav.navigation_stack().item(i))
+            .filter_map(|page| page.downcast::<adw::NavigationPage>().ok())
+            .any(|page| page.tag().as_deref() == Some(tag));
+        if stacked {
             self.nav.pop_to_tag(tag);
         } else {
             self.nav.push_by_tag(tag);
         }
-    }
-
-    /// Whether page `tag` is on the stack, on screen or under it.
-    fn in_stack(&self, tag: &str) -> bool {
-        let stack = self.nav.navigation_stack();
-        (0..stack.n_items())
-            .filter_map(|i| stack.item(i))
-            .filter_map(|page| page.downcast::<adw::NavigationPage>().ok())
-            .any(|page| page.tag().as_deref() == Some(tag))
     }
 
     /// A tile: the browser for Google and Microsoft, the address page for
@@ -3830,8 +3822,15 @@ impl Dialog {
     }
 
     /// Opens the own Google project setup at `start`, over the page on
-    /// screen, and answers the page it opened.
+    /// screen, or over the one under a browser page, and answers the page
+    /// it opened.
     fn open_own(self: &Rc<Self>, start: OwnStart) -> OwnStep {
+        // The setup never opens over the browser page: the sign-in at its
+        // end pushes the browser page, which would go back to this one and
+        // drop the setup's pages.
+        if self.showing() == Some("browser") {
+            self.nav.pop();
+        }
         let (at, resumed) = match start {
             OwnStart::Resume => {
                 let at = own_project::resume_at(self.core.google_setup_step());

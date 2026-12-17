@@ -437,7 +437,10 @@ impl Dialog {
         self.fit_consent_note(&account);
         self.consenting.replace(Some(account));
         self.set_band(route_page::CONSENT_TAG, Step::Address, None, None);
-        self.push(route_page::CONSENT_TAG);
+        // The account is added, so the consent page is the only page, as
+        // when Connect opens it: there is nothing to go back to, and the
+        // setup it opens is the only one on the stack.
+        self.nav.replace_with_tags(&[route_page::CONSENT_TAG]);
         self.window.set_focus(Some(&self.consent.continue_button));
     }
 
@@ -504,12 +507,6 @@ impl Dialog {
         glib::spawn_future_local(async move {
             let start = this.consent_start(&account).await;
             if this.asking.wants(ticket) && this.showing() == Some("browser") {
-                // The setup opens over the consent page, so the sign-in at
-                // its end pushes a browser page above it instead of going
-                // back to this one.
-                if matches!(start, ConsentStart::Setup(_)) {
-                    this.back_to(route_page::CONSENT_TAG);
-                }
                 this.start_consent(account, start);
             }
         });
@@ -531,24 +528,6 @@ impl Dialog {
             ConsentStart::Google => {
                 self.run_browser(Browser::Google, None, Flow::Consent(account), None);
             }
-        }
-    }
-
-    /// Leaves the consent once Back went past its page to a page outside
-    /// the setup. A setup page still under that one then signs in as the
-    /// route page says, and offers the other way to sign in again. The
-    /// setup's Start Over, which keeps only its own pages, stays with the
-    /// consent.
-    pub(super) fn left_consent(&self) {
-        if !self.own_consenting.get() || self.in_stack(route_page::CONSENT_TAG) {
-            return;
-        }
-        let in_setup = self.showing().is_none_or(|tag| {
-            tag == "browser" || self.own.pages().iter().any(|(own, _)| *own == tag)
-        });
-        if !in_setup {
-            self.own_consenting.set(false);
-            self.own.signing_again(self.signing_again.get());
         }
     }
 
