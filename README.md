@@ -31,7 +31,7 @@
 
 ## What it does
 
-**Every account in one place.** Microsoft 365 and Outlook.com sign in through Microsoft's own page, and Gmail, IMAP, POP3 and JMAP accounts sit beside them with their calendars and contacts. Sync runs from the tray, so new mail arrives while the window is closed.
+**Every account in one place.** Microsoft 365 and Outlook.com sign in through Microsoft's own page, Gmail through a free Google project of your own that Mailbox walks you through, and IMAP, POP3 and JMAP accounts sit beside them with their calendars and contacts. Sync runs from the tray, so new mail arrives while the window is closed.
 
 **Meetings that fit everyone.** An event opens in a window of its own that draws the day for you and each guest from their free/busy. Best times recommends the five best times in the next two weeks, inside everyone's working hours and time zones, and says why each one ranks where it does; Use moves the meeting there.
 
@@ -56,15 +56,20 @@ sudo apt install mailbox
 
 ```sh
 scripts/ci-deps.sh
-cargo run --release -p mailrs --features packaging-norvi
+PENGUIN_MAIL_MICROSOFT_CLIENT_ID=c321f746-3b83-4493-947b-9019ce9193cf \
+  cargo run --release -p mailrs --features packaging-norvi
 ```
+
+*The ID is Mailbox's public Microsoft client, the one `debian/rules` builds the package with; without it Microsoft sign-in is hidden.*
 
 Mailbox is published as a Debian package for Ubuntu 26.04 only; there is no Flatpak, Snap or macOS build of it.
 
 ## Documentation
 
 - [CHANGELOG.md](CHANGELOG.md) — what changed in each release.
-- [docs/setup.md](docs/setup.md) — adding accounts, and bringing your own Google project.
+- [docs/setup.md](docs/setup.md) — adding accounts, Microsoft 365 accounts whose organization must approve Mailbox, and the config file.
+- [docs/gmail-own-project.md](docs/gmail-own-project.md) — Gmail with your own Google project, step by step.
+- [docs/privacy-policy.md](docs/privacy-policy.md) — what Mailbox accesses, where it goes, and how it is protected.
 - [docs/search.md](docs/search.md) — how search ranks results and what it reads.
 - [docs/plugins.md](docs/plugins.md) — writing and running plugins.
 - [docs/assistant.md](docs/assistant.md) — the built-in assistant.
@@ -77,10 +82,11 @@ Mailbox is published as a Debian package for Ubuntu 26.04 only; there is no Flat
 |---|---|
 | `~/.local/share/penguin-mail/` | The local store of mail, calendars and contacts (`mailrs.db`), private to your user (`0700`) |
 | `~/.config/penguin-mail/` | Settings (`settings.toml`, `config.toml`) and plugins |
+| `~/.local/share/penguin-mail/models/` | The search model, downloaded once while Search by Meaning is on |
 | `~/.cache/penguin-mail/` | Contact photos, sender pictures and other caches |
 | The desktop keyring (Secret Service) | Passwords and sign-in tokens |
 
-Mailbox connects only to your own mail and calendar servers, to Microsoft's and Google's sign-in pages for those accounts, to a sender's own website or a public icon service for sender pictures, and to an AI provider only if you set one up for the assistant; nothing goes to NorviTech.
+Mailbox connects only to your own mail and calendar servers, to Microsoft's and Google's sign-in pages for those accounts, to a sender's own website or a public icon service for sender pictures, to Hugging Face once for the search model, and to an AI provider only if you set one up for the assistant; nothing goes to NorviTech. The [privacy policy](docs/privacy-policy.md) has the details.
 
 ## Contributing and support
 

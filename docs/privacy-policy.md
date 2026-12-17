@@ -1,57 +1,22 @@
-# Penguin Mail privacy policy
+# Mailbox privacy policy
 
-Last updated: 9 October 2026
+Last updated: 17 December 2026
 
-Penguin Mail is a mail and calendar app for Linux and macOS, published by
-Pivotd (https://pivotd.com), at https://penguin-mail.com. It works with Google
-accounts, through Google's APIs, with Microsoft accounts, through Microsoft
-Graph, and with other mail providers over IMAP and SMTP. It runs on your
-own computer. This policy explains what it accesses, where that data goes,
-and how it is protected.
+Mailbox is a mail and calendar app for Ubuntu, published by NorviTech
+(https://norvitech.com/mailbox/). It is NorviTech's build of Penguin Mail.
+It works with Microsoft accounts through Microsoft Graph, with Gmail
+accounts through Google's APIs, GNOME Online Accounts or an app password,
+and with other mail providers over IMAP, POP3, SMTP and JMAP. It runs on
+your own computer. NorviTech runs no server for Mailbox and receives none
+of your mail, calendars, contacts or sign-in details. This policy explains
+what Mailbox accesses, where that data goes, and how it is protected.
 
-## What Penguin Mail accesses in a Google account
+## What Mailbox accesses in a Microsoft account
 
-You grant access through Google's own sign-in page. Adding an account asks
-for every permission Penguin Mail uses, in one visit:
-
-- `https://mail.google.com/`, to read your messages, labels and drafts so
-  it can show them; to change labels, so you can archive, star, and mark
-  mail read or unread; to move messages to the Trash; to save drafts and
-  send the messages you write; and to erase mail permanently when you
-  choose Delete Forever in the Trash.
-- `gmail.settings.basic`, to read and change your automatic reply, your
-  signature, and your Gmail filters, when you change them in Penguin Mail.
-- `contacts`, to show your contacts' names and photos and suggest
-  recipients, once you turn contacts on in Preferences, and to write a
-  contact to Google Contacts when you ask the assistant to add or change
-  one.
-- `calendar.events`, to read your calendars and show your events; to make,
-  change and delete events when you do so in Penguin Mail; to mark your
-  answer to a meeting invitation; to add the events in a calendar file you
-  open; to link a file you attach to an event; and to let the assistant
-  read and change events when you ask it.
-- `calendar.calendarlist`, to read the list of your calendars, so Penguin
-  Mail can show more than the primary one; to change a calendar's color or
-  hide it, when you do so in Penguin Mail; and to subscribe to a calendar
-  by its address or to a public holiday calendar, when you ask.
-- `calendar.calendars`, to make, rename and delete a calendar you own,
-  when you ask.
-- `drive.file`, to upload a file you attach to a calendar event to your
-  Google Drive, and to share that file with the event's guests when you
-  leave sharing on. It reaches only the files Penguin Mail itself put in
-  your Drive, never any other file there.
-
-You may leave any of these unticked on Google's screen. Penguin Mail then
-turns off the feature that needs it and says why where you would use that
-feature, with a Grant Access button that asks Google again. An account
-added before Penguin Mail asked for all of them at once gets a bar at the
-top of its mail list that names what it lacks and offers the same button.
-
-## What Penguin Mail accesses in a Microsoft account
-
-This covers Outlook.com, Hotmail, Live and Microsoft 365 accounts. You
-grant access through Microsoft's own sign-in page. Adding an account asks
-for every permission Penguin Mail uses, in one visit:
+This covers Outlook.com, Hotmail, Live and Microsoft 365 work or school
+accounts. You grant access on Microsoft's own sign-in page, to NorviTech's
+Microsoft Entra app. Adding an account asks for every permission Mailbox
+uses, in one visit:
 
 - `openid` and `User.Read`, to learn your address and whether the account
   is a personal one or an organization's.
@@ -59,47 +24,124 @@ for every permission Penguin Mail uses, in one visit:
   again.
 - `Mail.ReadWrite` and `Mail.Send`, to read your messages, folders and
   drafts so it can show them; to move, flag, categorize and delete mail
-  when you do so in Penguin Mail; to save drafts; and to send the messages
-  you write.
+  when you do so in Mailbox; to save drafts; and to send the messages you
+  write.
 - `MailboxSettings.ReadWrite`, to read and change your inbox rules, your
   Focused Inbox choices and your automatic reply, when you change them in
-  Penguin Mail.
+  Mailbox.
 - `Calendars.ReadWrite`, to read your calendars and show your events; to
-  make, change and delete events and calendars when you do so in Penguin
-  Mail; to answer a meeting invitation; and to let the assistant read and
-  change events when you ask it.
+  make, change and delete events and calendars when you do so in Mailbox;
+  to answer a meeting invitation; and to let the assistant read and change
+  events when you ask it.
 - `Contacts.ReadWrite`, to show your contacts' names and suggest
   recipients, once you turn contacts on in Preferences, and to add or
   change a contact when you ask the assistant to.
 
-You may leave any of these unticked on Microsoft's screen. Penguin Mail
-then turns off the feature that needs it and says why where you would use
-that feature, with a Grant Access button that asks Microsoft again.
+When you add a shared mailbox to a work or school account, Mailbox also
+asks for `Mail.ReadWrite.Shared` and `Mail.Send.Shared`, to read, manage
+and send the shared mailbox's mail as your organization allows you to.
+
+You may leave any of these unticked on Microsoft's screen. Mailbox then
+turns off the feature that needs it and says why where you would use that
+feature, with a Grant Access button that asks Microsoft again. Some
+organizations let only apps an administrator approved sign in; Mailbox
+then says your organization's administrator must approve it, and
+[the setup guide](setup.md#microsoft-365-at-work-or-school) explains what
+the administrator does.
 
 Your mail and events are downloaded from Microsoft straight to your
-computer and kept in the same local database as for a Google account.
-For these accounts Penguin Mail talks only to `graph.microsoft.com` and
-`login.microsoftonline.com`. Microsoft's refresh token stays in your
+computer. For these accounts Mailbox talks only to `graph.microsoft.com`
+and `login.microsoftonline.com`. Microsoft's refresh token stays in your
 desktop's keyring, as described below.
+
+## What Mailbox accesses in a Google account
+
+Mailbox signs in to Gmail in one of three ways, and you choose which when
+you add the account:
+
+- **Your own Google project.** You make a free Google Cloud project of
+  your own and give Mailbox its key; the setup in Mailbox opens each page
+  for you. You then grant access on Google's own sign-in page to that
+  project, not to NorviTech, and Mailbox reads your mail, calendars and
+  contacts through Google's Gmail, Calendar, People and Drive APIs with
+  the permissions below.
+- **GNOME Online Accounts.** When the Google account is already in
+  Ubuntu's Online Accounts, Mailbox asks Online Accounts for a sign-in
+  token and reads and sends mail over IMAP and SMTP at `imap.gmail.com`
+  and `smtp.gmail.com`.
+- **An app password.** Mailbox signs in over IMAP and SMTP at
+  `imap.gmail.com` and `smtp.gmail.com` with an app password you make in
+  your Google account, and keeps that password in your desktop's keyring.
+
+An account added through Online Accounts or an app password reads its
+calendar and contacts once you also grant access through your own Google
+project; until then Mailbox shows only its mail.
+
+Through your own Google project, Mailbox asks for every permission it
+uses, in one visit:
+
+- `https://mail.google.com/`, to read your messages, labels and drafts so
+  it can show them; to change labels, so you can archive, star, and mark
+  mail read or unread; to move messages to the Trash; to save drafts and
+  send the messages you write; and to erase mail permanently when you
+  choose Delete Forever in the Trash.
+- `gmail.settings.basic`, to read and change your automatic reply, your
+  signature, and your Gmail filters, when you change them in Mailbox.
+- `contacts`, to show your contacts' names and photos and suggest
+  recipients, once you turn contacts on in Preferences, and to write a
+  contact to Google Contacts when you ask the assistant to add or change
+  one.
+- `calendar.events`, to read your calendars and show your events; to make,
+  change and delete events when you do so in Mailbox; to mark your answer
+  to a meeting invitation; to add the events in a calendar file you open;
+  to link a file you attach to an event; and to let the assistant read and
+  change events when you ask it.
+- `calendar.calendarlist`, to read the list of your calendars, so Mailbox
+  can show more than the primary one; to change a calendar's color or hide
+  it, when you do so in Mailbox; and to subscribe to a calendar by its
+  address or to a public holiday calendar, when you ask.
+- `calendar.calendars`, to make, rename and delete a calendar you own,
+  when you ask.
+- `drive.file`, to upload a file you attach to a calendar event to your
+  Google Drive, and to share that file with the event's guests when you
+  leave sharing on. It reaches only the files Mailbox itself put in your
+  Drive, never any other file there.
+
+You may leave any of these unticked on Google's screen. Mailbox then turns
+off the feature that needs it and says why where you would use that
+feature, with a Grant Access button that asks Google again.
 
 ## Where your data goes
 
-- Your mail is downloaded from Google straight to your computer and kept in
-  a local database in your user folder: the last 30 days of mail plus
-  everything in your inbox.
-- Penguin Mail has no server of its own. No data is sent to Pivotd or to any
-  third party, and Penguin Mail contains no analytics, tracking or
-  advertising.
-- Penguin Mail connects to Google's Gmail, People, Calendar and Drive APIs,
-  to Microsoft Graph and Microsoft's sign-in service for a Microsoft
-  account, and to
-  GitHub once a day on Linux installs that check for a new version of the
-  app. The update check sends nothing about you or your mail. On macOS,
-  you download updates from the releases page yourself.
+- Your mail is downloaded from your provider straight to your computer and
+  kept in a local database in your user folder: by default the last 30
+  days of mail plus everything in your inbox.
+- Mailbox has no server of its own. No data is sent to NorviTech or to any
+  third party, and Mailbox contains no analytics, tracking or advertising.
+- Mailbox connects to your mail, calendar and contacts providers: Google's
+  sign-in service and its Gmail, People, Calendar and Drive APIs, or
+  Gmail's IMAP and SMTP servers, for a Google account; Microsoft Graph and
+  Microsoft's sign-in service for a Microsoft account; and the IMAP, POP3,
+  SMTP, JMAP, CalDAV, CardDAV and ManageSieve servers of any other account
+  you add.
+- **Search by Meaning** is on by default. The first time Mailbox starts
+  with it on, Mailbox downloads its search model, BAAI's
+  bge-small-en-v1.5 (about 130 MB), once from Hugging Face
+  (`huggingface.co` and its download servers) into
+  `~/.local/share/penguin-mail/models`. The download sends nothing about
+  you or your mail; Hugging Face sees an ordinary download from your
+  computer. The model runs on your computer, so indexing and searching
+  your mail stay there. Turning **Search by Meaning** off in Preferences
+  stops Mailbox using the model, and downloading it if it has not done so
+  yet; delete that folder to remove a model already downloaded.
+- Mailbox does not check for updates itself. APT updates it from
+  NorviTech's package repository, `apt.norvitech.com`, like any other
+  package on Ubuntu; the repository sees ordinary package downloads from
+  your computer and nothing from Mailbox.
 - When you choose to load remote images in a message, your computer fetches
   those images from wherever the sender hosted them. When you click
-  Unsubscribe, Penguin Mail contacts the address the mailing list gave for
-  that purpose.
+  Unsubscribe, Mailbox contacts the address the mailing list gave for that
+  purpose.
 - When **Automatic Company Logos** is on under Preferences → Appearance, your
   computer looks up a brand mark automatically as messages appear in the
   message list, open conversations, or contact cards, independent of the
@@ -113,76 +155,73 @@ desktop's keyring, as described below.
   cached locally in your user cache folder so each domain is checked rarely.
   Turning the switch off immediately cancels pending lookups and stops all
   domain logo requests.
-- When you add an account from a provider other than Google or Microsoft, Penguin Mail
-  looks for its mail servers using the part of your address after the @,
-  never the whole address. For a provider it knows, such as Fastmail or
-  iCloud, it asks nobody. Otherwise it asks your DNS servers for the
+- When you add an account from a provider other than Google or Microsoft,
+  Mailbox looks for its mail servers using the part of your address after
+  the @, never the whole address. For a provider it knows, such as Fastmail
+  or iCloud, it asks nobody. Otherwise it asks your DNS servers for the
   domain's mail records, and stops there when they point at a provider it
   knows. If they do not, it asks the domain's own web server and Mozilla's
   Thunderbird database (autoconfig.thunderbird.net) for its mail settings,
   asks the same of the company that receives the domain's mail, and tries
   to connect to the usual mail server names at the domain. It sends your
   password only to the servers you then sign in to.
-- After an account from another provider signs in, Penguin Mail looks for
-  the same provider's calendar, contacts and rules servers (CalDAV, CardDAV
-  and ManageSieve) the same way: through its own list of providers, the
+- After an account from another provider signs in, Mailbox looks for the
+  same provider's calendar, contacts and rules servers (CalDAV, CardDAV and
+  ManageSieve) the same way: through its own list of providers, the
   domain's DNS records and web server, and the mail server's own name. It
   signs in to one inside your address's domain with the account's login,
   and to one outside it only after you agree.
-- Penguin Mail has three AI features: the assistant, translation, and help
-  with unsubscribe pages. Each is off until you choose a model for it, and
-  each sends what it reads to the model chosen for it, which may run on
-  your own computer or at Anthropic. The assistant sends the messages it
-  reads to answer your request, and only when you ask it something.
-  Translation sends the message you asked to translate, and only when you
-  press Translate. Unsubscribe help sends a newsletter's unsubscribe page,
-  its address, title, visible text and form fields, together with the
-  address the newsletter was sent to, and only when you press Unsubscribe
-  and Penguin Mail's own rules cannot read that page. It never sends the
-  message itself. With a model running on
-  your own computer, your mail stays on your computer. With the Anthropic
-  API or Claude Code, it goes to Anthropic, under Anthropic's terms.
-  Penguin Mail does not use your data to train or improve any AI model.
+- Mailbox has three AI features: the assistant, translation, and help with
+  unsubscribe pages. Each is off until you choose a model for it, and each
+  sends what it reads to the model chosen for it, which may run on your own
+  computer or at Anthropic. The assistant sends the messages it reads to
+  answer your request, and only when you ask it something. Translation
+  sends the message you asked to translate, and only when you press
+  Translate. Unsubscribe help sends a newsletter's unsubscribe page, its
+  address, title, visible text and form fields, together with the address
+  the newsletter was sent to, and only when you press Unsubscribe and
+  Mailbox's own rules cannot read that page. It never sends the message
+  itself. With a model running on your own computer, your mail stays on
+  your computer. With the Anthropic API or Claude Code, it goes to
+  Anthropic, under Anthropic's terms. Mailbox does not use your data to
+  train or improve any AI model.
 - The assistant can search the web and read web pages. This is on for
   Claude and can be turned off under Web Search on the AI page. Each search
   sends its words to the search engine in use: Anthropic, when the
   assistant runs on Claude; Brave, when you chose Brave Search for a local
-  model; the SearXNG server you named; or Keenable, when you chose
-  Keenable for a local model. The words of a search come from
-  your request and can include what the assistant read in your mail. The
-  assistant asks you before it reads a page and shows the whole address.
-  When you allow it, the site that serves the page sees a request from
-  your computer, with everything in the address.
+  model; the SearXNG server you named; or Keenable, when you chose Keenable
+  for a local model. The words of a search come from your request and can
+  include what the assistant read in your mail. The assistant asks you
+  before it reads a page and shows the whole address. When you allow it,
+  the site that serves the page sees a request from your computer, with
+  everything in the address.
 - On the AI page you can add MCP servers: programs on your computer or
-  services on the web that give the assistant more tools. Penguin Mail adds
-  none by itself. A server you add receives what the assistant sends it in
-  each tool call, which can include text from your mail, and the assistant
-  asks you before each call unless you chose Always Allow for that tool.
-  What the server does with it is up to whoever runs the server.
+  services on the web that give the assistant more tools. Mailbox adds none
+  by itself. A server you add receives what the assistant sends it in each
+  tool call, which can include text from your mail, and the assistant asks
+  you before each call unless you chose Always Allow for that tool. What
+  the server does with it is up to whoever runs the server.
 - The assistant can follow skills, which are instruction folders you add
-  and turn on yourself. A skill's scripts run on your computer in a
-  sandbox that has no access to your mail, your keys or your home folder,
-  and no network unless you allow it for that skill. The assistant asks
-  before each script runs. Skill scripts are unavailable in the Flatpak,
-  snap and macOS app because their sandbox cannot run there.
+  and turn on yourself. A skill's scripts run on your computer in a sandbox
+  that has no access to your mail, your keys or your home folder, and no
+  network unless you allow it for that skill. The assistant asks before
+  each script runs.
 
 ## How your data is protected
 
-- **In transit.** Every connection to Google or Microsoft uses HTTPS with TLS. Sign-in
-  uses OAuth 2.0 with PKCE through your web browser, so Penguin Mail never
-  sees your Google or Microsoft password.
-- **Sign-in tokens.** Google's and Microsoft's refresh tokens, an IMAP account's password,
-  any assistant API keys, and the tokens of MCP servers you add are stored
-  in your desktop's credential store (Keychain on macOS, GNOME Keyring or
-  another Secret Service on Linux). The Flatpak keeps them in
-  its own encrypted store instead, through the Secret portal, so no other
-  app on your desktop can read them. Short-lived access tokens are kept in
-  memory only and never written to disk.
-- **Files on disk.** The folders Penguin Mail keeps its data in are readable
-  by your user account alone, and its configuration file is written the
-  same way. Penguin Mail does not add its own encryption to the local mail
-  database, so we recommend turning on full-disk encryption.
-- **Logs.** Penguin Mail writes problems to your system log so they can be
+- **In transit.** Every connection to Google or Microsoft uses HTTPS with
+  TLS. Sign-in uses OAuth 2.0 with PKCE through your web browser, so
+  Mailbox never sees your Google or Microsoft password.
+- **Sign-in tokens.** Google's and Microsoft's refresh tokens, the key of
+  your own Google project, an IMAP account's password, any assistant API
+  keys, and the tokens of MCP servers you add are stored in your desktop's
+  keyring (GNOME Keyring or another Secret Service). Short-lived access
+  tokens are kept in memory only and never written to disk.
+- **Files on disk.** The folders Mailbox keeps its data in are readable by
+  your user account alone, and its configuration file is written the same
+  way. Mailbox does not add its own encryption to the local mail database,
+  so we recommend turning on full-disk encryption.
+- **Logs.** Mailbox writes problems to your system log so they can be
   diagnosed. It masks email addresses there, keeping only their first
   letter and domain, and it never logs message text or sign-in tokens.
 - **Reading mail safely.** Messages are displayed with JavaScript turned off
@@ -190,37 +229,51 @@ desktop's keyring, as described below.
   by the page's own security policy, so senders cannot track when you open
   a message unless you allow images for it.
 - **Encryption and signatures.** OpenPGP and S/MIME are handled by your own
-  GnuPG installation. Penguin Mail never holds your private keys or asks
-  for their passphrases.
-- **Updates.** The in-app Linux updater downloads new versions from GitHub
-  over HTTPS and checks a published SHA-256 checksum before installing them.
-  On macOS, you download and replace the app yourself.
-- **Security reports.** Vulnerabilities can be reported privately, as
-  described at https://github.com/c9dev/penguin-mail/security.
+  GnuPG installation. Mailbox never holds your private keys or asks for
+  their passphrases.
+- **Updates.** APT checks the signature of NorviTech's package repository
+  before it installs an update.
+- **Security reports.** Vulnerabilities can be reported privately through
+  GitHub, as described at https://github.com/spencernorton/mailbox/security.
 
 ## Keeping and removing data
 
-Your data stays on your computer until you remove it. Removing an account in
-Penguin Mail deletes its downloaded mail and its sign-in token from your
-computer. On Linux, uninstalling the app and deleting
+Your data stays on your computer until you remove it. Removing an account
+in Mailbox deletes its downloaded mail and its sign-in token from your
+computer. Uninstalling Mailbox (`sudo apt remove mailbox`) and deleting
 `~/.local/share/penguin-mail`, `~/.config/penguin-mail` and
-`~/.cache/penguin-mail` removes everything else. On macOS, remove
-`Penguin Mail.app`, `~/Library/Application Support/penguin-mail` and
-`~/Library/Caches/penguin-mail`; remove its saved entries from Keychain too.
-To revoke Penguin Mail's access on Google's side, visit
-https://myaccount.google.com/permissions. On Microsoft's side, visit
-https://account.live.com/consent/Manage for a personal account, or your
-organization's My Apps page for a work or school account.
+`~/.cache/penguin-mail` removes everything else. Remove each account in
+Mailbox before you uninstall it, so that its sign-in entry leaves your
+keyring too; Passwords and Keys (Seahorse) lists any left behind, under
+`mailrs`, `penguin-mail-imap` and `penguin-mail-google-client`.
+
+To revoke Mailbox's access on Google's side, visit
+https://myaccount.google.com/permissions, or delete your Google project in
+Google Cloud. On Microsoft's side, visit
+https://account.live.com/consent/Manage for a personal account, or
+https://myapps.microsoft.com for a work or school account. An account
+added through GNOME Online Accounts is removed in Ubuntu's Settings, and
+an app password at https://myaccount.google.com/apppasswords.
 
 ## Google API Services User Data Policy
 
-Penguin Mail's use and transfer of information received from Google APIs
+Mailbox's use and transfer of information received from Google APIs
 adheres to the Google API Services User Data Policy, including the Limited
-Use requirements. Data from Google APIs is used only to provide the features
-you see in the app, is never sold, is never used for advertising, and is
-never used to develop, improve or train generalized AI or machine learning
-models.
+Use requirements. Data from Google APIs is used only to provide the
+features you see in the app, is never sold, is never used for advertising,
+and is never used to develop, improve or train generalized AI or machine
+learning models.
+
+## Changes to this policy
+
+When Mailbox starts to access or send anything this policy does not
+describe, this policy changes first, with a new date at the top, and the
+release notes say so.
 
 ## Contact
 
-Questions about this policy: support@penguin-mail.com.
+This policy is also published at https://norvitech.com/mailbox/privacy/,
+with NorviTech's contact address. Ask about it in
+[Discussions](https://github.com/spencernorton/mailbox/discussions), or
+report a security problem privately as described at
+https://github.com/spencernorton/mailbox/security.
