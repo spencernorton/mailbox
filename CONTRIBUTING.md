@@ -65,6 +65,7 @@ build is plain Penguin Mail. The Debian package builds with
 cargo test --workspace                                                # no network
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p mailrs --all-targets --features packaging-norvi -- -D warnings
+cargo clippy -p mailrs-cli --all-targets --features packaging-norvi -- -D warnings
 scripts/update-po.sh --check                                          # translation template current
 scripts/metainfo.sh --check                                           # release list matches CHANGELOG.md
 scripts/a11y-names.sh                                                 # every control has a name

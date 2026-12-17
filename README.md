@@ -101,6 +101,7 @@ Mailbox connects only to your own mail and calendar servers, to Microsoft's and 
 cargo test --workspace                                                # no network needed
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p mailrs --all-targets --features packaging-norvi -- -D warnings
+cargo clippy -p mailrs-cli --all-targets --features packaging-norvi -- -D warnings
 scripts/update-po.sh --check && scripts/metainfo.sh --check
 dpkg-buildpackage -us -uc -b -d && lintian --fail-on error,warning ../mailbox_*.deb
 ```
