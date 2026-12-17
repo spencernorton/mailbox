@@ -172,7 +172,11 @@ impl JmapClient {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .referer(false)
-            .user_agent(concat!("Penguin Mail/", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!(
+                "{}/{}",
+                mailrs_domain::brand::name(),
+                env!("CARGO_PKG_VERSION")
+            ))
             .connect_timeout(Duration::from_secs(20))
             .build()
             .map_err(network)?;

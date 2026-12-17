@@ -7,12 +7,19 @@
 //! stay shared with upstream; the name is swapped after translation, in
 //! [`crate::translate`]. Languages that inflect the name, such as Turkish
 //! suffixes or Korean particles, need endings that fit the new name, which
-//! the brand lists as [`Brand::forms`].
+//! the brand lists as [`Brand::forms`]. A sentence that sends a person to
+//! upstream's releases sends them to the build's own.
 
 use std::sync::OnceLock;
 
 /// The name upstream's sentences and lettering carry.
 pub const UPSTREAM_NAME: &str = "Penguin Mail";
+
+/// Upstream's releases, as its sentences name them: a host and a path.
+pub const UPSTREAM_RELEASES: &str = "github.com/c9dev/penguin-mail/releases";
+
+/// Upstream's website.
+pub const UPSTREAM_WEBSITE: &str = "https://penguin-mail.com";
 
 /// A downstream build's own name and lettering.
 #[derive(Debug)]
@@ -27,6 +34,11 @@ pub struct Brand {
     /// `#` are notes. A form is swapped only where it ends a word; every
     /// other mention takes the plain name.
     pub forms: &'static str,
+    /// Where this build's releases are, written as [`UPSTREAM_RELEASES`]
+    /// is, which it replaces in every translated sentence.
+    pub releases: &'static str,
+    /// The build's website, which it gives the servers it registers with.
+    pub website: &'static str,
 }
 
 static BRAND: OnceLock<Brand> = OnceLock::new();
@@ -43,6 +55,11 @@ pub fn name() -> &'static str {
     BRAND.get().map_or(UPSTREAM_NAME, |brand| brand.name)
 }
 
+/// The app's website: the build's own, or upstream's.
+pub fn website() -> &'static str {
+    BRAND.get().map_or(UPSTREAM_WEBSITE, |brand| brand.website)
+}
+
 /// The build's own lettering, when it named itself.
 pub(crate) fn wordmark() -> Option<&'static str> {
     BRAND.get().map(|brand| brand.wordmark)
@@ -52,8 +69,17 @@ pub(crate) fn wordmark() -> Option<&'static str> {
 /// one.
 pub fn renamed(text: String) -> String {
     match BRAND.get() {
-        Some(brand) => rename(text, brand.name, brand.forms),
+        Some(brand) => relinked(rename(text, brand.name, brand.forms), brand.releases),
         None => text,
+    }
+}
+
+/// `text` with upstream's releases swapped for `releases`.
+pub fn relinked(text: String, releases: &str) -> String {
+    if text.contains(UPSTREAM_RELEASES) {
+        text.replace(UPSTREAM_RELEASES, releases)
+    } else {
+        text
     }
 }
 
@@ -122,6 +148,23 @@ mod tests {
     #[test]
     fn text_without_the_name_is_left_alone() {
         assert_eq!(named("Archive"), "Archive");
+    }
+
+    #[test]
+    fn a_named_build_sends_people_to_its_own_releases() {
+        let ours = "github.com/norvi/mailbox/releases";
+        assert_eq!(
+            relinked(
+                "Get a release from github.com/c9dev/penguin-mail/releases.".to_string(),
+                ours
+            ),
+            "Get a release from github.com/norvi/mailbox/releases."
+        );
+        assert_eq!(
+            relinked("See github.com/c9dev/penguin-mail".to_string(), ours),
+            "See github.com/c9dev/penguin-mail",
+            "only the releases page is swapped"
+        );
     }
 
     #[test]

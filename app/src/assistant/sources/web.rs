@@ -31,9 +31,6 @@ use crate::settings::{AiProvider, AiSettings, Feature, Settings, WebSearch};
 pub const BRAVE_BASE: &str = "https://api.search.brave.com";
 /// Keenable's API, which the tests point elsewhere.
 pub const KEENABLE_BASE: &str = "https://api.keenable.ai";
-/// The name Keenable files a search under. Its keyless endpoint refuses a
-/// request that does not name the app making it.
-const KEENABLE_TITLE: &str = "Penguin Mail";
 /// Characters of a Keenable result's snippet the model reads. Keenable
 /// sends a few thousand characters of the page where the other engines send
 /// a line or two, and like a page, a search stays in the chat.
@@ -222,11 +219,19 @@ fn builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .timeout(TIMEOUT)
         .connect_timeout(Duration::from_secs(10))
-        .user_agent(concat!(
-            "PenguinMail/",
-            env!("CARGO_PKG_VERSION"),
-            " (+https://github.com/c9dev/penguin-mail)"
-        ))
+        .user_agent(agent())
+}
+
+/// What the assistant's web requests call themselves: the build's name,
+/// its version and its repository.
+fn agent() -> String {
+    let links = crate::packaging::LINKS;
+    format!(
+        "{}/{} (+{})",
+        links.agent,
+        env!("CARGO_PKG_VERSION"),
+        links.repository
+    )
 }
 
 /// Looks a host name up and gives back its addresses.
@@ -448,7 +453,10 @@ pub async fn search(
                 .header("X-API-Key", key),
             None => client.post(format!("{base}/v1/search/public")),
         }
-        .header("X-Keenable-Title", KEENABLE_TITLE)
+        // The name Keenable files a search under, the build's own. Its
+        // keyless endpoint refuses a request that does not name the app
+        // making it.
+        .header("X-Keenable-Title", mailrs_domain::brand::name())
         .json(&json!({"query": query, "max_results": count})),
     };
     let response = request

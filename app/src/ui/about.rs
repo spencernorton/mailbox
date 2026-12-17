@@ -10,8 +10,8 @@ use mailrs_domain::translate::{fill, gettext};
 
 use crate::update::State;
 
-pub(crate) const REPOSITORY: &str = "https://github.com/c9dev/penguin-mail";
-pub(crate) const DONATE_URL: &str = "https://github.com/sponsors/g0shed";
+pub(crate) const REPOSITORY: &str = crate::packaging::LINKS.repository;
+pub(crate) const DONATE_URL: &str = crate::packaging::LINKS.donate;
 
 pub struct About {
     pub dialog: adw::Dialog,
@@ -51,8 +51,13 @@ impl About {
 
         // A link, so the name opens the studio's site as the rows below
         // open theirs.
+        let crate::packaging::Links {
+            developer,
+            developer_site,
+            ..
+        } = crate::packaging::LINKS;
         let developer = gtk::Label::builder()
-            .label(r#"<a href="https://pivotd.com">Pivotd</a>"#)
+            .label(format!(r#"<a href="{developer_site}">{developer}</a>"#))
             .use_markup(true)
             .build();
         content.append(&developer);
@@ -175,7 +180,11 @@ impl About {
             None,
             format!("{REPOSITORY}/blob/main/CHANGELOG.md"),
         );
-        link(gettext("Website"), None, REPOSITORY.into());
+        link(
+            gettext("Website"),
+            None,
+            crate::packaging::LINKS.website.into(),
+        );
         link(gettext("Donate"), None, DONATE_URL.into());
         link(
             gettext("Report a Problem"),

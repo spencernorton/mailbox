@@ -735,3 +735,15 @@ fn local_addresses_include_every_private_and_special_range() {
         assert!(!is_local_ip(ip.parse().unwrap()), "{ip} is public");
     }
 }
+
+#[test]
+fn web_requests_name_the_build_and_its_repository() {
+    let links = crate::packaging::LINKS;
+    let agent = agent();
+    assert!(agent.starts_with(&format!("{}/", links.agent)), "{agent}");
+    assert!(agent.contains(env!("CARGO_PKG_VERSION")), "{agent}");
+    assert!(
+        agent.ends_with(&format!("(+{})", links.repository)),
+        "{agent}"
+    );
+}

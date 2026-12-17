@@ -193,7 +193,11 @@ fn http() -> Result<reqwest::Client, JmapError> {
     reqwest::Client::builder()
         .timeout(TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("Penguin Mail/", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!(
+            "{}/{}",
+            mailrs_domain::brand::name(),
+            env!("CARGO_PKG_VERSION")
+        ))
         .build()
         .map_err(network)
 }
@@ -331,8 +335,8 @@ async fn register_over(
         .ok_or_else(|| JmapError::Forbidden("the server registers no clients".into()))?;
     let endpoint = secure(endpoint, transport)?;
     let body = json!({
-        "client_name": "Penguin Mail",
-        "client_uri": "https://penguin-mail.com",
+        "client_name": mailrs_domain::brand::name(),
+        "client_uri": mailrs_domain::brand::website(),
         "redirect_uris": [redirect_uri],
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],

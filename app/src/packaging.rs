@@ -68,6 +68,61 @@ pub const NORVI_BRAND: mailrs_domain::brand::Brand = mailrs_domain::brand::Brand
     name: "Mailbox",
     wordmark: include_str!("../data/norvi/wordmark.svg"),
     forms: include_str!("../data/norvi/name-forms.tsv"),
+    releases: "github.com/spencernorton/mailbox/releases",
+    website: MAILBOX_LINKS.website,
+};
+
+/// Where a build's own links lead: who makes it, its source, its site,
+/// its donations, and the guides its help buttons open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Links {
+    /// Who makes this build, as the About window names them.
+    pub developer: &'static str,
+    pub developer_site: &'static str,
+    /// The source repository, which holds the changelog, the issues, the
+    /// licence and the releases.
+    pub repository: &'static str,
+    /// The product's own page.
+    pub website: &'static str,
+    pub donate: &'static str,
+    /// The setup guide, whose sections help links open by their anchors.
+    pub setup_guide: &'static str,
+    /// The help for the setup of a Google project of the person's own,
+    /// whose six steps are at `#step-1` to `#step-6`.
+    pub own_project_help: &'static str,
+    /// The name the assistant's web requests give before the version.
+    pub agent: &'static str,
+}
+
+/// Penguin Mail's links, for every build but Mailbox.
+pub const PENGUIN_MAIL_LINKS: Links = Links {
+    developer: "Pivotd",
+    developer_site: "https://pivotd.com",
+    repository: "https://github.com/c9dev/penguin-mail",
+    website: "https://github.com/c9dev/penguin-mail",
+    donate: "https://github.com/sponsors/g0shed",
+    setup_guide: "https://github.com/c9dev/penguin-mail/blob/main/docs/setup.md",
+    own_project_help: "https://penguin-mail.com/help/gmail-own-project",
+    agent: "PenguinMail",
+};
+
+/// Mailbox's links: NorviTech's site and the Mailbox repository.
+pub const MAILBOX_LINKS: Links = Links {
+    developer: "NorviTech",
+    developer_site: "https://norvitech.com",
+    repository: "https://github.com/spencernorton/mailbox",
+    website: "https://norvitech.com/mailbox/",
+    donate: "https://buy.stripe.com/8x26oH2U44f65TRe574wM04",
+    setup_guide: "https://github.com/spencernorton/mailbox/blob/main/docs/setup.md",
+    own_project_help: "https://github.com/spencernorton/mailbox/blob/main/docs/gmail-own-project.md",
+    agent: "Mailbox",
+};
+
+/// This build's links.
+pub const LINKS: Links = if cfg!(feature = "packaging-norvi") {
+    MAILBOX_LINKS
+} else {
+    PENGUIN_MAIL_LINKS
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,6 +244,146 @@ impl UpdatedBy {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_build_uses_its_own_links() {
+        let expected = if cfg!(feature = "packaging-norvi") {
+            MAILBOX_LINKS
+        } else {
+            PENGUIN_MAIL_LINKS
+        };
+        assert_eq!(LINKS, expected);
+    }
+
+    /// Mailbox sends its people to its own project and to NorviTech, never
+    /// to Penguin Mail's issues, donations or help.
+    #[test]
+    fn mailbox_links_lead_to_mailbox() {
+        let Links {
+            developer,
+            developer_site,
+            repository,
+            website,
+            donate,
+            setup_guide,
+            own_project_help,
+            agent,
+        } = MAILBOX_LINKS;
+        assert_eq!((developer, agent), ("NorviTech", "Mailbox"));
+        for link in [
+            developer_site,
+            repository,
+            website,
+            donate,
+            setup_guide,
+            own_project_help,
+        ] {
+            assert!(link.starts_with("https://"), "{link}");
+            for upstream in ["c9dev", "penguin-mail", "pivotd", "g0shed"] {
+                assert!(!link.contains(upstream), "{link} names {upstream}");
+            }
+        }
+        for guide in [setup_guide, own_project_help] {
+            assert!(
+                guide.starts_with(&format!("{repository}/blob/main/docs/")),
+                "{guide}"
+            );
+            assert!(
+                !guide.contains('#'),
+                "help links add their own anchor: {guide}"
+            );
+        }
+    }
+
+    /// The help buttons of the own project setup open `#step-1` to
+    /// `#step-6` of Mailbox's guide, which has an anchor for each.
+    #[test]
+    fn the_gmail_guide_holds_every_step_the_setup_opens() {
+        assert!(
+            MAILBOX_LINKS
+                .own_project_help
+                .ends_with("/blob/main/docs/gmail-own-project.md"),
+            "{}",
+            MAILBOX_LINKS.own_project_help
+        );
+        let guide = include_str!("../../docs/gmail-own-project.md");
+        for n in 1..=6 {
+            assert!(crate::own_project::Step::of_number(n).is_some(), "step {n}");
+            let anchor = format!("<a id=\"step-{n}\"></a>");
+            assert!(guide.contains(&anchor), "the guide lacks {anchor}");
+        }
+        assert!(crate::own_project::Step::of_number(7).is_none());
+    }
+
+    /// debian/rules gives the software centre listing the links the About
+    /// window opens, so the two say the same.
+    #[test]
+    fn the_package_listing_takes_mailboxs_links() {
+        let rules = include_str!("../../debian/rules");
+        let issues = format!("{}/issues", MAILBOX_LINKS.repository);
+        for (kind, url) in [
+            ("homepage", MAILBOX_LINKS.website),
+            ("bugtracker", issues.as_str()),
+            ("help", MAILBOX_LINKS.setup_guide),
+            ("vcs-browser", MAILBOX_LINKS.repository),
+            ("donation", MAILBOX_LINKS.donate),
+        ] {
+            let line = format!("<url type=\"{kind}\">{url}</url>");
+            assert!(rules.contains(&line), "debian/rules lacks {line}");
+        }
+        let developer = format!("<name translate=\"no\">{}</name>", MAILBOX_LINKS.developer);
+        assert!(rules.contains(&developer), "debian/rules lacks {developer}");
+    }
+
+    /// debian/rules takes the listing's screenshots from this repository,
+    /// where each one is a file, with Mailbox's own inbox in place of
+    /// Penguin Mail's.
+    #[test]
+    fn the_package_listing_shows_mailboxs_screenshots() {
+        let rules = include_str!("../../debian/rules");
+        let listing = include_str!("../data/io.github.c9dev.PenguinMail.metainfo.xml");
+        let theirs = "https://raw.githubusercontent.com/c9dev/penguin-mail/main/";
+        let ours = "https://raw.githubusercontent.com/spencernorton/mailbox/main/";
+        let every = format!("s|{theirs}|{ours}|");
+        assert!(rules.contains(&every), "debian/rules lacks {every}");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut shown = 0;
+        for image in listing.split("<image>").skip(1) {
+            let url = image.split("</image>").next().expect("a closed image");
+            let path = url
+                .strip_prefix(theirs)
+                .expect("a screenshot upstream keeps");
+            // The inbox, light and dark, is Mailbox's own picture.
+            let path = match path {
+                "docs/screenshots/inbox.png" => "docs/screenshots/mailbox-light.png",
+                "docs/screenshots/dark.png" => "docs/screenshots/mailbox-dark.png",
+                other => other,
+            };
+            if path.ends_with("mailbox-light.png") || path.ends_with("mailbox-dark.png") {
+                let swap = format!("{ours}{path}<|");
+                assert!(rules.contains(&swap), "debian/rules lacks {swap}");
+            }
+            assert!(
+                root.join(path).is_file(),
+                "{path} is not in this repository"
+            );
+            shown += 1;
+        }
+        assert!(shown > 0, "the listing shows screenshots");
+    }
+
+    #[test]
+    fn penguin_mail_keeps_its_links() {
+        assert_eq!(
+            PENGUIN_MAIL_LINKS.repository,
+            "https://github.com/c9dev/penguin-mail"
+        );
+        assert_eq!(
+            PENGUIN_MAIL_LINKS.own_project_help,
+            "https://penguin-mail.com/help/gmail-own-project"
+        );
+        assert_eq!(PENGUIN_MAIL_LINKS.agent, "PenguinMail");
+    }
+
     #[cfg(feature = "packaging-norvi")]
     #[test]
     fn the_norvi_lettering_is_one_outlined_wordmark() {
@@ -238,6 +433,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every catalogue keeps upstream's releases word for word, so each
+    /// sentence that names them names Mailbox's instead.
+    #[cfg(feature = "packaging-norvi")]
+    #[test]
+    fn every_sentence_naming_upstreams_releases_names_mailboxs() {
+        use mailrs_domain::brand::{UPSTREAM_RELEASES, relinked};
+        assert_eq!(
+            format!("https://{}", NORVI_BRAND.releases),
+            format!("{}/releases", MAILBOX_LINKS.repository)
+        );
+        assert_eq!(NORVI_BRAND.website, MAILBOX_LINKS.website);
+        let dir = format!("{}/../po", env!("CARGO_MANIFEST_DIR"));
+        let mut named = 0;
+        for entry in std::fs::read_dir(&dir).expect("the catalogues") {
+            let path = entry.expect("a catalogue").path();
+            if path.extension().is_none_or(|ext| ext != "po") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("the catalogue");
+            for translated in msgstrs(&text) {
+                // The header names upstream's issues for translators, and
+                // no one reads it in the app.
+                if translated.contains("Project-Id-Version:")
+                    || !translated.contains("c9dev/penguin-mail")
+                {
+                    continue;
+                }
+                named += 1;
+                let ours = relinked(translated.clone(), NORVI_BRAND.releases);
+                assert!(
+                    ours.contains(NORVI_BRAND.releases) && !ours.contains("c9dev"),
+                    "{}: {translated:?} does not name {UPSTREAM_RELEASES} as it is",
+                    path.display()
+                );
+            }
+        }
+        assert!(named > 0, "the catalogues name upstream's releases");
     }
 
     /// The translated strings of a catalogue, each msgstr's lines joined.
