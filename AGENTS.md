@@ -35,6 +35,7 @@ how changes are made here; `CONTRIBUTING.md` has the detail.
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p mailrs --all-targets --features packaging-norvi -- -D warnings
+cargo clippy -p mailrs-cli --all-targets --features packaging-norvi -- -D warnings
 scripts/update-po.sh --check
 scripts/metainfo.sh --check
 scripts/a11y-names.sh

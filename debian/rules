@@ -18,7 +18,7 @@ override_dh_auto_configure:
 
 override_dh_auto_build:
 	cargo build --release --locked -p mailrs -p mailrs-cli \
-		--features mailrs/packaging-norvi
+		--features mailrs/packaging-norvi,mailrs-cli/packaging-norvi
 
 # CI runs the test suite before it builds the package.
 override_dh_auto_test:

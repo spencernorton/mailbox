@@ -45,6 +45,7 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo clippy -p mailrs --all-targets --locked --features packaging-norvi -- -D warnings
+          cargo clippy -p mailrs-cli --all-targets --locked --features packaging-norvi -- -D warnings
       - name: Translations, release list and metadata
         run: |
           cargo install --locked xtr --version 0.1.11
@@ -67,6 +68,7 @@ jobs:
         run: |
           apt-get install -y -qq --no-install-recommends ./dist/*.deb
           mailbox --version
+          mailbox-cli --version | grep '^mailbox-cli '
           scripts/smoke-start.sh /usr/bin/mailbox
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

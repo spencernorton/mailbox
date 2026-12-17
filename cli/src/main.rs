@@ -27,12 +27,27 @@ use mailrs_sync::sign_in::google_signed_in;
 /// How long `account add` waits for the browser.
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// The app this command serves and the command a person types. The
+/// NorviTech build installs them as Mailbox and `mailbox-cli`, and keeps
+/// `penguin-mail-cli` as a link to it.
+const APP: &str = if cfg!(feature = "packaging-norvi") {
+    "Mailbox"
+} else {
+    "Penguin Mail"
+};
+const COMMAND: &str = if cfg!(feature = "packaging-norvi") {
+    "mailbox-cli"
+} else {
+    "penguin-mail-cli"
+};
+const ABOUT: &str = if cfg!(feature = "packaging-norvi") {
+    "Sync Gmail accounts into the Mailbox store and inspect it"
+} else {
+    "Sync Gmail accounts into the Penguin Mail store and inspect it"
+};
+
 #[derive(Parser)]
-#[command(
-    name = "penguin-mail-cli",
-    version,
-    about = "Sync Gmail accounts into the Penguin Mail store and inspect it"
-)]
+#[command(name = COMMAND, version, about = ABOUT)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -195,7 +210,7 @@ async fn connect(connector: &Connector, account: &Account) -> Result<AccountServ
         Connected::Ready(services) => Ok(services),
         Connected::NeedsSignIn(lacks) => Err(match (account.provider, lacks) {
             (Provider::Gmail, Lacks::Client) => {
-                anyhow!("{email} needs to sign in again: run `penguin-mail-cli account add`")
+                anyhow!("{email} needs to sign in again: run `{COMMAND} account add`")
             }
             (Provider::Gmail, Lacks::Secret) => anyhow!("{email}: {}", BackendError::NeedsReauth),
             (Provider::Microsoft, Lacks::Client) => {
@@ -203,7 +218,7 @@ async fn connect(connector: &Connector, account: &Account) -> Result<AccountServ
                     "{email}: this build has no Microsoft client, so it cannot sync this account"
                 )
             }
-            _ => anyhow!("{email}: needs to sign in again in Penguin Mail"),
+            _ => anyhow!("{email}: needs to sign in again in {APP}"),
         }),
     }
 }
@@ -216,7 +231,7 @@ async fn add_account(db: &Db) -> Result<()> {
         Some(Ok(own)) => own,
         Some(Err(half)) => return Err(half.clone().into()),
         None => bail!(
-            "Gmail mail needs your own Google project or a password from Google. Add the account in Penguin Mail, or set PENGUIN_MAIL_GOOGLE_CLIENT_ID and PENGUIN_MAIL_GOOGLE_CLIENT_SECRET to your project's key."
+            "Gmail mail needs your own Google project or a password from Google. Add the account in {APP}, or set PENGUIN_MAIL_GOOGLE_CLIENT_ID and PENGUIN_MAIL_GOOGLE_CLIENT_SECRET to your project's key."
         ),
     };
     let oauth = own.oauth();
@@ -249,7 +264,7 @@ async fn add_account(db: &Db) -> Result<()> {
     )
     .await?;
     println!(
-        "Added {} as account {}. Run `penguin-mail-cli sync` to download mail.",
+        "Added {} as account {}. Run `{COMMAND} sync` to download mail.",
         account.email, account.id
     );
     Ok(())
@@ -258,7 +273,7 @@ async fn add_account(db: &Db) -> Result<()> {
 async fn list_accounts(db: &Db) -> Result<()> {
     let all = db.read(accounts::list_accounts).await?;
     if all.is_empty() {
-        println!("No accounts. Run `penguin-mail-cli account add`.");
+        println!("No accounts. Run `{COMMAND} account add`.");
         return Ok(());
     }
     for account in all {
@@ -299,8 +314,8 @@ async fn run_sync(db: &Db, dir: &Path, config: &Config) -> Result<()> {
     let _lock = match SyncLock::take(dir) {
         Ok(lock) => lock,
         Err(LockError::Held) => bail!(
-            "Penguin Mail is already syncing the mail in {}; quit the app or the other \
-             `penguin-mail-cli sync` first",
+            "{APP} is already syncing the mail in {}; quit the app or the other \
+             `{COMMAND} sync` first",
             dir.display()
         ),
         Err(err) => return Err(err.into()),
@@ -309,7 +324,7 @@ async fn run_sync(db: &Db, dir: &Path, config: &Config) -> Result<()> {
     // is left to the app.
     let all = mailrs_domain::mail_accounts(&db.read(accounts::list_accounts).await?);
     if all.is_empty() {
-        bail!("no mail accounts; run `penguin-mail-cli account add` first");
+        bail!("no mail accounts; run `{COMMAND} account add` first");
     }
     let (engine, events) = SyncEngine::new(db.clone(), config.engine_config());
     let connector = connector(db, config);
@@ -654,7 +669,7 @@ async fn find_account(db: &Db, email: &str) -> Result<Account> {
     let owned = email.to_string();
     db.read(move |c| accounts::account_by_email(c, &owned))
         .await?
-        .with_context(|| format!("no account {email}; `penguin-mail-cli account list` shows them"))
+        .with_context(|| format!("no account {email}; `{COMMAND} account list` shows them"))
 }
 
 fn truncate(s: &str, width: usize) -> String {
@@ -681,6 +696,28 @@ mod tests {
     use mailrs_domain::{MailSet, Role};
 
     use super::set_named;
+
+    #[test]
+    fn the_command_names_itself_and_its_app_for_this_build() {
+        use clap::CommandFactory;
+        let expected = if cfg!(feature = "packaging-norvi") {
+            ("Mailbox", "mailbox-cli")
+        } else {
+            ("Penguin Mail", "penguin-mail-cli")
+        };
+        assert_eq!((super::APP, super::COMMAND), expected);
+        let cli = super::Cli::command();
+        assert_eq!(cli.get_name(), super::COMMAND);
+        let about = cli.get_about().map(|about| about.to_string());
+        assert!(
+            about.as_deref().unwrap_or("").contains(super::APP),
+            "{about:?}"
+        );
+        assert_eq!(
+            cli.render_version(),
+            format!("{} {}\n", super::COMMAND, env!("CARGO_PKG_VERSION"))
+        );
+    }
 
     #[test]
     fn a_label_names_the_mail_set_gmail_gives_it() {
