@@ -75,7 +75,11 @@ you add the account:
 
 An account added through Online Accounts or an app password reads its
 calendar and contacts once you also grant access through your own Google
-project; until then Mailbox shows only its mail.
+project; until then Mailbox shows only its mail. For such an account it
+asks your project only for `contacts`, `calendar.events`,
+`calendar.calendarlist`, `calendar.calendars` and `drive.file`, as listed
+below, with `openid` and `email` to confirm which account signed in, and
+never for your mail.
 
 Through your own Google project, Mailbox asks for every permission it
 uses, in one visit:

@@ -2302,12 +2302,7 @@ impl Dialog {
         }
         let cancel = on(Dialog::cancel_browser);
         self.browser.cancel.connect_clicked(move |_| cancel());
-        let continue_to_google = on(|this| {
-            let consenting = this.consenting.borrow().clone();
-            if let Some(account) = consenting {
-                this.run_browser(Browser::Google, None, Flow::Consent(account), None);
-            }
-        });
+        let continue_to_google = on(Dialog::continue_consent);
         self.consent
             .continue_button
             .connect_clicked(move |_| continue_to_google());
@@ -3873,6 +3868,14 @@ impl Dialog {
     ) -> bool {
         if let Some(BrowserSignInError::OwnClientMissing) = err.downcast_ref::<BrowserSignInError>()
         {
+            // A consent names no address, and the setup that takes the key
+            // again signs in as the account it was for.
+            if address.is_none() {
+                let consenting = self.consenting.borrow().as_ref().map(|a| a.email.clone());
+                if consenting.is_some() {
+                    self.route_expected.replace(consenting);
+                }
+            }
             let back = match self.core.saved_project().await {
                 Some(own) => (
                     // Translators: Google is a name; keep it as it is.
@@ -4039,6 +4042,21 @@ impl Dialog {
                 Ok((account, _)) if is_consent => {
                     // The account is connected whether or not the dialog is
                     // still open, so the window hears about it either way.
+                    (this.done)(Done::CalendarConnected(account));
+                    if this.asking.wants(ticket) {
+                        this.stop_browser();
+                        this.window.close();
+                    }
+                }
+                // The setup the consent page opened brought the calendar
+                // of the account it offered, which is all it asked.
+                Ok((account, _))
+                    if this
+                        .consenting
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|consenting| consenting.id == account.id) =>
+                {
                     (this.done)(Done::CalendarConnected(account));
                     if this.asking.wants(ticket) {
                         this.stop_browser();

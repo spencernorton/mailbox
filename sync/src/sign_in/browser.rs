@@ -461,6 +461,36 @@ pub async fn consent_through_built_in(
     )
 }
 
+/// Whether the calendar consent of `account` needs a project of the
+/// person's own first: a build without the built-in client, whose
+/// environment names no own client, for an account that keeps no own
+/// project of its own. Half an own client in the environment needs none,
+/// so the consent goes on to say which value is missing.
+pub async fn consent_needs_project(
+    connector: &Connector,
+    account: &Account,
+) -> Result<bool, SyncError> {
+    let clients = &connector.clients;
+    if clients.google.is_some()
+        || !matches!(
+            google_sign_in(clients, None),
+            Err(BrowserSignInError::NoClient(_))
+        )
+    {
+        return Ok(false);
+    }
+    let id = account.id;
+    let sign_in = connector
+        .db
+        .read(move |c| accounts::gmail_sign_in(c, id))
+        .await?;
+    Ok(
+        consent_own(&connector.config, &connector.secrets, id, &sign_in)
+            .await?
+            .is_none(),
+    )
+}
+
 /// Asks Google for the calendar, contacts and Drive access of `account`, a
 /// Gmail account that reads its mail over IMAP. Its mail route stays as it
 /// is. An account on the API route is refused before the browser opens,
@@ -474,7 +504,8 @@ pub async fn consent_through_built_in(
 /// client asks the person's own project instead: the one the environment
 /// names, else the one the setup made, which is where Grant Access leads
 /// such an account. There, an account whose own project is gone is asked
-/// for its key again.
+/// for its key again. Any own project is asked only for what the built-in
+/// client asks, since the token carries no mail.
 pub async fn calendar_consent(
     connector: &Connector,
     account: &Account,
@@ -511,8 +542,14 @@ pub async fn calendar_consent(
         },
         None => None,
     };
+    // The token carries no mail, so an own project is asked for the same
+    // calendar, contacts and Drive as the built-in client: a person who
+    // leaves mail unticked on Google's page still connects the calendar.
     let (oauth, client) = match &own {
-        Some(choice) => (choice.oauth.clone(), SignInClient::Own),
+        Some(choice) => (
+            choice.oauth.clone().asking(ScopeList::BuiltIn),
+            SignInClient::Own,
+        ),
         None => (
             clients
                 .google

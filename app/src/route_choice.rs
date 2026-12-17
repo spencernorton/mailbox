@@ -138,10 +138,13 @@ fn goa_row(goa: Goa, calendar: bool) -> RouteRow {
         } else {
             gettext("Add your Google account to this computer")
         },
-        subtitle: if goa == Goa::Holds {
-            gettext("Already signed in on this computer")
-        } else {
-            quick(calendar)
+        subtitle: match (goa, calendar) {
+            (Goa::Holds, true) => gettext("Already signed in on this computer"),
+            // Translators: Google is a name; keep it as it is.
+            (Goa::Holds, false) => gettext(
+                "Already signed in on this computer. Mail only; the calendar and contacts need your own Google project.",
+            ),
+            _ => quick(calendar),
         },
         recommended: false,
     }
@@ -152,7 +155,9 @@ fn password_row(goa_listed: bool, calendar: bool) -> RouteRow {
         route: Route::AppPassword,
         // Translators: Google is a name; keep it as it is.
         title: gettext("Use a password from Google"),
-        subtitle: if goa_listed {
+        // Without Online Accounts this is the quickest way, which says so
+        // when it brings the calendar too.
+        subtitle: if goa_listed || !calendar {
             quick(calendar)
         } else {
             gettext("Quickest. About 2 minutes")
@@ -294,14 +299,17 @@ mod tests {
     }
 
     #[test]
-    fn without_a_client_for_the_calendar_the_other_rows_keep_their_words() {
+    fn without_a_client_for_the_calendar_every_quick_way_says_mail_only() {
         let held = rows(Platform::Linux, ready_now(Goa::Holds, false));
-        assert_eq!(held[1].subtitle, "Already signed in on this computer");
-        let mac = rows(Platform::MacOs, ready_now(Goa::Absent, false));
-        assert_eq!(mac[1].subtitle, "Quickest. About 2 minutes");
         assert_eq!(
-            mac[0].subtitle,
-            "Every Gmail feature, on any computer. About 10 minutes, once."
+            held[1].subtitle,
+            "Already signed in on this computer. Mail only; the calendar and contacts need your own Google project."
+        );
+        let mac = rows(Platform::MacOs, ready_now(Goa::Absent, false));
+        assert_eq!(mac[1].subtitle, MAIL_ONLY);
+        assert_eq!(
+            mac[0].subtitle, "Every Gmail feature, on any computer. About 10 minutes, once.",
+            "the own project keeps its words"
         );
     }
 

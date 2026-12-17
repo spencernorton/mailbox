@@ -2199,7 +2199,7 @@ msgid "Demo mode cannot add real accounts."
 msgstr "Chế độ minh họa không thể thêm tài khoản thật."
 
 #: app/src/core.rs:1073 app/src/core.rs:1784 app/src/core.rs:1825
-#: app/src/core.rs:2081
+#: app/src/core.rs:2097
 msgid "Canceled."
 msgstr "Đã hủy."
 
@@ -2215,15 +2215,15 @@ msgstr ""
 "Xóa các hộp thư dùng chung của tài khoản này trước khi xóa tài khoản dùng để "
 "đăng nhập."
 
-#: app/src/core.rs:2007 app/src/core.rs:2107
+#: app/src/core.rs:2007 app/src/core.rs:2123
 msgid "The demo cannot switch accounts."
 msgstr "Chế độ minh họa không thể chuyển tài khoản."
 
-#: app/src/core.rs:2061
+#: app/src/core.rs:2077
 msgid "The demo cannot connect a calendar."
 msgstr "Bản demo không thể kết nối lịch."
 
-#: app/src/core.rs:2127
+#: app/src/core.rs:2143
 msgid "Gave up waiting for the browser after five minutes."
 msgstr "Đã ngừng chờ trình duyệt sau năm phút."
 
@@ -4210,8 +4210,8 @@ msgstr "Tài khoản đó chưa kết nối."
 msgid "Could not save: {reason}"
 msgstr "Không thể lưu: {reason}"
 
-#: app/src/protection/draft.rs:212 app/src/ui/window.rs:3334
-#: app/src/ui/window.rs:3357
+#: app/src/protection/draft.rs:212 app/src/ui/window.rs:3321
+#: app/src/ui/window.rs:3344
 msgid "Could not open the draft: {reason}"
 msgstr "Không thể mở thư nháp: {reason}"
 
@@ -4444,20 +4444,29 @@ msgid "Already signed in on this computer"
 msgstr "Đã đăng nhập trên máy tính này"
 
 #. Translators: Google is a name; keep it as it is.
-#: app/src/route_choice.rs:154
+#: app/src/route_choice.rs:145
+#, fuzzy
+#| msgid "Quick. Mail, calendar and contacts."
+msgid ""
+"Already signed in on this computer. Mail only; the calendar and contacts "
+"need your own Google project."
+msgstr "Nhanh. Thư, lịch và danh bạ."
+
+#. Translators: Google is a name; keep it as it is.
+#: app/src/route_choice.rs:157
 msgid "Use a password from Google"
 msgstr "Dùng mật khẩu từ Google"
 
-#: app/src/route_choice.rs:158
+#: app/src/route_choice.rs:163
 msgid "Quickest. About 2 minutes"
 msgstr "Nhanh nhất. Khoảng 2 phút"
 
-#: app/src/route_choice.rs:169
+#: app/src/route_choice.rs:174
 msgid "Quick. Mail, calendar and contacts."
 msgstr "Nhanh. Thư, lịch và danh bạ."
 
 #. Translators: Google is a name; keep it as it is.
-#: app/src/route_choice.rs:172
+#: app/src/route_choice.rs:177
 #, fuzzy
 #| msgid "Quick. Mail, calendar and contacts."
 msgid ""
@@ -4465,26 +4474,26 @@ msgid ""
 msgstr "Nhanh. Thư, lịch và danh bạ."
 
 #. Translators: Google is a name; keep it as it is.
-#: app/src/route_choice.rs:180 app/src/ui/add_account.rs:3879
+#: app/src/route_choice.rs:185 app/src/ui/add_account.rs:3882
 msgid "Use your Google project again"
 msgstr "Dùng lại dự án Google của bạn"
 
 #. Translators: Gmail is a name; keep it as it is.
-#: app/src/route_choice.rs:182
+#: app/src/route_choice.rs:187
 msgid "Every Gmail feature, with the project you set up before."
 msgstr "Mọi tính năng của Gmail, với dự án bạn đã thiết lập trước đây."
 
-#: app/src/route_choice.rs:191
+#: app/src/route_choice.rs:196
 msgid "Set up a different project"
 msgstr "Thiết lập một dự án khác"
 
 #. Translators: Google is a name; keep it as it is.
-#: app/src/route_choice.rs:194 app/src/ui/window.rs:3687
+#: app/src/route_choice.rs:199 app/src/ui/window.rs:3683
 msgid "Set up your own Google project"
 msgstr "Thiết lập dự án Google của riêng bạn"
 
 #. Translators: Gmail is a name; keep it as it is.
-#: app/src/route_choice.rs:197
+#: app/src/route_choice.rs:202
 msgid "Every Gmail feature, on any computer. About 10 minutes, once."
 msgstr ""
 "Mọi tính năng của Gmail, trên mọi máy tính. Khoảng 10 phút, chỉ một lần."
@@ -4650,8 +4659,8 @@ msgstr "API Anthropic"
 msgid "Claude Subscription"
 msgstr "Gói đăng ký Claude"
 
-#: app/src/settings/mod.rs:328 app/src/ui/window.rs:4096
-#: app/src/ui/window.rs:4184
+#: app/src/settings/mod.rs:328 app/src/ui/window.rs:4092
+#: app/src/ui/window.rs:4180
 msgid "Assistant"
 msgstr "Trợ lý"
 
@@ -5062,7 +5071,7 @@ msgstr "Mở Penguin Mail"
 msgid "New Message"
 msgstr "Thư mới"
 
-#: app/src/tray.rs:250 app/src/ui/sidebar.rs:2657 app/src/ui/window.rs:4102
+#: app/src/tray.rs:250 app/src/ui/sidebar.rs:2657 app/src/ui/window.rs:4098
 msgid "Check for Mail"
 msgstr "Kiểm tra thư"
 
@@ -5080,7 +5089,7 @@ msgstr "Điểm mới trong {version}"
 msgid "Check for Updates"
 msgstr "Kiểm tra bản cập nhật"
 
-#: app/src/tray.rs:266 app/src/ui/window.rs:4123
+#: app/src/tray.rs:266 app/src/ui/window.rs:4119
 #: app/src/ui/window/shortcuts.rs:654
 msgid "Quit"
 msgstr "Thoát"
@@ -5101,7 +5110,7 @@ msgstr "Điểm mới"
 msgid "Website"
 msgstr "Trang web"
 
-#: app/src/ui/about.rs:179 app/src/ui/window.rs:4122
+#: app/src/ui/about.rs:179 app/src/ui/window.rs:4118
 msgid "Donate"
 msgstr "Quyên góp"
 
@@ -5109,7 +5118,7 @@ msgstr "Quyên góp"
 msgid "License"
 msgstr "Giấy phép"
 
-#: app/src/ui/about.rs:203 app/src/ui/window.rs:4121
+#: app/src/ui/about.rs:203 app/src/ui/window.rs:4117
 msgid "About Penguin Mail"
 msgstr "Giới thiệu Penguin Mail"
 
@@ -5239,7 +5248,7 @@ msgstr "Đăng nhập trong trình duyệt"
 msgid "Time left"
 msgstr "Thời gian còn lại"
 
-#: app/src/ui/add_account.rs:920 app/src/ui/add_account.rs:3964
+#: app/src/ui/add_account.rs:920 app/src/ui/add_account.rs:3967
 msgid "Penguin Mail stops waiting after five minutes."
 msgstr "Penguin Mail ngừng chờ sau năm phút."
 
@@ -5251,8 +5260,8 @@ msgstr "Mở lại trang"
 msgid "Copy Link"
 msgstr "Sao chép liên kết"
 
-#: app/src/ui/add_account.rs:945 app/src/ui/add_account.rs:4278
-#: app/src/ui/add_account.rs:4347 app/src/ui/assistant_mcp_prefs.rs:365
+#: app/src/ui/add_account.rs:945 app/src/ui/add_account.rs:4296
+#: app/src/ui/add_account.rs:4365 app/src/ui/assistant_mcp_prefs.rs:365
 #: app/src/ui/calendar/editor.rs:369 app/src/ui/calendar/manage.rs:305
 #: app/src/ui/calendar/manage.rs:455 app/src/ui/calendar/manage.rs:506
 #: app/src/ui/calendar/scope.rs:113 app/src/ui/composer/editor.rs:346
@@ -5271,8 +5280,8 @@ msgid "Cancel"
 msgstr "Hủy"
 
 #: app/src/ui/add_account.rs:1087 app/src/ui/add_account.rs:1242
-#: app/src/ui/add_account.rs:3164 app/src/ui/add_account.rs:3254
-#: app/src/ui/add_account.rs:3711 app/src/ui/gmail_password_page.rs:128
+#: app/src/ui/add_account.rs:3159 app/src/ui/add_account.rs:3249
+#: app/src/ui/add_account.rs:3706 app/src/ui/gmail_password_page.rs:128
 #: app/src/ui/gmail_password_page.rs:133 app/src/ui/gmail_password_page.rs:262
 #: app/src/ui/window.rs:1742
 msgid "Sign In"
@@ -5311,7 +5320,7 @@ msgstr ""
 msgid "Server Settings"
 msgstr "Cài đặt máy chủ"
 
-#: app/src/ui/add_account.rs:1180 app/src/ui/add_account.rs:3311
+#: app/src/ui/add_account.rs:1180 app/src/ui/add_account.rs:3306
 msgid "Outgoing"
 msgstr "Thư đi"
 
@@ -5324,11 +5333,11 @@ msgid "Servers"
 msgstr "Máy chủ"
 
 #: app/src/ui/add_account.rs:1195 app/src/ui/add_account.rs:1197
-#: app/src/ui/add_account.rs:2804 app/src/ui/add_account.rs:2808
+#: app/src/ui/add_account.rs:2799 app/src/ui/add_account.rs:2803
 msgid "Use these servers"
 msgstr "Dùng các máy chủ này"
 
-#: app/src/ui/add_account.rs:1199 app/src/ui/add_account.rs:2806
+#: app/src/ui/add_account.rs:1199 app/src/ui/add_account.rs:2801
 msgid ""
 "Penguin Mail guessed these servers. Your password goes to them only after "
 "you check the box."
@@ -5479,7 +5488,7 @@ msgstr "Tên người dùng"
 msgid "Leave the user name empty to sign in with your address."
 msgstr "Để trống tên người dùng để đăng nhập bằng địa chỉ email."
 
-#: app/src/ui/add_account.rs:1774 app/src/ui/add_account.rs:3624
+#: app/src/ui/add_account.rs:1774 app/src/ui/add_account.rs:3619
 msgid "Use These Settings"
 msgstr "Dùng các cài đặt này"
 
@@ -5508,15 +5517,15 @@ msgstr "Thêm lịch"
 msgid "Add a Calendar"
 msgstr "Thêm lịch"
 
-#: app/src/ui/add_account.rs:2566 app/src/ui/add_account.rs:4687
+#: app/src/ui/add_account.rs:2561 app/src/ui/add_account.rs:4705
 msgid "Looking up {domain}"
 msgstr "Đang tra cứu {domain}"
 
-#: app/src/ui/add_account.rs:2835
+#: app/src/ui/add_account.rs:2830
 msgid "{domain} uses {provider}"
 msgstr "{domain} dùng {provider}"
 
-#: app/src/ui/add_account.rs:2859
+#: app/src/ui/add_account.rs:2854
 msgid ""
 "Not your {provider} website password. Make one with mail access in "
 "{provider}'s settings and paste it here."
@@ -5524,38 +5533,38 @@ msgstr ""
 "Không phải mật khẩu trang web {provider}. Tạo mật khẩu có quyền truy cập thư "
 "trong cài đặt của {provider} và dán vào đây."
 
-#: app/src/ui/add_account.rs:3156 app/src/ui/add_account.rs:3249
-#: app/src/ui/add_account.rs:3769 app/src/ui/add_account.rs:4758
+#: app/src/ui/add_account.rs:3151 app/src/ui/add_account.rs:3244
+#: app/src/ui/add_account.rs:3764 app/src/ui/add_account.rs:4776
 #: app/src/ui/gmail_password_page.rs:261
 msgid "Signing In…"
 msgstr "Đang đăng nhập…"
 
-#: app/src/ui/add_account.rs:3330
+#: app/src/ui/add_account.rs:3325
 msgid "Could not reach {host}"
 msgstr "Không thể kết nối tới {host}"
 
-#: app/src/ui/add_account.rs:3332
+#: app/src/ui/add_account.rs:3327
 msgid "Your password was not sent."
 msgstr "Mật khẩu của bạn chưa được gửi."
 
-#: app/src/ui/add_account.rs:3602
+#: app/src/ui/add_account.rs:3597
 msgid "Looking Up…"
 msgstr "Đang tra cứu…"
 
-#: app/src/ui/add_account.rs:3710 app/src/ui/calendar/sidebar.rs:1276
+#: app/src/ui/add_account.rs:3705 app/src/ui/calendar/sidebar.rs:1276
 msgid "Sign In Again"
 msgstr "Đăng nhập lại"
 
-#: app/src/ui/add_account.rs:3898 app/src/ui/own_project.rs:761
-#: app/src/ui/preferences/google_route.rs:259 app/src/ui/window.rs:2544
+#: app/src/ui/add_account.rs:3901 app/src/ui/own_project.rs:761
+#: app/src/ui/preferences/google_route.rs:259 app/src/ui/window.rs:2531
 msgid "Open Google Cloud"
 msgstr "Mở Google Cloud"
 
-#: app/src/ui/add_account.rs:3952 app/src/ui/add_account.rs:4328
+#: app/src/ui/add_account.rs:3955 app/src/ui/add_account.rs:4346
 msgid "Sign in with {provider} in your browser"
 msgstr "Đăng nhập với {provider} trong trình duyệt"
 
-#: app/src/ui/add_account.rs:3957 app/src/ui/add_account.rs:4333
+#: app/src/ui/add_account.rs:3960 app/src/ui/add_account.rs:4351
 msgid ""
 "{provider}'s sign-in page is open in your browser. When you finish there, "
 "this window moves on."
@@ -5563,7 +5572,7 @@ msgstr ""
 "Trang đăng nhập của {provider} đang mở trong trình duyệt. Cửa sổ này sẽ tiếp "
 "tục khi bạn hoàn tất ở đó."
 
-#: app/src/ui/add_account.rs:3984
+#: app/src/ui/add_account.rs:3987
 msgid ""
 "This copy of Penguin Mail was built without Microsoft sign-in. Get a release "
 "from github.com/c9dev/penguin-mail/releases."
@@ -5571,7 +5580,7 @@ msgstr ""
 "Bản Penguin Mail này được xây dựng không có chức năng đăng nhập Microsoft. "
 "Tải bản phát hành từ github.com/c9dev/penguin-mail/releases."
 
-#: app/src/ui/add_account.rs:3997
+#: app/src/ui/add_account.rs:4000
 msgid ""
 "Signing in with your own Google client. Google's sign-in page is open in "
 "your browser. When you finish there, this window moves on."
@@ -5579,32 +5588,32 @@ msgstr ""
 "Đang đăng nhập bằng ứng dụng khách Google của bạn. Trang đăng nhập Google "
 "đang mở trong trình duyệt. Cửa sổ này sẽ tiếp tục khi bạn hoàn tất ở đó."
 
-#: app/src/ui/add_account.rs:4213
+#: app/src/ui/add_account.rs:4231
 msgid "Link copied"
 msgstr "Đã sao chép liên kết"
 
-#: app/src/ui/add_account.rs:4340
+#: app/src/ui/add_account.rs:4358
 msgid "Penguin Mail stops waiting after ten minutes."
 msgstr "Penguin Mail ngừng chờ sau mười phút."
 
-#: app/src/ui/add_account.rs:4363
+#: app/src/ui/add_account.rs:4381
 msgid "Canceling…"
 msgstr "Đang hủy…"
 
-#: app/src/ui/add_account.rs:4427
+#: app/src/ui/add_account.rs:4445
 msgid "{account} is added"
 msgstr "Đã thêm {account}"
 
-#: app/src/ui/add_account.rs:4447
+#: app/src/ui/add_account.rs:4465
 msgid "{account} is ready"
 msgstr "{account} đã sẵn sàng"
 
 #. Translators: the button that goes back to a step of the Google project setup.
-#: app/src/ui/add_account.rs:4605
+#: app/src/ui/add_account.rs:4623
 msgid "Go to Step {number}"
 msgstr "Đến Bước {number}"
 
-#: app/src/ui/add_account.rs:4761
+#: app/src/ui/add_account.rs:4779
 msgid ""
 "This server cannot tell its messages apart, so Penguin Mail cannot download "
 "from it safely."
@@ -5637,13 +5646,13 @@ msgstr "Soạn thư trả lời cho cuộc hội thoại đang mở"
 msgid "Choose a Model"
 msgstr "Chọn mô hình"
 
-#: app/src/ui/assistant.rs:127 app/src/ui/window.rs:4231
-#: app/src/ui/window.rs:4232
+#: app/src/ui/assistant.rs:127 app/src/ui/window.rs:4227
+#: app/src/ui/window.rs:4228
 msgid "Detach"
 msgstr "Tách cửa sổ"
 
 #: app/src/ui/assistant.rs:128 app/src/ui/key_import.rs:213
-#: app/src/ui/key_import.rs:217 app/src/ui/window.rs:4933
+#: app/src/ui/key_import.rs:217 app/src/ui/window.rs:4929
 msgid "Close"
 msgstr "Đóng"
 
@@ -5865,7 +5874,7 @@ msgstr "Sửa {server}"
 
 #: app/src/ui/assistant_mcp_prefs.rs:137 app/src/ui/calendar/editor.rs:2116
 #: app/src/ui/composer/mod.rs:2267 app/src/ui/composer/recipients.rs:326
-#: app/src/ui/sender_prefs.rs:215 app/src/ui/window.rs:3843
+#: app/src/ui/sender_prefs.rs:215 app/src/ui/window.rs:3839
 msgid "Remove"
 msgstr "Xóa"
 
@@ -9062,7 +9071,7 @@ msgid "Export…"
 msgstr "Xuất…"
 
 #: app/src/ui/conversation.rs:279 app/src/ui/conversation.rs:667
-#: app/src/ui/window.rs:4112
+#: app/src/ui/window.rs:4108
 msgid "Customize Toolbar…"
 msgstr "Tùy chỉnh thanh công cụ…"
 
@@ -9612,7 +9621,7 @@ msgstr ""
 msgid "Allow Hide My Email"
 msgstr "Cho phép Ẩn email của tôi"
 
-#: app/src/ui/hide_my_email.rs:652 app/src/ui/window.rs:4325
+#: app/src/ui/hide_my_email.rs:652 app/src/ui/window.rs:4321
 msgid "Add an account first"
 msgstr "Thêm tài khoản trước"
 
@@ -11015,7 +11024,7 @@ msgstr "Di chuyển {account} xuống"
 #: app/src/ui/preferences/dialog.rs:27 app/src/ui/preferences/dialog.rs:33
 #: app/src/ui/preferences/dialog.rs:82 app/src/ui/preferences/dialog.rs:83
 #: app/src/ui/preferences/dialog.rs:353 app/src/ui/preferences/dialog.rs:355
-#: app/src/ui/window.rs:4119 app/src/ui/window/shortcuts.rs:626
+#: app/src/ui/window.rs:4115 app/src/ui/window/shortcuts.rs:626
 msgid "Preferences"
 msgstr "Tùy chọn"
 
@@ -11573,7 +11582,7 @@ msgstr "Trả lời tự động…"
 msgid "Rules…"
 msgstr "Quy tắc…"
 
-#: app/src/ui/sidebar.rs:2564 app/src/ui/window.rs:4105
+#: app/src/ui/sidebar.rs:2564 app/src/ui/window.rs:4101
 msgid "Hide My Email…"
 msgstr "Ẩn email của tôi…"
 
@@ -12224,7 +12233,7 @@ msgstr "Không thể tải thư: {reason}"
 msgid "Added {account}. Downloading mail…"
 msgstr "Đã thêm {account}. Đang tải thư…"
 
-#: app/src/ui/window.rs:376 app/src/ui/window.rs:3449
+#: app/src/ui/window.rs:376 app/src/ui/window.rs:3436
 msgid "{account} is signed in again."
 msgstr "{account} đã đăng nhập lại."
 
@@ -12361,58 +12370,58 @@ msgstr "Không thể đọc tài khoản: {reason}"
 msgid "Could not delete the mail: {reason}"
 msgstr "Không thể xóa thư: {reason}"
 
-#: app/src/ui/window.rs:2542
+#: app/src/ui/window.rs:2529
 msgid "Turn On the {service}"
 msgstr "Bật {service}"
 
-#: app/src/ui/window.rs:2775 app/src/ui/window.rs:2778
+#: app/src/ui/window.rs:2762 app/src/ui/window.rs:2765
 msgid "Move to Inbox"
 msgstr "Chuyển vào Hộp thư đến"
 
-#: app/src/ui/window.rs:2948 app/src/ui/window.rs:2953
+#: app/src/ui/window.rs:2935 app/src/ui/window.rs:2940
 #, fuzzy
 #| msgid "Search models"
 msgid "Search all folders"
 msgstr "Tìm mô hình"
 
-#: app/src/ui/window.rs:3022
+#: app/src/ui/window.rs:3009
 msgid "Select mail from one account to tag it."
 msgstr "Chọn thư từ một tài khoản để gắn thẻ."
 
-#: app/src/ui/window.rs:3034
+#: app/src/ui/window.rs:3021
 msgid "This account has no tags yet. Make one in Outlook."
 msgstr "Tài khoản này chưa có thẻ. Tạo thẻ trong Outlook."
 
-#: app/src/ui/window.rs:3127
+#: app/src/ui/window.rs:3114
 msgid "Add an account to reply or forward"
 msgstr "Thêm tài khoản để trả lời hoặc chuyển tiếp"
 
-#: app/src/ui/window.rs:3232
+#: app/src/ui/window.rs:3219
 msgid "Could not include {file}: {reason}"
 msgstr "Không thể thêm {file}: {reason}"
 
-#: app/src/ui/window.rs:3313
+#: app/src/ui/window.rs:3300
 msgid "The server had already sent this message."
 msgstr "Máy chủ đã gửi thư này."
 
-#: app/src/ui/window.rs:3318
+#: app/src/ui/window.rs:3305
 msgid "This message was canceled in another app and is no longer in Drafts."
 msgstr "Thư này bị hủy trong ứng dụng khác và không còn trong Thư nháp."
 
-#: app/src/ui/window.rs:3634
+#: app/src/ui/window.rs:3616
 msgid "Continue in your browser"
 msgstr "Tiếp tục trong trình duyệt"
 
-#: app/src/ui/window.rs:3684
+#: app/src/ui/window.rs:3680
 msgid "This copy of Penguin Mail was built without Google sign-in."
 msgstr ""
 "Bản Penguin Mail này được xây dựng không có chức năng đăng nhập Google."
 
-#: app/src/ui/window.rs:3706
+#: app/src/ui/window.rs:3702
 msgid "Get a Release"
 msgstr "Tải bản phát hành"
 
-#: app/src/ui/window.rs:3829
+#: app/src/ui/window.rs:3825
 msgid ""
 "Could not check for messages the server holds to send later, so {account} "
 "stays: {reason}"
@@ -12420,86 +12429,86 @@ msgstr ""
 "Không thể kiểm tra các thư máy chủ đang giữ để gửi sau, nên tài khoản "
 "{account} được giữ lại: {reason}"
 
-#: app/src/ui/window.rs:3840
+#: app/src/ui/window.rs:3836
 msgid "Remove {account}?"
 msgstr "Xóa {account}?"
 
-#: app/src/ui/window.rs:3859
+#: app/src/ui/window.rs:3855
 msgid "Remove Anyway"
 msgstr "Vẫn xóa"
 
-#: app/src/ui/window.rs:3872
+#: app/src/ui/window.rs:3868
 msgid "Removed {account}"
 msgstr "Đã xóa {account}"
 
-#: app/src/ui/window.rs:3874
+#: app/src/ui/window.rs:3870
 msgid "Could not remove {account}: {reason}"
 msgstr "Không thể xóa {account}: {reason}"
 
-#: app/src/ui/window.rs:4083
+#: app/src/ui/window.rs:4079
 msgid "Refresh"
 msgstr "Làm mới"
 
-#: app/src/ui/window.rs:4087
+#: app/src/ui/window.rs:4083
 msgid "Show Declined Events"
 msgstr "Hiện sự kiện đã từ chối"
 
-#: app/src/ui/window.rs:4103
+#: app/src/ui/window.rs:4099
 msgid "Add Account…"
 msgstr "Thêm tài khoản…"
 
-#: app/src/ui/window.rs:4104
+#: app/src/ui/window.rs:4100
 msgid "New Smart Mailbox…"
 msgstr "Hộp thư thông minh mới…"
 
-#: app/src/ui/window.rs:4116
+#: app/src/ui/window.rs:4112
 #, fuzzy
 #| msgid "Customize Toolbar…"
 msgid "Customize Mailboxes…"
 msgstr "Tùy chỉnh thanh công cụ…"
 
-#: app/src/ui/window.rs:4120 app/src/ui/window/shortcuts.rs:827
+#: app/src/ui/window.rs:4116 app/src/ui/window/shortcuts.rs:827
 msgid "Keyboard Shortcuts"
 msgstr "Phím tắt"
 
-#: app/src/ui/window.rs:4129 app/src/ui/window.rs:4131
+#: app/src/ui/window.rs:4125 app/src/ui/window.rs:4127
 msgid "Main Menu"
 msgstr "Trình đơn chính"
 
-#: app/src/ui/window.rs:4196 app/src/ui/window.rs:4197
+#: app/src/ui/window.rs:4192 app/src/ui/window.rs:4193
 msgid "Dock"
 msgstr "Gắn lại"
 
-#: app/src/ui/window.rs:4326
+#: app/src/ui/window.rs:4322
 msgid "Add a mail account first"
 msgstr "Thêm tài khoản thư trước"
 
 #. Translators: {account} is an email address.
-#: app/src/ui/window.rs:4577
+#: app/src/ui/window.rs:4573
 msgid "The calendar and contacts of {account} are connected."
 msgstr "Lịch và danh bạ của {account} đã được kết nối."
 
-#: app/src/ui/window.rs:4693
+#: app/src/ui/window.rs:4689
 msgid "Open a message from the person first"
 msgstr "Mở thư từ người đó trước"
 
-#: app/src/ui/window.rs:4816
+#: app/src/ui/window.rs:4812
 msgid "Penguin Mail shows the new language after a restart"
 msgstr "Penguin Mail hiển thị ngôn ngữ mới sau khi khởi động lại"
 
-#: app/src/ui/window.rs:4818 app/src/update/mod.rs:130
+#: app/src/ui/window.rs:4814 app/src/update/mod.rs:130
 msgid "Restart"
 msgstr "Khởi động lại"
 
-#: app/src/ui/window.rs:4882
+#: app/src/ui/window.rs:4878
 msgid "Show Rules"
 msgstr "Hiện quy tắc"
 
-#: app/src/ui/window.rs:4908
+#: app/src/ui/window.rs:4904
 msgid "Messages That Will Not Download"
 msgstr "Thư không thể tải"
 
-#: app/src/ui/window.rs:4910
+#: app/src/ui/window.rs:4906
 msgid ""
 "Penguin Mail could not download these from {address}'s server. It tries "
 "again at each check, except for a message too large to download."
@@ -14559,16 +14568,16 @@ msgstr ""
 msgid "This mailbox is already added, or its sign-in account was removed."
 msgstr "Hộp thư này đã được thêm hoặc tài khoản đăng nhập của nó đã bị xóa."
 
-#: sync/src/sign_in.rs:367
+#: sync/src/sign_in.rs:368
 msgid ""
 "You signed in to a different account than {address}, so nothing changed."
 msgstr "Bạn đã đăng nhập tài khoản khác với {address} nên chưa có gì thay đổi."
 
-#: sync/src/sign_in.rs:382
+#: sync/src/sign_in.rs:383
 msgid "{address} is already in Penguin Mail as a {provider} account."
 msgstr "{address} đã có trong Penguin Mail dưới dạng tài khoản {provider}."
 
-#: sync/src/sign_in.rs:550
+#: sync/src/sign_in.rs:551
 msgid ""
 "A calendar account named {name} is already here, for the server at "
 "{address}. Remove it to add this server under that name."
@@ -14576,7 +14585,7 @@ msgstr ""
 "Đã có một tài khoản lịch tên {name}, cho máy chủ tại {address}. Hãy xóa tài "
 "khoản đó để thêm máy chủ này với tên này."
 
-#: sync/src/sign_in.rs:559
+#: sync/src/sign_in.rs:560
 msgid ""
 "A calendar account named {name} is already here, signed in to this server as "
 "{user}. Type {user} to sign it in again, or remove it to sign in as someone "
@@ -14586,7 +14595,7 @@ msgstr ""
 "{user}. Hãy nhập {user} để đăng nhập lại, hoặc xóa tài khoản đó để đăng nhập "
 "bằng người dùng khác."
 
-#: sync/src/sign_in.rs:568
+#: sync/src/sign_in.rs:569
 msgid ""
 "Sign In Again keeps {name} on the server at {address}. To use another server "
 "or user name, add it as a calendar account of its own."

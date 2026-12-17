@@ -2516,21 +2516,8 @@ impl MainWindow {
         }
     }
 
-    /// Offers `account` its Google calendar and contacts. A copy with no
-    /// Google client of its own, nor one the environment names, brings them
-    /// through a project of the person's own, as signing in again does.
+    /// Offers `account` its Google calendar and contacts.
     fn connect_calendar(self: &Rc<Self>, account: Account) {
-        let own_account = self
-            .app
-            .upgrade()
-            .and_then(|app| app.google_sign_in(account.id))
-            .is_some_and(|sign_in| sign_in.client() == SignInClient::Own);
-        if !self.core.demo && !self.core.built_with_sign_in(Browser::Google, own_account) {
-            return self.present_add_account(Opening::OwnProject {
-                start: OwnStart::Resume,
-                address: Some(account.email),
-            });
-        }
         self.present_add_account(Opening::Consent(account));
     }
 
@@ -3609,12 +3596,7 @@ impl MainWindow {
             return match browser {
                 // The address signs in through a project of the person's
                 // own, which the setup makes.
-                Browser::Google if address.is_some() => {
-                    self.present_add_account(Opening::OwnProject {
-                        start: OwnStart::Resume,
-                        address,
-                    });
-                }
+                Browser::Google if address.is_some() => self.own_project_for(address),
                 Browser::Google => self.no_google_sign_in(),
                 Browser::Microsoft => self.no_sign_in(&gettext(
                     "This copy of Penguin Mail was built without Microsoft sign-in.",
@@ -3673,6 +3655,20 @@ impl MainWindow {
                 Err(err) => this.toast(&err.to_string()),
             }
             this.authorizing.set(false);
+        });
+    }
+
+    /// Opens the setup of the person's own Google project for `address`:
+    /// at the project kept from an earlier setup, else where the setup
+    /// stopped, so a project set up once is not asked for again.
+    fn own_project_for(self: &Rc<Self>, address: Option<String>) {
+        let this = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let start = match this.core.saved_project().await {
+                Some(own) => OwnStart::Saved(own),
+                None => OwnStart::Resume,
+            };
+            this.present_add_account(Opening::OwnProject { start, address });
         });
     }
 

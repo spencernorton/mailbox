@@ -414,9 +414,7 @@ impl Dialog {
     }
 
     /// A Gmail account works: the window hears of it, and the page that
-    /// offers its calendar and contacts follows. A copy that cannot bring
-    /// them itself says what is missing on the last page instead, whose
-    /// Grant Access leads to the person's own project.
+    /// offers its calendar and contacts follows.
     pub(super) fn gmail_signed_in(self: &Rc<Self>, account: Account, ticket: add_account::Ticket) {
         if self.again.is_some() {
             return self.finish(Done::SignedInAgain(account));
@@ -427,13 +425,6 @@ impl Dialog {
         });
         if !self.asking.wants(ticket) {
             return;
-        }
-        if !self.brings_calendar() {
-            self.typed.replace(Address::parse(&account.email));
-            let missing = crate::permission::withheld_permissions(crate::offered::withheld_for(
-                self.core.account(account.id).as_ref().map(|s| s.services()),
-            ));
-            return self.show_added(&account, Some(post::stamp_for("Google")), Some(&missing));
         }
         self.fit_consent_note(&account);
         self.consenting.replace(Some(account));
@@ -470,6 +461,46 @@ impl Dialog {
     /// the person's own. The demo has its own.
     pub(super) fn brings_calendar(&self) -> bool {
         self.core.demo || self.core.built_with_sign_in(Browser::Google, false)
+    }
+
+    /// Continue on the consent page: Google's page for the calendar, or
+    /// first the setup of a project of the person's own when this copy has
+    /// no client that brings it.
+    pub(super) fn continue_consent(self: &Rc<Self>) {
+        let consenting = self.consenting.borrow().clone();
+        let Some(account) = consenting else {
+            return;
+        };
+        let button = self.consent.continue_button.clone();
+        button.set_sensitive(false);
+        // A dialog closed while the store answers opens no page.
+        let ticket = self.asking.ask();
+        let this = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let needs_project = this.core.consent_needs_project(account.clone()).await;
+            button.set_sensitive(true);
+            if !this.asking.wants(ticket) {
+                return;
+            }
+            if needs_project {
+                return this.consent_through_setup(&account);
+            }
+            this.run_browser(Browser::Google, None, Flow::Consent(account), None);
+        });
+    }
+
+    /// Opens the setup of a project of the person's own for the calendar
+    /// of `account`, which it signs in as: at the project kept from an
+    /// earlier setup, else where the setup stopped.
+    fn consent_through_setup(self: &Rc<Self>, account: &Account) {
+        self.route_expected.replace(Some(account.email.clone()));
+        let saved = self.saved.borrow().clone();
+        let start = match saved {
+            Some(own) => OwnStart::Saved(own),
+            None => OwnStart::Resume,
+        };
+        let at = self.open_own(start);
+        self.window.set_focus(Some(&self.own.first_focus(at)));
     }
 
     /// Fits the consent page's note to `account`: hidden until the store

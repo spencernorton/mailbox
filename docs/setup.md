@@ -86,8 +86,11 @@ Choose **Google**, then pick how Mailbox signs in to Gmail:
 
 The last two are quick and bring the mail only. Mailbox has no Google
 sign-in of its own, so their calendar and contacts come through your own
-Google project: choose **Grant Access** on the account when you want them,
-and Mailbox opens the same setup.
+Google project: choose **Continue to Google** when Mailbox offers them after
+you add the account, or **Connect** beside the calendar later. Mailbox opens
+the same setup, or goes straight to the project you set up before, and asks
+it only for the calendar, contacts and Drive files, since the mail already
+comes another way.
 
 Through your own project, adding a Google account asks for every permission
 Mailbox uses in that one visit, so you never see a second consent screen for
