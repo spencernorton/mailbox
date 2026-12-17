@@ -28,6 +28,18 @@ override_dh_auto_install:
 	python3 scripts/norvi-rename.py Mailbox app/data/norvi/name-forms.tsv \
 		$(STAGE)/share/applications/$(ID).desktop \
 		$(STAGE)/share/metainfo/$(ID).metainfo.xml
+	# The software centre names NorviTech and opens Mailbox's own site,
+	# issues, guide, source and donations, as the About window does
+	# (app/src/packaging.rs checks the two agree).
+	sed -i \
+		-e 's|<developer id="[^"]*">|<developer id="com.norvitech">|' \
+		-e 's|<name translate="no">Pivotd</name>|<name translate="no">NorviTech</name>|' \
+		-e 's|<url type="homepage">[^<]*</url>|<url type="homepage">https://norvitech.com/mailbox/</url>|' \
+		-e 's|<url type="bugtracker">[^<]*</url>|<url type="bugtracker">https://github.com/spencernorton/mailbox/issues</url>|' \
+		-e 's|<url type="help">[^<]*</url>|<url type="help">https://github.com/spencernorton/mailbox/blob/main/docs/setup.md</url>|' \
+		-e 's|<url type="vcs-browser">[^<]*</url>|<url type="vcs-browser">https://github.com/spencernorton/mailbox</url>|' \
+		-e 's|<url type="donation">[^<]*</url>|<url type="donation">https://buy.stripe.com/8x26oH2U44f65TRe574wM04</url>|' \
+		$(STAGE)/share/metainfo/$(ID).metainfo.xml
 	# The command is the product's name; the upstream names stay as links
 	# for login items and scripts written before the rename.
 	mv $(STAGE)/bin/penguin-mail $(STAGE)/bin/mailbox

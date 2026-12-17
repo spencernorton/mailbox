@@ -70,6 +70,16 @@ jobs:
           mailbox --version
           mailbox-cli --version | grep '^mailbox-cli '
           scripts/smoke-start.sh /usr/bin/mailbox
+      - name: The software centre listing leads to Mailbox
+        run: |
+          listing=/usr/share/metainfo/com.norvitech.Mailbox.metainfo.xml
+          grep -q '<developer id="com.norvitech">' "$listing"
+          grep -q '<name translate="no">NorviTech</name>' "$listing"
+          grep -q '<url type="homepage">https://norvitech.com/mailbox/</url>' "$listing"
+          if grep -E '<url type="(homepage|bugtracker|help|vcs-browser|donation)">.*(c9dev|penguin-mail\.com|g0shed)' "$listing"; then
+            echo "the listing still leads to Penguin Mail" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: mailbox-debian-candidate

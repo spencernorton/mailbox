@@ -68,6 +68,8 @@ pub const NORVI_BRAND: mailrs_domain::brand::Brand = mailrs_domain::brand::Brand
     name: "Mailbox",
     wordmark: include_str!("../data/norvi/wordmark.svg"),
     forms: include_str!("../data/norvi/name-forms.tsv"),
+    releases: "github.com/spencernorton/mailbox/releases",
+    website: MAILBOX_LINKS.website,
 };
 
 /// Where a build's own links lead: who makes it, its source, its site,
@@ -292,6 +294,46 @@ mod tests {
         }
     }
 
+    /// The help buttons of the own project setup open `#step-1` to
+    /// `#step-6` of Mailbox's guide, which has an anchor for each.
+    #[test]
+    fn the_gmail_guide_holds_every_step_the_setup_opens() {
+        assert!(
+            MAILBOX_LINKS
+                .own_project_help
+                .ends_with("/blob/main/docs/gmail-own-project.md"),
+            "{}",
+            MAILBOX_LINKS.own_project_help
+        );
+        let guide = include_str!("../../docs/gmail-own-project.md");
+        for n in 1..=6 {
+            assert!(crate::own_project::Step::of_number(n).is_some(), "step {n}");
+            let anchor = format!("<a id=\"step-{n}\"></a>");
+            assert!(guide.contains(&anchor), "the guide lacks {anchor}");
+        }
+        assert!(crate::own_project::Step::of_number(7).is_none());
+    }
+
+    /// debian/rules gives the software centre listing the links the About
+    /// window opens, so the two say the same.
+    #[test]
+    fn the_package_listing_takes_mailboxs_links() {
+        let rules = include_str!("../../debian/rules");
+        let issues = format!("{}/issues", MAILBOX_LINKS.repository);
+        for (kind, url) in [
+            ("homepage", MAILBOX_LINKS.website),
+            ("bugtracker", issues.as_str()),
+            ("help", MAILBOX_LINKS.setup_guide),
+            ("vcs-browser", MAILBOX_LINKS.repository),
+            ("donation", MAILBOX_LINKS.donate),
+        ] {
+            let line = format!("<url type=\"{kind}\">{url}</url>");
+            assert!(rules.contains(&line), "debian/rules lacks {line}");
+        }
+        let developer = format!("<name translate=\"no\">{}</name>", MAILBOX_LINKS.developer);
+        assert!(rules.contains(&developer), "debian/rules lacks {developer}");
+    }
+
     #[test]
     fn penguin_mail_keeps_its_links() {
         assert_eq!(
@@ -354,6 +396,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every catalogue keeps upstream's releases word for word, so each
+    /// sentence that names them names Mailbox's instead.
+    #[cfg(feature = "packaging-norvi")]
+    #[test]
+    fn every_sentence_naming_upstreams_releases_names_mailboxs() {
+        use mailrs_domain::brand::{UPSTREAM_RELEASES, relinked};
+        assert_eq!(
+            format!("https://{}", NORVI_BRAND.releases),
+            format!("{}/releases", MAILBOX_LINKS.repository)
+        );
+        assert_eq!(NORVI_BRAND.website, MAILBOX_LINKS.website);
+        let dir = format!("{}/../po", env!("CARGO_MANIFEST_DIR"));
+        let mut named = 0;
+        for entry in std::fs::read_dir(&dir).expect("the catalogues") {
+            let path = entry.expect("a catalogue").path();
+            if path.extension().is_none_or(|ext| ext != "po") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("the catalogue");
+            for translated in msgstrs(&text) {
+                // The header names upstream's issues for translators, and
+                // no one reads it in the app.
+                if translated.contains("Project-Id-Version:")
+                    || !translated.contains("c9dev/penguin-mail")
+                {
+                    continue;
+                }
+                named += 1;
+                let ours = relinked(translated.clone(), NORVI_BRAND.releases);
+                assert!(
+                    ours.contains(NORVI_BRAND.releases) && !ours.contains("c9dev"),
+                    "{}: {translated:?} does not name {UPSTREAM_RELEASES} as it is",
+                    path.display()
+                );
+            }
+        }
+        assert!(named > 0, "the catalogues name upstream's releases");
     }
 
     /// The translated strings of a catalogue, each msgstr's lines joined.
