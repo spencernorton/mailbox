@@ -237,6 +237,7 @@ pub(crate) mod checks {
         Ready {
             goa: Goa::Holds,
             saved_project: false,
+            calendar: true,
         }
     }
 

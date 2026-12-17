@@ -187,6 +187,9 @@ pub struct MainWindow {
     /// waits for, since the colours come with it.
     accounts_read: RefCell<Option<Shared<LocalBoxFuture<'static, ()>>>>,
     authorizing: Cell<bool>,
+    /// Set while the keyring says which Google project a setup opens at,
+    /// so a second click opens no second dialog.
+    finding_project: Cell<bool>,
     emptying_trash: Cell<bool>,
     assistant: Rc<super::assistant::AssistantPane>,
     assistant_split: adw::OverlaySplitView,
@@ -1191,6 +1194,7 @@ impl MainWindow {
                 )),
                 accounts_read: RefCell::new(None),
                 authorizing: Cell::new(false),
+                finding_project: Cell::new(false),
                 emptying_trash: Cell::new(false),
                 assistant,
                 assistant_split,
@@ -3596,12 +3600,7 @@ impl MainWindow {
             return match browser {
                 // The address signs in through a project of the person's
                 // own, which the setup makes.
-                Browser::Google if address.is_some() => {
-                    self.present_add_account(Opening::OwnProject {
-                        start: OwnStart::Resume,
-                        address,
-                    });
-                }
+                Browser::Google if address.is_some() => self.own_project_for(address),
                 Browser::Google => self.no_google_sign_in(),
                 Browser::Microsoft => self.no_sign_in(&gettext(
                     "This copy of Penguin Mail was built without Microsoft sign-in.",
@@ -3660,6 +3659,24 @@ impl MainWindow {
                 Err(err) => this.toast(&err.to_string()),
             }
             this.authorizing.set(false);
+        });
+    }
+
+    /// Opens the setup of the person's own Google project for `address`:
+    /// at the project kept from an earlier setup, else where the setup
+    /// stopped, so a project set up once is not asked for again.
+    fn own_project_for(self: &Rc<Self>, address: Option<String>) {
+        if self.finding_project.replace(true) {
+            return;
+        }
+        let this = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let start = match this.core.saved_project().await {
+                Some(own) => OwnStart::Saved(own),
+                None => OwnStart::Resume,
+            };
+            this.finding_project.set(false);
+            this.present_add_account(Opening::OwnProject { start, address });
         });
     }
 

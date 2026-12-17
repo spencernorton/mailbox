@@ -1936,6 +1936,10 @@ struct Dialog {
     /// The provider the browser page waits for, for Try Again and the
     /// stamp on a failure.
     browser_provider: Cell<Browser>,
+    /// Whether the browser page waits for a calendar consent rather than
+    /// a sign-in, for Try Again and Cancel. The setup that the consent
+    /// page opens signs in through the person's project instead.
+    browser_consent: Cell<bool>,
     /// How long the browser page counts down from.
     browser_wait: Cell<Duration>,
     /// The JMAP session the browser page waits for, while it does.
@@ -1961,6 +1965,10 @@ struct Dialog {
     route_expected: RefCell<Option<String>>,
     /// The own Google project setup's pages.
     own: Rc<OwnProject>,
+    /// The setup is for the calendar of the account the consent page
+    /// offers, so its sign-in signs in as that account, whatever address
+    /// the route page had.
+    own_consenting: Cell<bool>,
     /// The client the setup chose, which the browser sign-in under way
     /// goes through, for Try Again.
     browser_chosen: RefCell<Option<OwnClient>>,
@@ -2072,6 +2080,7 @@ impl Dialog {
         }
         Rc::new_cyclic(|weak: &std::rc::Weak<Dialog>| Dialog {
             own: own_setup(core, weak),
+            own_consenting: Cell::new(false),
             browser_chosen: RefCell::new(None),
             own_back: RefCell::new(None),
             saved: RefCell::new(None),
@@ -2103,6 +2112,7 @@ impl Dialog {
             browser_timer: RefCell::new(None),
             browser_expected: RefCell::new(None),
             browser_provider: Cell::new(Browser::Google),
+            browser_consent: Cell::new(false),
             browser_wait: Cell::new(crate::core::BROWSER_WAIT),
             browser_jmap: RefCell::new(None),
             browser_canceling: Cell::new(false),
@@ -2272,8 +2282,10 @@ impl Dialog {
         });
         let retry = on(|this| {
             let consenting = this.consenting.borrow().clone();
-            if let Some(account) = consenting {
-                return this.run_browser(Browser::Google, None, Flow::Consent(account), None);
+            if this.browser_consent.get()
+                && let Some(account) = consenting
+            {
+                return this.consent_again(account);
             }
             let expected = this.browser_expected.borrow().clone();
             let chosen = this.browser_chosen.borrow().clone();
@@ -2302,12 +2314,7 @@ impl Dialog {
         }
         let cancel = on(Dialog::cancel_browser);
         self.browser.cancel.connect_clicked(move |_| cancel());
-        let continue_to_google = on(|this| {
-            let consenting = this.consenting.borrow().clone();
-            if let Some(account) = consenting {
-                this.run_browser(Browser::Google, None, Flow::Consent(account), None);
-            }
-        });
+        let continue_to_google = on(Dialog::continue_consent);
         self.consent
             .continue_button
             .connect_clicked(move |_| continue_to_google());
@@ -3815,8 +3822,15 @@ impl Dialog {
     }
 
     /// Opens the own Google project setup at `start`, over the page on
-    /// screen, and answers the page it opened.
+    /// screen, or over the one under a browser page, and answers the page
+    /// it opened.
     fn open_own(self: &Rc<Self>, start: OwnStart) -> OwnStep {
+        // The setup never opens over the browser page: the sign-in at its
+        // end pushes the browser page, which would go back to this one and
+        // drop the setup's pages.
+        if self.showing() == Some("browser") {
+            self.nav.pop();
+        }
         let (at, resumed) = match start {
             OwnStart::Resume => {
                 let at = own_project::resume_at(self.core.google_setup_step());
@@ -3850,7 +3864,14 @@ impl Dialog {
 
     /// Signs in through `own`, the key the setup was given.
     fn setup_sign_in(self: &Rc<Self>, own: OwnClient) {
-        let expected = self.route_expected.borrow().clone();
+        let expected = if self.own_consenting.get() {
+            self.consenting
+                .borrow()
+                .as_ref()
+                .map(|account| account.email.clone())
+        } else {
+            self.route_expected.borrow().clone()
+        };
         self.run_browser(Browser::Google, expected, Flow::SignIn, Some(own));
     }
 
@@ -3873,6 +3894,13 @@ impl Dialog {
     ) -> bool {
         if let Some(BrowserSignInError::OwnClientMissing) = err.downcast_ref::<BrowserSignInError>()
         {
+            // A consent names no address, and the setup that takes the key
+            // again signs in as the account it was for, which is added, so
+            // it offers no other way to sign in.
+            if self.browser_consent.get() {
+                self.own_consenting.set(true);
+                self.own.signing_again(true);
+            }
             let back = match self.core.saved_project().await {
                 Some(own) => (
                     // Translators: Google is a name; keep it as it is.
@@ -3946,6 +3974,7 @@ impl Dialog {
         self.browser.own_step.set_visible(false);
         self.browser.progress.set_visible(true);
         self.browser_provider.set(browser);
+        self.browser_consent.set(matches!(flow, Flow::Consent(_)));
         let provider = browser.name();
         let page = &self.browser;
         page.title.set_text(&fill(
@@ -4039,6 +4068,21 @@ impl Dialog {
                 Ok((account, _)) if is_consent => {
                     // The account is connected whether or not the dialog is
                     // still open, so the window hears about it either way.
+                    (this.done)(Done::CalendarConnected(account));
+                    if this.asking.wants(ticket) {
+                        this.stop_browser();
+                        this.window.close();
+                    }
+                }
+                // The setup the consent page opened brought the calendar
+                // of the account it offered, which is all it asked.
+                Ok((account, _))
+                    if this
+                        .consenting
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|consenting| consenting.id == account.id) =>
+                {
                     (this.done)(Done::CalendarConnected(account));
                     if this.asking.wants(ticket) {
                         this.stop_browser();
@@ -4182,8 +4226,9 @@ impl Dialog {
         }
         self.asking.forget();
         self.stop_browser();
-        // A canceled calendar consent counts as Not Now.
-        if self.consenting.borrow().is_some() {
+        // A canceled calendar consent counts as Not Now. A sign-in the
+        // setup started goes back to the setup, as any other does.
+        if self.browser_consent.get() && self.consenting.borrow().is_some() {
             self.window.close();
             return;
         }
@@ -4914,9 +4959,9 @@ fn preview(this: &Rc<Dialog>, stage: &str) {
         "routes" | "routes-mac" => {
             // Every row is ready, so the screenshots show them all.
             if stage == "routes" {
-                this.show_routes(Platform::Linux, ready_now(Goa::Holds), None);
+                this.show_routes(Platform::Linux, ready_now(Goa::Holds, true), None);
             } else {
-                this.show_routes(Platform::MacOs, ready_now(Goa::Absent), None);
+                this.show_routes(Platform::MacOs, ready_now(Goa::Absent, true), None);
             }
         }
         stage if stage.starts_with("gmail-password") => {

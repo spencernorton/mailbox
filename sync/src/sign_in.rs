@@ -12,7 +12,8 @@ pub mod own_client;
 
 pub use browser::{
     Browser, BrowserSignInError, ClientChoice, ClientSource, SignedIn, Wanted, calendar_consent,
-    consent_through_built_in, google_sign_in, in_browser, keep_chosen_project,
+    consent_needs_project, consent_through_built_in, google_sign_in, in_browser,
+    keep_chosen_project,
 };
 pub use browser_grant::{BrowserGrant, browser_grant};
 pub use jmap_browser::{BROWSER_WAIT, BrowserReady, JmapBrowser, browser_ready, jmap_in_browser};

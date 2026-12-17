@@ -2045,6 +2045,22 @@ impl Core {
         .unwrap_or(false)
     }
 
+    /// Whether the calendar consent of `account` needs a project of the
+    /// person's own first, as in a copy with no Google client. False in the
+    /// demo and when the store cannot say, so the consent goes on and says
+    /// what failed.
+    pub async fn consent_needs_project(&self, account: Account) -> bool {
+        if self.demo {
+            return false;
+        }
+        let connector = self.connector();
+        self.call(
+            async move { mailrs_sync::sign_in::consent_needs_project(&connector, &account).await },
+        )
+        .await
+        .unwrap_or(false)
+    }
+
     /// Asks Google, through the built-in client, for the calendar,
     /// contacts and Drive access of `account`, a Gmail account whose mail
     /// comes over IMAP, and starts the account again with them. Its mail

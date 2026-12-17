@@ -420,16 +420,6 @@ async fn held_on_imap(
         .await?)
 }
 
-/// Asks Google for the calendar, contacts and Drive access of `account`, a
-/// Gmail account that reads its mail over IMAP. Its mail route stays as it
-/// is. An account on the API route is refused before the browser opens,
-/// since this token carries no mail.
-///
-/// The consent goes through the client the account's Google token
-/// refreshes with: an account on an app password whose token its own
-/// project issued asks that project again, so the project stays in the
-/// keyring. Any other, and one whose project is no longer on this
-/// computer, asks the built-in client.
 /// The own client a calendar consent for `id`, which signs in as
 /// `sign_in`, goes through, or `None` for the built-in client. An account
 /// on Online Accounts that came from its own project keeps the project
@@ -449,11 +439,16 @@ async fn consent_own(
 }
 
 /// Whether [`calendar_consent`] for `account` goes through the built-in
-/// client, so Google shows the built-in client's consent screen.
+/// client, so Google shows the built-in client's consent screen. A build
+/// without one never does: its consent goes through the person's own
+/// project.
 pub async fn consent_through_built_in(
     connector: &Connector,
     account: &Account,
 ) -> Result<bool, SyncError> {
+    if connector.clients.google.is_none() {
+        return Ok(false);
+    }
     let id = account.id;
     let sign_in = connector
         .db
@@ -466,6 +461,51 @@ pub async fn consent_through_built_in(
     )
 }
 
+/// Whether the calendar consent of `account` needs a project of the
+/// person's own first: a build without the built-in client, whose
+/// environment names no own client, for an account that keeps no own
+/// project of its own. Half an own client in the environment needs none,
+/// so the consent goes on to say which value is missing.
+pub async fn consent_needs_project(
+    connector: &Connector,
+    account: &Account,
+) -> Result<bool, SyncError> {
+    let clients = &connector.clients;
+    if clients.google.is_some()
+        || !matches!(
+            google_sign_in(clients, None),
+            Err(BrowserSignInError::NoClient(_))
+        )
+    {
+        return Ok(false);
+    }
+    let id = account.id;
+    let sign_in = connector
+        .db
+        .read(move |c| accounts::gmail_sign_in(c, id))
+        .await?;
+    Ok(
+        consent_own(&connector.config, &connector.secrets, id, &sign_in)
+            .await?
+            .is_none(),
+    )
+}
+
+/// Asks Google for the calendar, contacts and Drive access of `account`, a
+/// Gmail account that reads its mail over IMAP. Its mail route stays as it
+/// is. An account on the API route is refused before the browser opens,
+/// since this token carries no mail.
+///
+/// The consent goes through the client the account's Google token
+/// refreshes with: an account on an app password whose token its own
+/// project issued asks that project again, so the project stays in the
+/// keyring. Any other, and one whose project is no longer on this
+/// computer, asks the built-in client. A build without the built-in
+/// client asks the person's own project instead: the one the environment
+/// names, else the one the setup made, which is where Grant Access leads
+/// such an account. There, an account whose own project is gone is asked
+/// for its key again. Any own project is asked only for what the built-in
+/// client asks, since the token carries no mail.
 pub async fn calendar_consent(
     connector: &Connector,
     account: &Account,
@@ -488,9 +528,28 @@ pub async fn calendar_consent(
     if provider != Provider::Gmail || sign_in.route() != MailRoute::Imap {
         return Err(BrowserSignInError::NeedsRoute);
     }
-    let own = consent_own(config, secrets, id, &sign_in).await?;
+    let own = match consent_own(config, secrets, id, &sign_in).await? {
+        Some(own) => Some(ClientChoice::own(&own, ClientSource::Kept)),
+        // A build without the built-in client brings the calendar through
+        // the person's own project: the environment's, else the setup's.
+        // An account whose own project is gone is asked for its key again;
+        // with no project at all, no page opens.
+        None if clients.google.is_none() => match google_sign_in(clients, None) {
+            Err(BrowserSignInError::NoClient(_)) if sign_in.client() == SignInClient::Own => {
+                return Err(BrowserSignInError::OwnClientMissing);
+            }
+            choice => Some(choice?),
+        },
+        None => None,
+    };
+    // The token carries no mail, so an own project is asked for the same
+    // calendar, contacts and Drive as the built-in client: a person who
+    // leaves mail unticked on Google's page still connects the calendar.
     let (oauth, client) = match &own {
-        Some(own) => (own.oauth(), SignInClient::Own),
+        Some(choice) => (
+            choice.oauth.clone().asking(ScopeList::BuiltIn),
+            SignInClient::Own,
+        ),
         None => (
             clients
                 .google
@@ -518,7 +577,13 @@ pub async fn calendar_consent(
         granted: granted.as_deref(),
         asked: &asked,
     };
-    Ok(google_signed_in_as(db, secrets, token, now_millis(), kept, own.as_ref()).await?)
+    let kept_own = own.as_ref().and_then(|choice| choice.own.as_ref());
+    let signed = google_signed_in_as(db, secrets, token, now_millis(), kept, kept_own).await?;
+    // A project the setup made serves the next Google account too.
+    if let Some(choice) = &own {
+        keep_chosen_project(secrets, choice).await;
+    }
+    Ok(signed)
 }
 
 async fn with_microsoft(

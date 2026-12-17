@@ -18,8 +18,8 @@ use crate::passwords::{PasswordStore, Secrets};
 use crate::services::{AnyIdentities, AnyMail};
 use crate::sign_in::own_client::{ID_VAR, OwnClient, OwnClientError, SECRET_VAR};
 use crate::sign_in::{
-    Browser, BrowserSignInError, ClientSource, Wanted, calendar_consent, google_sign_in,
-    google_signed_in, in_browser,
+    Browser, BrowserSignInError, ClientSource, Wanted, calendar_consent, consent_needs_project,
+    consent_through_built_in, google_sign_in, google_signed_in, in_browser,
 };
 use crate::{Clients, Connected, Connector, Lacks};
 
@@ -2586,4 +2586,213 @@ async fn signing_an_app_password_account_in_again_through_the_setup_asks_only_fo
 
     assert!(url.contains("client_id=cid"), "{url}");
     assert!(!url.contains("setup-cid"), "{url}");
+}
+
+#[tokio::test]
+async fn without_the_built_in_client_the_setup_brings_an_app_password_accounts_calendar() {
+    let (db, _dir) = store().await;
+    let me = gmail_account(&db).await;
+    on_imap_route(&db, &me).await;
+    let clients = Clients::default().with_chosen(Some(OwnClient::new("setup-cid", "s")));
+    let reach = connector(&db, clients);
+
+    let url = page_opened_by(&reach, Browser::Google, Wanted::Only(me.email.clone())).await;
+
+    assert!(url.contains("client_id=setup-cid"), "{url}");
+    assert!(url.contains("login_hint=me%40gmail.com"), "{url}");
+    asks_no_mail(&url);
+}
+
+/// The consent at `url` asks for the calendar, contacts and Drive, and
+/// neither the mail nor Gmail's settings, which the token never reads.
+fn asks_no_mail(url: &str) {
+    assert!(url.contains("calendar.events"), "{url}");
+    assert!(url.contains("contacts"), "{url}");
+    assert!(url.contains("drive.file"), "{url}");
+    assert!(!url.contains("mail.google.com"), "{url}");
+    assert!(!url.contains("gmail.settings"), "{url}");
+}
+
+#[tokio::test]
+async fn without_the_built_in_client_the_setup_brings_an_online_accounts_calendar() {
+    let (db, _dir) = store().await;
+    let me = gmail_account(&db).await;
+    let id = me.id;
+    db.write(move |c| {
+        let on_goa = GmailSignIn::OnlineAccounts {
+            goa_id: "account_1_0".into(),
+        };
+        accounts::set_gmail_sign_in(c, id, &on_goa)
+    })
+    .await
+    .unwrap();
+    let clients = Clients::default().with_chosen(Some(OwnClient::new("setup-cid", "s")));
+
+    let url = consent_page_for(&connector(&db, clients), &me).await;
+
+    assert!(url.contains("client_id=setup-cid"), "{url}");
+    asks_no_mail(&url);
+}
+
+#[tokio::test]
+async fn without_the_built_in_client_the_environment_names_the_calendars_project_first() {
+    let (db, _dir) = store().await;
+    let me = gmail_account(&db).await;
+    on_imap_route(&db, &me).await;
+    let clients = Clients {
+        own_google: Some(Ok(OwnClient::new("env-cid", "s"))),
+        ..Clients::default()
+    }
+    .with_chosen(Some(OwnClient::new("setup-cid", "s")));
+
+    let url = consent_page_for(&connector(&db, clients), &me).await;
+
+    assert!(url.contains("client_id=env-cid"), "{url}");
+}
+
+#[tokio::test]
+async fn without_any_google_client_the_calendar_consent_opens_no_page() {
+    let (db, _dir) = store().await;
+    let me = gmail_account(&db).await;
+    on_imap_route(&db, &me).await;
+
+    let refused = calendar_consent(&connector(&db, Clients::default()), &me, |url: &str| {
+        panic!("opened {url}")
+    })
+    .await;
+
+    assert!(
+        matches!(refused, Err(BrowserSignInError::NoClient(Browser::Google))),
+        "{:?}",
+        refused.err()
+    );
+}
+
+#[tokio::test]
+async fn only_a_build_with_the_built_in_client_says_the_consent_goes_through_it() {
+    let (db, _dir) = store().await;
+    let me = gmail_account(&db).await;
+    on_imap_route(&db, &me).await;
+    let setup_only = Clients::default().with_chosen(Some(OwnClient::new("setup-cid", "s")));
+
+    let without = consent_through_built_in(&connector(&db, setup_only), &me).await;
+    let with = consent_through_built_in(&connector(&db, built_in_clients()), &me).await;
+
+    assert!(
+        !without.unwrap(),
+        "a build without the client asks the setup's project"
+    );
+    assert!(with.unwrap(), "a build with the client asks it");
+}
+
+/// An app-password account whose own project left this computer.
+async fn on_a_project_that_went(db: &Db, me: &Account) {
+    let id = me.id;
+    db.write(move |c| {
+        accounts::set_gmail_sign_in(
+            c,
+            id,
+            &GmailSignIn::AppPassword {
+                google: SignInClient::Own,
+            },
+        )
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn without_the_built_in_client_an_account_whose_project_went_is_asked_for_its_key() {
+    let (db, _dir) = store().await;
+    let me = gmail_account(&db).await;
+    on_a_project_that_went(&db, &me).await;
+
+    let refused = calendar_consent(&connector(&db, Clients::default()), &me, |url: &str| {
+        panic!("opened {url}")
+    })
+    .await;
+
+    assert!(
+        matches!(refused, Err(BrowserSignInError::OwnClientMissing)),
+        "{:?}",
+        refused.err()
+    );
+}
+
+#[tokio::test]
+async fn without_the_built_in_client_the_setup_stands_in_for_a_project_that_went() {
+    let (db, _dir) = store().await;
+    let me = gmail_account(&db).await;
+    on_a_project_that_went(&db, &me).await;
+    let clients = Clients::default().with_chosen(Some(OwnClient::new("setup-cid", "s")));
+
+    let url = consent_page_for(&connector(&db, clients), &me).await;
+
+    assert!(url.contains("client_id=setup-cid"), "{url}");
+}
+
+#[tokio::test]
+async fn an_accounts_own_project_is_asked_for_no_mail_with_its_calendar() {
+    let (db, _dir) = store().await;
+    let me = gmail_account(&db).await;
+    on_a_project_that_went(&db, &me).await;
+    let reach = connector(&db, both_clients());
+    reach
+        .secrets
+        .google_clients
+        .save(me.id, &OwnClient::new("kept-cid", "s").encode())
+        .unwrap();
+
+    let url = consent_page_for(&reach, &me).await;
+
+    assert!(url.contains("client_id=kept-cid"), "{url}");
+    asks_no_mail(&url);
+}
+
+#[tokio::test]
+async fn only_a_build_with_no_google_client_sends_a_calendar_to_the_setup() {
+    let (db, _dir) = store().await;
+    let me = gmail_account(&db).await;
+    on_imap_route(&db, &me).await;
+    let in_env = Clients {
+        own_google: Some(Ok(OwnClient::new("env-cid", "s"))),
+        ..Clients::default()
+    };
+    let half = Clients {
+        own_google: Some(Err(OwnClientError::Half {
+            set: ID_VAR,
+            missing: SECRET_VAR,
+        })),
+        ..Clients::default()
+    };
+
+    let needs = |clients| {
+        let reach = connector(&db, clients);
+        let me = me.clone();
+        async move { consent_needs_project(&reach, &me).await.unwrap() }
+    };
+
+    assert!(needs(Clients::default()).await, "no client at all");
+    assert!(!needs(built_in_clients()).await, "the built-in client");
+    assert!(!needs(in_env).await, "the environment's client");
+    assert!(!needs(half).await, "half a client says what is missing");
+}
+
+#[tokio::test]
+async fn an_account_with_its_own_project_brings_its_calendar_without_the_setup() {
+    let (db, _dir) = store().await;
+    let me = gmail_account(&db).await;
+    on_a_project_that_went(&db, &me).await;
+    let reach = connector(&db, Clients::default());
+
+    let gone = consent_needs_project(&reach, &me).await.unwrap();
+    reach
+        .secrets
+        .google_clients
+        .save(me.id, &OwnClient::new("kept-cid", "s").encode())
+        .unwrap();
+    let kept = consent_needs_project(&reach, &me).await.unwrap();
+
+    assert!(gone, "a project that went is set up again");
+    assert!(!kept, "a kept project brings the calendar itself");
 }
