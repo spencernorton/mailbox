@@ -1,3 +1,16 @@
+mailbox (1.1.1) resolute; urgency=medium
+
+  * Gmail accounts added through Online Accounts or an app password bring
+    their calendar, contacts and Drive through your own Google project.
+  * A Google sign-in with no Google project of yours to use opens the setup
+    of one.
+  * The About window, software centre listing, help and web requests lead
+    to Mailbox and NorviTech instead of Penguin Mail.
+  * The setup guide and the privacy policy are Mailbox's own.
+  * The command line calls itself mailbox-cli.
+
+ -- NorviTech <apt@globalentry.systems>  Thu, 17 Dec 2026 15:05:35 +0000
+
 mailbox (1.1.0) resolute; urgency=medium
 
   * First public release of Mailbox, NorviTech's build of Penguin Mail.

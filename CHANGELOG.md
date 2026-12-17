@@ -4,13 +4,17 @@ Each release of Mailbox, newest first, and before it the releases of
 Penguin Mail it carries on from. GitHub shows the same text on the
 [releases page](https://github.com/spencernorton/mailbox/releases).
 
-## Unreleased
+## 1.1.1 — 2026-12-17
+
+Gmail accounts added the quick way can connect their calendar, and Mailbox's links, guides and software centre listing lead to Mailbox instead of Penguin Mail.
 
 ### Fixed
 
 - A Gmail account added through Online Accounts or an app password no longer ends at a Google sign-in that cannot work. Mailbox has no Google sign-in of its own, so Continue to Google on the calendar page, and Connect beside the calendar later, open the setup of your own Google project, or go straight to the project you set up before, and ask it only for the calendar, contacts and Drive. Add Account says the quick ways bring mail only.
 - Mailbox's links lead to Mailbox. The About window names NorviTech, and its Website, What's New, Donate, Report a Problem and License rows open Mailbox's site and repository instead of Penguin Mail's, as do Report a Problem when Mailbox cannot start and the Donate shortcut. Help in the setup of your own Google project, which led to a missing page, and the Proton Mail Bridge guide open Mailbox's own guides, and the assistant's web requests name Mailbox. The software centre names NorviTech and opens Mailbox's site, issues, guide, source and donations, a copy built without a sign-in points to Mailbox's releases, and a JMAP server that registers Mailbox is given Mailbox's name and site. The software centre shows Mailbox's own screenshots, and Mailbox's JMAP, calendar and contacts requests name Mailbox.
 - A Google sign-in that has no Google project of yours to use opens the setup of one, instead of saying to get a release that cannot sign in to Google either.
+- The setup guide and the privacy policy are Mailbox's own. The privacy policy names NorviTech, lists what Mailbox asks Microsoft and Google for and why, and says the search model is downloaded once from Hugging Face. It is also published on [NorviTech's site](https://norvitech.com/mailbox/privacy/). The setup guide is for Ubuntu, explains what to do when a Microsoft 365 organization must approve Mailbox, and walks through setting up your own Google project step by step.
+- The command line calls itself `mailbox-cli`, and its help and messages name Mailbox.
 
 ## 1.1.0 — 2026-12-16
 
