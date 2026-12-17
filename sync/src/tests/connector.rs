@@ -2672,3 +2672,49 @@ async fn only_a_build_with_the_built_in_client_says_the_consent_goes_through_it(
     );
     assert!(with.unwrap(), "a build with the client asks it");
 }
+
+/// An app-password account whose own project left this computer.
+async fn on_a_project_that_went(db: &Db, me: &Account) {
+    let id = me.id;
+    db.write(move |c| {
+        accounts::set_gmail_sign_in(
+            c,
+            id,
+            &GmailSignIn::AppPassword {
+                google: SignInClient::Own,
+            },
+        )
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn without_the_built_in_client_an_account_whose_project_went_is_asked_for_its_key() {
+    let (db, _dir) = store().await;
+    let me = gmail_account(&db).await;
+    on_a_project_that_went(&db, &me).await;
+
+    let refused = calendar_consent(&connector(&db, Clients::default()), &me, |url: &str| {
+        panic!("opened {url}")
+    })
+    .await;
+
+    assert!(
+        matches!(refused, Err(BrowserSignInError::OwnClientMissing)),
+        "{:?}",
+        refused.err()
+    );
+}
+
+#[tokio::test]
+async fn without_the_built_in_client_the_setup_stands_in_for_a_project_that_went() {
+    let (db, _dir) = store().await;
+    let me = gmail_account(&db).await;
+    on_a_project_that_went(&db, &me).await;
+    let clients = Clients::default().with_chosen(Some(OwnClient::new("setup-cid", "s")));
+
+    let url = consent_page_for(&connector(&db, clients), &me).await;
+
+    assert!(url.contains("client_id=setup-cid"), "{url}");
+}

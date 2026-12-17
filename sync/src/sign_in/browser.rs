@@ -420,19 +420,6 @@ async fn held_on_imap(
         .await?)
 }
 
-/// Asks Google for the calendar, contacts and Drive access of `account`, a
-/// Gmail account that reads its mail over IMAP. Its mail route stays as it
-/// is. An account on the API route is refused before the browser opens,
-/// since this token carries no mail.
-///
-/// The consent goes through the client the account's Google token
-/// refreshes with: an account on an app password whose token its own
-/// project issued asks that project again, so the project stays in the
-/// keyring. Any other, and one whose project is no longer on this
-/// computer, asks the built-in client. A build without the built-in
-/// client asks the person's own project instead: the one the environment
-/// names, else the one the setup made, which is where Grant Access leads
-/// such an account.
 /// The own client a calendar consent for `id`, which signs in as
 /// `sign_in`, goes through, or `None` for the built-in client. An account
 /// on Online Accounts that came from its own project keeps the project
@@ -474,6 +461,20 @@ pub async fn consent_through_built_in(
     )
 }
 
+/// Asks Google for the calendar, contacts and Drive access of `account`, a
+/// Gmail account that reads its mail over IMAP. Its mail route stays as it
+/// is. An account on the API route is refused before the browser opens,
+/// since this token carries no mail.
+///
+/// The consent goes through the client the account's Google token
+/// refreshes with: an account on an app password whose token its own
+/// project issued asks that project again, so the project stays in the
+/// keyring. Any other, and one whose project is no longer on this
+/// computer, asks the built-in client. A build without the built-in
+/// client asks the person's own project instead: the one the environment
+/// names, else the one the setup made, which is where Grant Access leads
+/// such an account. There, an account whose own project is gone is asked
+/// for its key again.
 pub async fn calendar_consent(
     connector: &Connector,
     account: &Account,
@@ -500,8 +501,14 @@ pub async fn calendar_consent(
         Some(own) => Some(ClientChoice::own(&own, ClientSource::Kept)),
         // A build without the built-in client brings the calendar through
         // the person's own project: the environment's, else the setup's.
-        // With neither, no page opens.
-        None if clients.google.is_none() => Some(google_sign_in(clients, None)?),
+        // An account whose own project is gone is asked for its key again;
+        // with no project at all, no page opens.
+        None if clients.google.is_none() => match google_sign_in(clients, None) {
+            Err(BrowserSignInError::NoClient(_)) if sign_in.client() == SignInClient::Own => {
+                return Err(BrowserSignInError::OwnClientMissing);
+            }
+            choice => Some(choice?),
+        },
         None => None,
     };
     let (oauth, client) = match &own {
