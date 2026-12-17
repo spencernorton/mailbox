@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 
 use mailrs_domain::translate::{fill, gettext};
-use mailrs_domain::{AccountId, GmailSignIn, MailRoute, Provider, SignInClient};
+use mailrs_domain::{AccountId, GmailSignIn, MailRoute, Provider};
 use mailrs_gmail::{BUILT_IN_SCOPES, FULL_SCOPES};
 use mailrs_sync::{Offers, Withheld};
 
@@ -337,19 +337,15 @@ pub fn grant_bar_title(account: &str, missing: &[Permission], provider: Provider
 }
 
 /// The scopes `provider`'s account asks for at sign-in: what its client's
-/// own list holds. A built-in Gmail account that reads mail through IMAP
-/// asks for the built-in list, and so does an Online Accounts account,
-/// whose calendar token comes from the built-in client; every other Gmail
-/// account asks for the full one, as does an account whose sign-in is
-/// unknown.
+/// own list holds. A Gmail account that reads mail through IMAP, an app
+/// password's or Online Accounts', asks for the built-in list whichever
+/// client its calendar token comes from, since that token carries no mail;
+/// every other Gmail account asks for the full one, as does an account
+/// whose sign-in is unknown.
 pub fn own_scopes(provider: Provider, sign_in: Option<&GmailSignIn>) -> &'static [&'static str] {
     match (provider, sign_in) {
         (Provider::Microsoft, _) => &mailrs_graph::SCOPES,
-        (_, Some(sign_in))
-            if sign_in.route() == MailRoute::Imap && sign_in.client() == SignInClient::BuiltIn =>
-        {
-            &BUILT_IN_SCOPES
-        }
+        (_, Some(sign_in)) if sign_in.route() == MailRoute::Imap => &BUILT_IN_SCOPES,
         _ => &FULL_SCOPES,
     }
 }
@@ -390,6 +386,7 @@ pub fn card_offers_calendar_access(offers: Offers, withheld: Withheld) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mailrs_domain::SignInClient;
 
     const OCCASIONS: [Occasion; 2] = [Occasion::Needed, Occasion::Offer];
 
@@ -729,6 +726,20 @@ mod tests {
         ));
     }
 
+    /// An app-password account's own project is asked for the built-in
+    /// list, so a box left unticked there brings no bar back either.
+    #[test]
+    fn an_imap_account_asked_through_its_own_project_gets_no_banner() {
+        let own_imap = GmailSignIn::AppPassword {
+            google: SignInClient::Own,
+        };
+        assert!(!wants_banner(
+            withheld_calendar(),
+            Some(&BUILT_IN_SCOPES.join(" ")),
+            own_scopes(Provider::Gmail, Some(&own_imap))
+        ));
+    }
+
     #[test]
     fn an_old_built_in_account_asked_for_the_full_list_gets_no_banner() {
         assert!(!wants_banner(
@@ -767,7 +778,11 @@ mod tests {
             own_scopes(Provider::Gmail, Some(&GmailSignIn::BuiltInApi)),
             FULL_SCOPES
         );
-        assert_eq!(own_scopes(Provider::Gmail, Some(&own_imap)), FULL_SCOPES);
+        // Its own project is asked for no mail either.
+        assert_eq!(
+            own_scopes(Provider::Gmail, Some(&own_imap)),
+            BUILT_IN_SCOPES
+        );
         assert_eq!(
             own_scopes(Provider::Gmail, Some(&GmailSignIn::OwnProject)),
             FULL_SCOPES

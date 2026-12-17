@@ -85,9 +85,11 @@ impl Dialog {
 
     pub(super) fn chose_route(self: &Rc<Self>, route: Route) {
         self.goa_after_address.set(false);
-        // A setup a calendar consent opened earlier offered no other way
-        // to sign in; one from the route page does, unless the account
-        // signs in again.
+        // A setup a calendar consent opened earlier signed in as its
+        // account and offered no other way to sign in. One from the route
+        // page signs in as the address typed, and offers the other way
+        // unless the account signs in again.
+        self.own_consenting.set(false);
         if matches!(route, Route::SavedProject | Route::OwnProject) {
             self.own.signing_again(self.signing_again.get());
         }
@@ -484,31 +486,55 @@ impl Dialog {
         let ticket = self.asking.ask();
         let this = Rc::clone(self);
         glib::spawn_future_local(async move {
-            let needs_project = this.core.consent_needs_project(account.clone()).await;
-            // The project kept from an earlier setup, read here rather than
-            // taken from the route page's, which may not have answered yet.
-            let saved = if needs_project {
-                this.core.saved_project().await
-            } else {
-                None
-            };
+            let start = this.consent_start(&account).await;
             button.set_sensitive(true);
             if !this.asking.wants(ticket) || this.showing() != Some(route_page::CONSENT_TAG) {
                 return;
             }
-            if needs_project {
-                return this.consent_through_setup(&account, saved);
-            }
-            this.run_browser(Browser::Google, None, Flow::Consent(account), None);
+            this.start_consent(account, start);
         });
     }
 
+    /// Try Again after a calendar consent failed: the store is asked again
+    /// where the consent starts, since a keyring that could not answer
+    /// before may say now that it needs the setup.
+    pub(super) fn consent_again(self: &Rc<Self>, account: Account) {
+        let ticket = self.asking.ask();
+        let this = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let start = this.consent_start(&account).await;
+            if this.asking.wants(ticket) && this.showing() == Some("browser") {
+                this.start_consent(account, start);
+            }
+        });
+    }
+
+    /// Where the calendar consent of `account` starts. The project kept
+    /// from an earlier setup is read here rather than taken from the route
+    /// page's, which may not have answered yet.
+    async fn consent_start(&self, account: &Account) -> ConsentStart {
+        if !self.core.consent_needs_project(account.clone()).await {
+            return ConsentStart::Google;
+        }
+        ConsentStart::Setup(self.core.saved_project().await)
+    }
+
+    fn start_consent(self: &Rc<Self>, account: Account, start: ConsentStart) {
+        match start {
+            ConsentStart::Setup(saved) => self.consent_through_setup(saved),
+            ConsentStart::Google => {
+                self.run_browser(Browser::Google, None, Flow::Consent(account), None);
+            }
+        }
+    }
+
     /// Opens the setup of a project of the person's own for the calendar
-    /// of `account`, which it signs in as: at `saved`, the project kept
-    /// from an earlier setup, else where the setup stopped. The account
-    /// is already added, so the setup offers no other way to sign in.
-    fn consent_through_setup(self: &Rc<Self>, account: &Account, saved: Option<OwnClient>) {
-        self.route_expected.replace(Some(account.email.clone()));
+    /// of the account the consent page offers, which it signs in as: at
+    /// `saved`, the project kept from an earlier setup, else where the
+    /// setup stopped. The account is already added, so the setup offers
+    /// no other way to sign in.
+    fn consent_through_setup(self: &Rc<Self>, saved: Option<OwnClient>) {
+        self.own_consenting.set(true);
         self.own.signing_again(true);
         let start = match saved {
             Some(own) => OwnStart::Saved(own),
@@ -533,4 +559,13 @@ impl Dialog {
     pub(super) fn open_link(&self, url: &str) {
         gtk::UriLauncher::new(url).launch(gtk::Window::NONE, gio::Cancellable::NONE, |_| {});
     }
+}
+
+/// Where a calendar consent starts.
+enum ConsentStart {
+    /// Google's page, through a client this copy has.
+    Google,
+    /// The setup of a project of the person's own, at the project kept
+    /// from an earlier setup when there is one.
+    Setup(Option<OwnClient>),
 }

@@ -1965,6 +1965,10 @@ struct Dialog {
     route_expected: RefCell<Option<String>>,
     /// The own Google project setup's pages.
     own: Rc<OwnProject>,
+    /// The setup is for the calendar of the account the consent page
+    /// offers, so its sign-in signs in as that account, whatever address
+    /// the route page had.
+    own_consenting: Cell<bool>,
     /// The client the setup chose, which the browser sign-in under way
     /// goes through, for Try Again.
     browser_chosen: RefCell<Option<OwnClient>>,
@@ -2076,6 +2080,7 @@ impl Dialog {
         }
         Rc::new_cyclic(|weak: &std::rc::Weak<Dialog>| Dialog {
             own: own_setup(core, weak),
+            own_consenting: Cell::new(false),
             browser_chosen: RefCell::new(None),
             own_back: RefCell::new(None),
             saved: RefCell::new(None),
@@ -2280,7 +2285,7 @@ impl Dialog {
             if this.browser_consent.get()
                 && let Some(account) = consenting
             {
-                return this.run_browser(Browser::Google, None, Flow::Consent(account), None);
+                return this.consent_again(account);
             }
             let expected = this.browser_expected.borrow().clone();
             let chosen = this.browser_chosen.borrow().clone();
@@ -3852,7 +3857,14 @@ impl Dialog {
 
     /// Signs in through `own`, the key the setup was given.
     fn setup_sign_in(self: &Rc<Self>, own: OwnClient) {
-        let expected = self.route_expected.borrow().clone();
+        let expected = if self.own_consenting.get() {
+            self.consenting
+                .borrow()
+                .as_ref()
+                .map(|account| account.email.clone())
+        } else {
+            self.route_expected.borrow().clone()
+        };
         self.run_browser(Browser::Google, expected, Flow::SignIn, Some(own));
     }
 
@@ -3876,12 +3888,11 @@ impl Dialog {
         if let Some(BrowserSignInError::OwnClientMissing) = err.downcast_ref::<BrowserSignInError>()
         {
             // A consent names no address, and the setup that takes the key
-            // again signs in as the account it was for.
-            if address.is_none() {
-                let consenting = self.consenting.borrow().as_ref().map(|a| a.email.clone());
-                if consenting.is_some() {
-                    self.route_expected.replace(consenting);
-                }
+            // again signs in as the account it was for, which is added, so
+            // it offers no other way to sign in.
+            if self.browser_consent.get() {
+                self.own_consenting.set(true);
+                self.own.signing_again(true);
             }
             let back = match self.core.saved_project().await {
                 Some(own) => (
