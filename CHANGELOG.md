@@ -4,6 +4,12 @@ Each release of Mailbox, newest first, and before it the releases of
 Penguin Mail it carries on from. GitHub shows the same text on the
 [releases page](https://github.com/spencernorton/mailbox/releases).
 
+## Unreleased
+
+### Fixed
+
+- Preparing a long message for search by meaning no longer leaves Mailbox holding more than a gigabyte of memory until it is closed. It now keeps less than a quarter of that, and search finds the same mail as before.
+
 ## 1.1.1 — 2026-12-17
 
 Gmail accounts added the quick way can connect their calendar, and Mailbox's links, guides and software centre listing lead to Mailbox instead of Penguin Mail.
