@@ -10,6 +10,12 @@ use std::sync::Mutex;
 
 use mailrs_sync::embed::Embedder;
 
+/// Passages embedded at once. The model's runtime keeps the largest working
+/// memory it ever needed, and that grows with this number: one long message
+/// embedded in a single call left more than a gigabyte behind.
+#[cfg(feature = "packaging-norvi")]
+const BATCH: usize = 8;
+
 /// Loads the model from `cache_dir`, downloading it there first when it
 /// is absent (about 130 MB, once). Blocking CPU work: callers run it off
 /// the async runtime. `None` when this build carries no model or it
@@ -53,9 +59,12 @@ impl Real {
 impl Embedder for Real {
     fn embed(&self, passages: &[String]) -> Result<Vec<Vec<f32>>, String> {
         let model = self.model.lock().expect("embedding model poisoned");
-        model
-            .embed(passages.to_vec(), None)
-            .map_err(|err| err.to_string())
+        let mut vectors = Vec::with_capacity(passages.len());
+        for batch in passages.chunks(BATCH) {
+            let batch = model.embed(batch.to_vec(), None);
+            vectors.extend(batch.map_err(|err| err.to_string())?);
+        }
+        Ok(vectors)
     }
 
     fn embed_query(&self, text: &str) -> Result<Option<Vec<f32>>, String> {
@@ -101,5 +110,13 @@ mod tests {
             relevant >= 0.60 && relevant > unrelated,
             "hotel {relevant:.3}, invoices {unrelated:.3}"
         );
+        // More passages than one batch holds: one vector each, in order.
+        let passages: Vec<String> = (0..=super::BATCH)
+            .map(|n| format!("Invoice number {n}"))
+            .collect();
+        let vectors = model.embed(&passages).expect("the passages embed");
+        assert_eq!(vectors.len(), passages.len());
+        let last = model.embed(&passages[super::BATCH..]).unwrap();
+        assert_eq!(vectors[super::BATCH..], last);
     }
 }
