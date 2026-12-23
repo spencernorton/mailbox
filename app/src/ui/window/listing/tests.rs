@@ -185,6 +185,39 @@ async fn mail_arriving_keeps_the_pages_scrolled_to() {
     assert_eq!(fake.ids().len(), 2 * PAGE, "the list went back to one page");
 }
 
+/// A folder the servers list pages by how many rows it holds. Rows taken
+/// out after it was listed again are out of the servers' answer too, so
+/// the next page starts that many earlier.
+#[tokio::test]
+async fn a_folder_listed_again_pages_on_from_the_rows_left() {
+    let (fake, run) = Fake::new();
+    let page = |from: i64| {
+        Ok(Listing {
+            rows: (from..from + 25)
+                .map(|n| row(&format!("t{n}"), n))
+                .collect(),
+            more: true,
+            ..Listing::default()
+        })
+    };
+    fake.with(|s| s.answers.extend([page(0), page(25), page(0), page(25)]));
+    run.change(show(trash()));
+    fake.settle().await;
+    run.scrolled_to_end();
+    fake.settle().await;
+    run.everything();
+    fake.settle().await;
+    assert_eq!(fake.ids().len(), 50, "the list kept its rows");
+
+    let left: Vec<_> = (0..5).map(|n| (1, format!("t{n}"))).collect();
+    fake.with(|s| s.gone = left.iter().map(|(a, t)| Target::thread(*a, t)).collect());
+    run.changed(left);
+    fake.settle().await;
+    run.scrolled_to_end();
+    fake.settle().await;
+    assert_eq!(fake.with(|s| s.held.last().copied()), Some(45));
+}
+
 #[tokio::test]
 async fn a_burst_of_change_events_reads_the_store_once() {
     let (fake, run) = Fake::new();

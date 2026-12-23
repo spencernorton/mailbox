@@ -641,6 +641,31 @@ async fn declining_a_new_label_labels_only_where_it_exists() {
     );
 }
 
+/// Stop closes the open question as a no, which here is no leave to label
+/// the mail that needs no new label.
+#[tokio::test]
+async fn stop_while_a_new_label_is_asked_about_labels_nothing() {
+    let mut h = two_accounts().await;
+    let (reply, answer) = async_channel::bounded(1);
+    h.tools = h.tools.with_caller(reply);
+    let (open, gate) = async_channel::bounded(1);
+    {
+        let mut asked = h.effects.asked.borrow_mut();
+        asked.approves = false;
+        asked.gate = Some(gate);
+    }
+    let (result, ()) = tokio::join!(
+        h.run("label", json!({"targets": both(), "add": ["Kites"]})),
+        async {
+            h.until_asked().await;
+            drop(answer);
+            open.send(()).await.unwrap();
+        }
+    );
+    assert_eq!(result, Err("The call was given up.".into()));
+    assert!(!h.labels_of("m1").await.contains(&"Label_kites".to_string()));
+}
+
 #[tokio::test]
 async fn without_ask_before_acting_a_missing_label_is_made() {
     let h = two_accounts().await;
@@ -818,7 +843,14 @@ async fn the_automatic_reply_reads_back_what_it_stored() {
     assert_eq!(set["message"], "Back on Monday.");
     assert_eq!(set["first_day"], "2026-03-01");
     assert_eq!(set["last_day"], "2026-03-03");
-    assert!(h.asked().questions[0].starts_with("Turn on the automatic reply for"));
+    {
+        let question = &h.asked().questions[0];
+        assert!(question.starts_with("Turn on the automatic reply for"));
+        assert!(
+            question.contains("Everyone who writes to you gets it."),
+            "{question}"
+        );
+    }
 
     let read = h.ok("get_automatic_reply", json!({"account": ME})).await;
     assert_eq!(read, set);

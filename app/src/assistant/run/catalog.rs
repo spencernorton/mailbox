@@ -95,14 +95,8 @@ impl<A: Accounts> MailTool<A> {
             Run::Now(handler) => handler(tools, input).await,
             Run::AsksFirst(planner) => {
                 let plan = planner(tools, input).await?;
-                if let Some(question) = plan.question
-                    && tools.desk.settings().ai.confirm_actions
-                    && !tools.effects.confirm(question).await
-                {
+                if !tools.allowed(plan.question).await? {
                     return Err("The user declined.".into());
-                }
-                if !tools.caller_waits() {
-                    return Err("The call was given up.".into());
                 }
                 plan.change.await
             }

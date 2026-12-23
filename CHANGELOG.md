@@ -34,12 +34,14 @@ Penguin Mail it carries on from. GitHub shows the same text on the
 - Opening a file or a link while Mailbox is running always reaches the window that is open.
 - The copy of the mail store that Mailbox takes before an update survives a power cut while it is put back.
 - Mailbox gives memory back to the system. After a few minutes with nothing of a message on screen, the part that draws messages restarts, and the next one you open appears as usual.
-- Before the assistant sends a message, its question names everyone who gets a copy. For Send Later it also names blind copies, attached files and a forwarded message. The question for any other tool shows all of what it is about to do, and names the event, the rule or the mail from what Mailbox has stored.
+- Before the assistant sends a message, its question names everyone who gets a copy. For Send Later it also names blind copies, attached files and a forwarded message. The question for any other tool shows all of what it is about to do, with who hears of it and which files go out above any long text, and names the event, the rule or the mail from what Mailbox has stored.
 - After you press Stop, nothing the assistant still had waiting runs, and Undo in the assistant takes back the action its question named. When it changes an event's guests, the ones who stay keep their answers. Mail it exports always goes to your Downloads folder under a new name, so an export never replaces a file.
 - A link in an assistant's answer shows where it leads, and only web and mail links open.
 - A file name no longer hides its kind with direction marks and other invisible characters. The row, the save dialog and the saved file show the same name.
 - Details names a signing domain only when the signature passed, and Outlook mail downloaded ahead of time keeps its sender checks. A message that was signed and then encrypted names its signer.
 - The message list keeps your place when it loads again while you are far down in it.
+- Marking mail read, unread or starred shows in the list at once in Junk, Trash, Archive and All Mail too.
+- Junk, Trash, Archive and All Mail show every conversation once and in order as you scroll, also over several accounts. With two or more accounts some conversations came up twice and others never showed.
 - A message with many inline pictures no longer freezes the window each time it draws.
 - A hidden calendar no longer redraws at every sync. It catches up when you open it.
 - A key pressed right after you open another conversation acts on that one, not on the one you just left.

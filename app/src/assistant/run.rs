@@ -225,7 +225,7 @@ pub trait Background {
 
 /// The modules a tool call works through: mail actions, mailbox listing,
 /// Gmail settings, the calendar, the invitations in mail, the address
-/// books, the accounts that sync, and the store.
+/// books, the outbox, the accounts that sync, and the store.
 pub struct Modules<A: Accounts> {
     pub mail: Arc<MailActions<A>>,
     pub lists: Arc<Mailboxes<A>>,
@@ -233,6 +233,8 @@ pub struct Modules<A: Accounts> {
     pub calendar: Arc<Calendar<A>>,
     pub invitations: Arc<Invitations<A>>,
     pub contacts: Arc<mailrs_sync::ContactBook<A>>,
+    /// The window's own, which knows what it is sending right now.
+    pub outbox: Arc<mailrs_sync::Outbox<A>>,
     pub accounts: Arc<A>,
     pub db: Db,
 }
@@ -526,9 +528,23 @@ impl<A: Accounts> Tools<A> {
         self
     }
 
-    /// Whether anyone still waits for this call's answer.
-    fn caller_waits(&self) -> bool {
-        self.caller.as_ref().is_none_or(|reply| !reply.is_closed())
+    /// Asks the person `question`, if there is one and Ask Before Acting is
+    /// on, and gives back their answer. Stop closes an open question as a
+    /// no, so a call nobody waits for any more is an error, not an answer.
+    async fn allowed(&self, question: Option<String>) -> Result<bool, String> {
+        let given_up = || match &self.caller {
+            Some(reply) if reply.is_closed() => Err("The call was given up.".to_string()),
+            _ => Ok(()),
+        };
+        given_up()?;
+        let yes = match question {
+            Some(question) if self.desk.settings().ai.confirm_actions => {
+                self.effects.confirm(question).await
+            }
+            _ => true,
+        };
+        given_up()?;
+        Ok(yes)
     }
 
     /// Files selected by the user for this request, independent of model input.
@@ -1215,12 +1231,9 @@ impl<A: Accounts> Tools<A> {
                 .collect()
         });
         let kept = plan.kept(&targets);
-        let create = plan.is_empty()
-            || !self.desk.settings().ai.confirm_actions
-            || self
-                .effects
-                .confirm(self.new_labels_question(&plan, !kept.is_empty()))
-                .await;
+        let question =
+            (!plan.is_empty()).then(|| self.new_labels_question(&plan, !kept.is_empty()));
+        let create = self.allowed(question).await?;
         let targets = if create { targets } else { kept };
         if targets.is_empty() {
             return Err("The user declined.".into());
@@ -1421,13 +1434,18 @@ impl<A: Accounts> Tools<A> {
                 (Some(first), None) => fill(&gettext(" from {first}"), &[("first", &first)]),
                 (None, None) => String::new(),
             };
+            let who = match reply.contacts_only && self.offers(account.id).auto_reply_contacts_only {
+                true => gettext("Only your contacts get it."),
+                false => gettext("Everyone who writes to you gets it."),
+            };
             fill(
                 &gettext(
-                    "Turn on the automatic reply for {account}{dates}?\n\n“{subject}”\n{body}",
+                    "Turn on the automatic reply for {account}{dates}? {who}\n\n“{subject}”\n{body}",
                 ),
                 &[
                     ("account", &account.email),
                     ("dates", &dates),
+                    ("who", &who),
                     ("subject", &reply.subject),
                     ("body", &reply.body),
                 ],

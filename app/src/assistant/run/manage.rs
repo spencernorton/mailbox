@@ -647,6 +647,11 @@ impl<A: Accounts> Tools<A> {
             let mail = Arc::clone(&self.modules.mail);
             let bytes = self
                 .call(async move {
+                    anyhow::ensure!(
+                        !tokio::fs::try_exists(&path).await?,
+                        "{} was made meanwhile, so nothing was written. Export again for a new name.",
+                        path.display()
+                    );
                     let bytes = match format {
                         Format::Mbox => mail.export_mbox_file(&targets, &path).await?,
                         Format::Eml => {

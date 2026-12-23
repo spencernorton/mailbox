@@ -609,6 +609,29 @@ async fn export_mail_ignores_a_named_path_and_never_replaces() {
 }
 
 #[tokio::test]
+async fn export_mail_leaves_a_file_made_while_the_question_was_open() {
+    let h = harness().await;
+    let file = h
+        .desk
+        .0
+        .borrow()
+        .downloads
+        .join("Fern cuttings 2026-01-01.mbox");
+    let (open, gate) = async_channel::bounded(1);
+    h.effects.asked.borrow_mut().gate = Some(gate);
+    let (result, ()) = tokio::join!(
+        h.run("export_mail", json!({"targets": [target("t3")]})),
+        async {
+            h.until_asked().await;
+            std::fs::write(&file, b"theirs").expect("another program's file");
+            open.send(()).await.unwrap();
+        }
+    );
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(std::fs::read(&file).expect("the file"), b"theirs");
+}
+
+#[tokio::test]
 async fn export_mail_writes_one_message_as_eml() {
     let h = harness().await;
     let downloads = h.desk.0.borrow().downloads.clone();

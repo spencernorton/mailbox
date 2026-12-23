@@ -100,7 +100,8 @@ async fn an_event_is_asked_about_made_and_listed_in_local_time() {
         );
         // The same words serve a Google, Microsoft or CalDAV account.
         assert!(
-            question.ends_with("Guests get an invitation: ann@example.com."),
+            question
+                .ends_with("\n\nGuests get an invitation: ann@example.com.\n\nWhere: The hill"),
             "{question}"
         );
         assert!(!question.contains("Google"), "{question}");

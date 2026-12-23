@@ -1,6 +1,8 @@
 //! The tools for what waits and what can be taken back: Send Later, the
 //! Outbox, reminders, unmuting and undo.
 
+use std::sync::Arc;
+
 use chrono::{Duration, Local};
 use mailrs_domain::{Address, EpochMillis};
 use mailrs_gmail::GmailError;
@@ -497,4 +499,12 @@ fn cancel_send_counts_holds_the_server_kept_as_still_scheduled() {
         result.get("note").is_none(),
         "nothing blames Gmail: {result}"
     );
+}
+
+/// The outbox knows which messages it is sending right now, so a second one
+/// could send, move or delete a message the window's is still sending.
+#[tokio::test]
+async fn every_tool_uses_the_same_outbox() {
+    let h = harness().await;
+    assert!(Arc::ptr_eq(&h.tools.outbox(), &h.tools.outbox()));
 }

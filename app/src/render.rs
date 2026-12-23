@@ -580,7 +580,10 @@ fn render_details(html: &mut String, meta: &MessageMeta, me: &[String], view: &M
     if let Some(mailed_by) = &provenance.mailed_by {
         row(gettext("mailed-by"), escape(mailed_by));
     }
-    if let Some(signed_by) = &provenance.signed_by {
+    // A copy an older version kept names whoever the sender claimed signed it.
+    if let Some(signed_by) = &provenance.signed_by
+        && provenance.outer_headers_read()
+    {
         row(gettext("signed-by"), escape(signed_by));
     }
     if let Some(encrypted) = provenance.encrypted {
@@ -2088,6 +2091,38 @@ mod tests {
         ));
         // The page carries no JavaScript, so the panel must open on its own.
         assert!(!html.contains("mailrs:details"));
+    }
+
+    /// Older versions kept the signer the sender's own header named, which
+    /// nobody checked. Their copies also lack the headers read since.
+    #[test]
+    fn a_signer_an_older_version_kept_is_not_shown() {
+        let m = meta("m1", "Ann", &[]);
+        let body = MessageBody {
+            text: Some("Hello".into()),
+            provenance: mailrs_domain::Provenance {
+                signed_by: Some("bank.example".into()),
+                mailed_by: Some("bounce.example.net".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let no_thumbs = HashMap::new();
+        let html = page(
+            "x",
+            vec![MessageView {
+                meta: &m,
+                body: BodyState::Loaded(&body),
+                expanded: true,
+                thumbnails: &no_thumbs,
+                event_slot: false,
+                receipt: None,
+                read_by: None,
+                sanitized: None,
+            }],
+        );
+        assert!(html.contains("<th>mailed-by</th>"));
+        assert!(!html.contains("bank.example"));
     }
 
     #[test]

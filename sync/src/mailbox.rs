@@ -2176,6 +2176,13 @@ impl<A: Accounts> Mailboxes<A> {
             .collect();
         let mut rows = search::ranked_rows(hits, view.threading, rank_for, evidence);
         if rank_for.is_none() {
+            // Older rows wait until the mail still to come from another
+            // account cannot sort above them: a later page starts by count.
+            let oldest = |page: &RemotePage| page.metas.iter().map(|m| m.date).min();
+            let unread = listing.pages.iter().filter(|p| !p.done());
+            if let Some(end) = unread.filter_map(oldest).max() {
+                rows.retain(|row| row.last_message_at >= end);
+            }
             rows.truncate(limit);
         }
         rows

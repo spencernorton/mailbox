@@ -2860,3 +2860,62 @@ async fn a_word_only_the_calendar_holds_still_finds_its_event() {
     let got = ids(&found);
     assert!(got.contains(&"booking".to_string()), "{got:?}");
 }
+
+/// One account's junk is all from today and the other's goes back a month.
+/// Read a page at a time, every conversation still shows once, in order.
+#[tokio::test]
+async fn a_folder_of_two_accounts_pages_without_a_gap_or_a_repeat() {
+    let h = harness().await;
+    let other = h
+        .db
+        .write(|c| mailrs_store::accounts::insert_account(c, "two@example.com", 1))
+        .await
+        .unwrap();
+    let quiet = Arc::new(crate::fake::FakeGmail::new());
+    for gmail in [&h.fake, &quiet] {
+        gmail.with(|s| s.page_size = 1000);
+    }
+    let now = now_millis();
+    for n in 0..60 {
+        let id = format!("busy{n}");
+        h.fake.seed(meta(&id, &id, now - n * 1000, &["SPAM"]));
+    }
+    for n in 0..30 {
+        let id = format!("quiet{n}");
+        let mut old = meta(&id, &id, now - 500 - n * DAY, &["SPAM"]);
+        old.account_id = other;
+        quiet.seed(old);
+    }
+    let (sender, _events) = async_channel::unbounded();
+    let services = crate::AccountServices::google(quiet);
+    let second = Arc::new(crate::AccountSync::new(
+        other,
+        services,
+        h.db.clone(),
+        sender,
+    ));
+    let connected = HashMap::from([(h.account_id, Arc::clone(&h.sync)), (other, second)]);
+    let lists = Mailboxes::new(Arc::new(Connected(connected)), h.db.clone());
+    let accounts = h.db.read(mailrs_store::accounts::list_accounts).await;
+    let scope = Scope::of_mail_accounts(&accounts.unwrap());
+    let junk = Mailbox::Folder {
+        account_id: None,
+        folder: Folder::Junk,
+    };
+
+    let mut shown: Vec<ThreadSummary> = Vec::new();
+    let mut more = true;
+    while more {
+        let page = lists
+            .list(&junk, &scope, &view(), Loaded::rows(&shown))
+            .await
+            .expect("the folder lists");
+        assert!(!page.rows.is_empty() || !page.more, "every page adds rows");
+        more = page.more;
+        shown.extend(page.rows);
+    }
+    let dates: Vec<i64> = shown.iter().map(|r| r.last_message_at).collect();
+    assert!(dates.is_sorted_by(|a, b| a >= b), "newest first: {dates:?}");
+    let once: std::collections::HashSet<&str> = shown.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!((shown.len(), once.len()), (90, 90));
+}

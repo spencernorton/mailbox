@@ -754,6 +754,10 @@ impl Harness {
                 db.clone(),
                 dir.path().join("photos"),
             )),
+            outbox: Arc::new(mailrs_sync::Outbox::new(
+                Arc::clone(&connected),
+                db.clone(),
+            )),
             accounts: connected,
             db: db.clone(),
         };
@@ -824,6 +828,13 @@ impl Harness {
         match self.tools.run(name, input).await {
             mailrs_ai::ToolOutcome::Ok(value) => Ok(value),
             mailrs_ai::ToolOutcome::Err(message) => Err(message),
+        }
+    }
+
+    /// Waits until a question is open.
+    pub async fn until_asked(&self) {
+        while self.asked().questions.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     }
 

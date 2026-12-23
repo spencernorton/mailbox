@@ -984,7 +984,8 @@ impl<A: Accounts> Tools<A> {
 }
 
 /// What `edit_draft`'s question says under its first line: one line per
-/// change.
+/// change, and the new text last, since the card shows the top of a long
+/// question.
 fn edit_lines(edits: &Edits) -> Vec<String> {
     let mut lines = Vec::new();
     let named = |said: &str, list: &[Address]| {
@@ -1007,12 +1008,6 @@ fn edit_lines(edits: &Edits) -> Vec<String> {
         lines.push(fill(
             &gettext("Subject: {subject}"),
             &[("subject", &subject_of(subject))],
-        ));
-    }
-    if let Some(body) = &edits.body {
-        lines.push(fill(
-            &gettext("New text in place of the old:\n{body}"),
-            &[("body", body)],
         ));
     }
     if !edits.remove.is_empty() {
@@ -1040,6 +1035,12 @@ fn edit_lines(edits: &Edits) -> Vec<String> {
         Some(true) => lines.push(gettext("Goes out signed")),
         Some(false) => lines.push(gettext("Goes out unsigned")),
         None => {}
+    }
+    if let Some(body) = &edits.body {
+        lines.push(fill(
+            &gettext("New text in place of the old:\n{body}"),
+            &[("body", body)],
+        ));
     }
     lines
 }

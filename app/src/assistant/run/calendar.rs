@@ -608,6 +608,15 @@ impl<A: Accounts> Tools<A> {
                 ],
             ),
         };
+        // The card shows the top of a long question, so the text the model
+        // wrote comes last.
+        if let Some(invited) = edit.guests.as_ref().filter(|g| !g.is_empty()) {
+            question.push_str("\n\n");
+            question.push_str(&fill(
+                &gettext("Guests get an invitation: {guests}."),
+                &[("guests", &invited.join(", "))],
+            ));
+        }
         for (label, value) in [
             (gettext("Where: {value}"), &edit.place),
             (gettext("Description: {value}"), &edit.description),
@@ -616,13 +625,6 @@ impl<A: Accounts> Tools<A> {
                 question.push_str("\n\n");
                 question.push_str(&fill(&label, &[("value", value)]));
             }
-        }
-        if let Some(invited) = edit.guests.as_ref().filter(|g| !g.is_empty()) {
-            question.push_str("\n\n");
-            question.push_str(&fill(
-                &gettext("Guests get an invitation: {guests}."),
-                &[("guests", &invited.join(", "))],
-            ));
         }
         Ok(Plan::ask(question, async move {
             let calendar = Arc::clone(&self.modules.calendar);

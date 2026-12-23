@@ -78,14 +78,8 @@ fn about<T>(
 }
 
 impl<A: Accounts> Tools<A> {
-    /// The outbox over the same accounts and store as every other tool.
-    /// It keeps no state of its own, so a fresh one sees what the window's
-    /// sees.
     pub(super) fn outbox(&self) -> Arc<Outbox<A>> {
-        Arc::new(Outbox::new(
-            Arc::clone(&self.modules.accounts),
-            self.modules.db.clone(),
-        ))
+        Arc::clone(&self.modules.outbox)
     }
 
     /// A row of Send Later, the Outbox or Remind Me, as `list_mail` gives

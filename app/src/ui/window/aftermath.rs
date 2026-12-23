@@ -95,8 +95,7 @@ impl Aftermath {
             Cause::Did(action, history) => Aftermath {
                 prune: history == History::Record,
                 // A read mark taken on the reader's behalf changes one row,
-                // which the store's change event redraws in place; listing
-                // the folder again would drop the pages scrolled to.
+                // which `marks` draws in place without asking a server.
                 relist_remote: (history == History::Skip && !is_read_mark(action))
                     || (history == History::Record && relists(action, mailbox)),
                 refresh: matches!(action, MailAction::Flag(_)),
@@ -130,6 +129,18 @@ impl Aftermath {
                 ..Aftermath::NOTHING
             },
         }
+    }
+}
+
+/// What `action` marks on the rows of its mail. No change event brings a
+/// row of a folder the servers list back, so nothing else would show it.
+fn marks(action: &MailAction) -> Option<fn(&mut ThreadSummary)> {
+    match action {
+        MailAction::Triage(TriageAction::MarkRead) => Some(|row| row.unread = false),
+        MailAction::Triage(TriageAction::MarkUnread) => Some(|row| row.unread = true),
+        MailAction::Triage(TriageAction::Star) => Some(|row| row.starred = true),
+        MailAction::Triage(TriageAction::Unstar) => Some(|row| row.starred = false),
+        _ => None,
     }
 }
 
@@ -408,6 +419,12 @@ impl MainWindow {
             self.list
                 .retain(|row| !done.iter().any(|target| covers(target, row)));
         }
+        if let Cause::Did(action, _) = cause
+            && let Some(mark) = marks(action)
+        {
+            self.list
+                .amend(|row| done.iter().any(|target| covers(target, row)), mark);
+        }
         if after.prune {
             self.listing.prune(done.to_vec());
         }
@@ -592,6 +609,13 @@ mod tests {
             &done(),
         );
         assert!(!shown.relist_remote);
+        let mut row = ThreadSummary {
+            unread: true,
+            ..ThreadSummary::default()
+        };
+        marks(&triage(TriageAction::MarkRead)).expect("a mark")(&mut row);
+        marks(&triage(TriageAction::Star)).expect("a mark")(&mut row);
+        assert!(!row.unread && row.starred, "the row shows both at once");
         assert!(!did(&triage(TriageAction::Trash), inbox()).relist_remote);
     }
 

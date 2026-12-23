@@ -157,6 +157,28 @@ async fn a_yes_after_the_caller_gave_up_sends_nothing() {
     let mut h = harness().await;
     let (reply, answer) = async_channel::bounded(1);
     h.tools = h.tools.with_caller(reply);
+    let (open, gate) = async_channel::bounded(1);
+    h.effects.asked.borrow_mut().gate = Some(gate);
+    let (result, ()) = tokio::join!(
+        h.run(
+            "send_email",
+            json!({"to": ["ann@example.com"], "subject": "Kites", "body": "Hi"}),
+        ),
+        async {
+            h.until_asked().await;
+            drop(answer);
+            open.send(()).await.unwrap();
+        }
+    );
+    assert_eq!(result, Err("The call was given up.".into()));
+    assert!(h.asked().sent.is_empty());
+}
+
+#[tokio::test]
+async fn a_call_given_up_before_its_question_asks_nothing() {
+    let mut h = harness().await;
+    let (reply, answer) = async_channel::bounded(1);
+    h.tools = h.tools.with_caller(reply);
     drop(answer);
     let result = h
         .run(
@@ -165,7 +187,7 @@ async fn a_yes_after_the_caller_gave_up_sends_nothing() {
         )
         .await;
     assert_eq!(result, Err("The call was given up.".into()));
-    assert!(h.asked().sent.is_empty());
+    assert!(h.asked().questions.is_empty());
 }
 
 #[tokio::test]
@@ -837,6 +859,28 @@ async fn an_encrypted_draft_is_changed_and_saved_encrypted_again() {
     assert_eq!(
         &saved.attachments[0].data[..],
         b"Maidenhair, hart's tongue."
+    );
+}
+
+/// The card shows the top of a long question, so the new text comes last.
+#[tokio::test]
+async fn edit_draft_shows_the_new_text_under_everything_else() {
+    let h = with_draft(&fern_swap()).await;
+    h.ok(
+        "edit_draft",
+        json!({
+            "account": ME,
+            "message_id": "d1",
+            "body": "Swap on Monday?",
+            "remove_attachments": ["FERNS.txt"],
+        }),
+    )
+    .await;
+    assert_eq!(
+        h.asked().questions,
+        [
+            "Change the draft “Fern swap”?\n\nTakes out: FERNS.txt\nNew text in place of the old:\nSwap on Monday?"
+        ]
     );
 }
 

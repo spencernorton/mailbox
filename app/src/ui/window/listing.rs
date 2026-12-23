@@ -656,7 +656,7 @@ impl ListingRun {
                 Ok(page) if !page.replace && !page.rows.is_empty() => {
                     listing.rows.extend(page.rows);
                     listing.more = page.more;
-                    listing.next = page.next.or_else(|| Some(Loaded::rows(&listing.rows)));
+                    listing.next = page.next;
                 }
                 _ => return,
             }

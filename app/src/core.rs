@@ -890,6 +890,7 @@ impl Core {
             calendar: Arc::clone(&self.calendar),
             invitations: Arc::clone(&self.invitations),
             contacts: Arc::clone(&self.contacts),
+            outbox: self.outbox(),
             accounts: Arc::clone(&self.engine),
             db: self.db.clone(),
         }
