@@ -30,6 +30,13 @@ pub const PAGE_SIZE: u32 = 50;
 
 /// The most one JSON answer may take. A page of 50 messages' metadata is
 /// well under a megabyte; this stops a broken server from filling memory.
+/// The most a call that carries a message or a file may take in all; the
+/// client's 60 seconds is for the small ones.
+// shortcut: a stalled upload waits this long, since reqwest reports no
+// progress on a request body; upgrade to a body stream that counts bytes.
+const CALL_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// One piece of an upload session, a few megabytes.
+const UPLOAD_PIECE_LIMIT: Duration = Duration::from_secs(5 * 60);
 const JSON_LIMIT: usize = 8 << 20;
 
 /// What an error body may take; Graph's are a few hundred bytes.
@@ -46,6 +53,7 @@ pub enum Method {
     Get,
     Post,
     Patch,
+    Put,
     Delete,
 }
 
@@ -55,6 +63,7 @@ impl Method {
             Method::Get => "GET",
             Method::Post => "POST",
             Method::Patch => "PATCH",
+            Method::Put => "PUT",
             Method::Delete => "DELETE",
         }
     }
@@ -64,6 +73,7 @@ impl Method {
             Method::Get => reqwest::Method::GET,
             Method::Post => reqwest::Method::POST,
             Method::Patch => reqwest::Method::PATCH,
+            Method::Put => reqwest::Method::PUT,
             Method::Delete => reqwest::Method::DELETE,
         }
     }
@@ -159,11 +169,14 @@ struct Call {
     url: Url,
     body: Option<Body>,
     headers: Vec<(String, String)>,
+    /// Carries or returns a whole message or file.
+    slow: bool,
 }
 
 enum Body {
     Json(Value),
     Text(String),
+    Bytes(Vec<u8>, String),
 }
 
 /// The Graph client for one signed-in account. Clones share the session.
@@ -309,6 +322,7 @@ impl Graph {
             .http
             .put(parsed)
             .header("Content-Range", format!("bytes {offset}-{end}/{total}"))
+            .timeout(UPLOAD_PIECE_LIMIT)
             .body(bytes.to_vec())
             .send()
             .await
@@ -380,8 +394,31 @@ impl Graph {
     /// The bytes at `path`, refused once they pass `limit`.
     pub async fn get_bytes(&self, path: &str, limit: usize) -> Result<Vec<u8>, GraphError> {
         let url = self.url(path, &[])?;
-        let response = self.execute(Call::get(url, &[])).await?;
+        let call = Call {
+            slow: true,
+            ..Call::get(url, &[])
+        };
+        let response = self.execute(call).await?;
         read_capped(response, limit).await
+    }
+
+    /// Puts raw bytes, a contact's photo for one, where Graph takes them.
+    pub async fn put_bytes(
+        &self,
+        path: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+    ) -> Result<(), GraphError> {
+        let url = self.url(path, &[])?;
+        let call = Call {
+            method: Method::Put,
+            url,
+            body: Some(Body::Bytes(bytes, content_type.to_string())),
+            headers: Vec::new(),
+            slow: true,
+        };
+        self.execute(call).await?;
+        Ok(())
     }
 
     /// A next or delta link Graph handed back, followed only on the base's
@@ -415,6 +452,7 @@ impl Graph {
                 .iter()
                 .map(|(n, v)| (n.to_string(), v.to_string()))
                 .collect(),
+            slow: false,
         };
         let response = self.execute(call).await?;
         if matches!(response.status().as_u16(), 202 | 204) {
@@ -435,6 +473,7 @@ impl Graph {
                 base64::engine::general_purpose::STANDARD.encode(raw),
             )),
             headers: vec![("Content-Type".into(), "text/plain".into())],
+            slow: true,
         };
         let response = self.execute(call).await?;
         if matches!(response.status().as_u16(), 202 | 204) {
@@ -533,7 +572,10 @@ impl Graph {
                     BatchResponse {
                         id,
                         status: u16::try_from(entry["status"].as_u64()?).ok()?,
-                        body: entry.get_mut("body").map(Value::take).unwrap_or(Value::Null),
+                        body: entry
+                            .get_mut("body")
+                            .map(Value::take)
+                            .unwrap_or(Value::Null),
                         retry_after,
                     },
                 ))
@@ -565,9 +607,15 @@ impl Graph {
             for (name, value) in &call.headers {
                 request = request.header(name.as_str(), value.as_str());
             }
+            if call.slow {
+                request = request.timeout(CALL_LIMIT);
+            }
             request = match &call.body {
                 Some(Body::Json(value)) => request.json(value),
                 Some(Body::Text(text)) => request.body(text.clone()),
+                Some(Body::Bytes(bytes, kind)) => request
+                    .header("Content-Type", kind.as_str())
+                    .body(bytes.clone()),
                 None => request,
             };
             let response = request.send().await.map_err(network)?;
@@ -599,12 +647,14 @@ impl Call {
                 .iter()
                 .map(|p| ("Prefer".to_string(), p.to_string()))
                 .collect(),
+            slow: false,
         }
     }
 }
 
+/// Without the address: an upload address carries the right to write in it.
 fn network(err: reqwest::Error) -> GraphError {
-    GraphError::Network(err.to_string())
+    GraphError::Network(err.without_url().to_string())
 }
 
 fn retry_after(response: &reqwest::Response) -> Option<Duration> {

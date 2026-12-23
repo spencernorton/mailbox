@@ -8,11 +8,11 @@
 use mailrs_domain::Folder;
 use mailrs_domain::translate::gettext;
 
-use crate::settings::{FavoriteMailbox, SidebarLayout};
 use crate::ui::{Mailbox, Standard};
+use mailrs_client::settings::{FavoriteMailbox, SidebarLayout};
 
 pub(crate) fn is_norvi() -> bool {
-    crate::packaging::BUILT_FOR == crate::packaging::Packaging::Norvi
+    mailrs_client::packaging::BUILT_FOR == mailrs_client::packaging::Packaging::Norvi
 }
 
 /// Mailbox starts with its inbox under Mailboxes. A saved favorite for

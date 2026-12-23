@@ -19,11 +19,11 @@ use mailrs_domain::calendar::{Calendar, Occurrence};
 use mailrs_domain::{AccountId, EpochMillis};
 
 use super::block::{self, EventBlock, EventKey, key_of};
-use super::layout;
 use super::motion::{self, Motion};
 use super::range::{Range, ViewKind};
 use super::time_grid::{focused_key, focused_occurrence};
-use super::words;
+use mailrs_client::calendar_layout as layout;
+use mailrs_client::calendar_words as words;
 
 /// Week rows in a month: enough for any month on any first weekday.
 const WEEKS: usize = 6;
@@ -457,9 +457,7 @@ impl MonthGrid {
         slot_click.connect_pressed(move |gesture, _, x, y| {
             let Some(grid) = weak.upgrade() else { return };
             if let Some(picked) = grid.widget.pick(x, y, gtk::PickFlags::DEFAULT)
-                && (picked
-                    .ancestor(block::BlockButton::static_type())
-                    .is_some()
+                && (picked.ancestor(block::BlockButton::static_type()).is_some()
                     || picked.has_css_class("month-more"))
             {
                 return;
@@ -958,6 +956,9 @@ impl MonthGrid {
                     }
                 }
                 connect_event(self, &block.widget, (*o).clone());
+                if let Some(id) = mailrs_client::tasks::calendar::task_of(o) {
+                    crate::ui::calendar::task_lane::ring_block(block.widget.upcast_ref(), o, id);
+                }
                 let place = Place {
                     week,
                     start: segment.start,

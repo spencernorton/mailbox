@@ -23,8 +23,8 @@ use gtk::subclass::prelude::*;
 pub struct Needs {
     /// The mailboxes, or the calendar's own sidebar.
     pub mailboxes: i32,
-    /// The mail's list beside its conversation, or the calendar,
-    /// whichever is wider, without the window's buttons.
+    /// The space on screen, without the window's buttons: the mail's list
+    /// beside its conversation, the calendar, Contacts or Tasks.
     pub space: i32,
     /// The mail's list beside its conversation alone. Below this and the
     /// window's buttons, the two stack and show one at a time.
@@ -35,6 +35,9 @@ pub struct Needs {
     pub controls: i32,
     /// The assistant's panel.
     pub panel: i32,
+    /// The person chose the full-width list: the list and the open
+    /// conversation stack at any width.
+    pub list_alone: bool,
 }
 
 /// What the window folds away or lays over the rest.
@@ -102,10 +105,21 @@ pub fn fit_single(available: i32, pref: i32, min: i32) -> i32 {
     pref.min(available).max(floor)
 }
 
-/// Arranges a window `width` pixels wide. While the panel is closed, the
-/// answer still says how it would open, so it opens in place rather than
-/// opening beside the space and then jumping over it.
+/// Arranges a window `width` pixels wide. A closed panel lies over the
+/// space, whatever the width: libadwaita gives even a closed panel a pane
+/// of what the content leaves beside it, and a pane the content leaves too
+/// little (the mailboxes still in view, or a mail or calendar that has not
+/// measured its buttons yet) is squeezed below the panel's own minimum.
+/// Over the space it keeps its width. Opening decides again at once.
 pub fn arrange(width: i32, panel_open: bool, needs: Needs) -> Arrangement {
+    let arranged = fit(width, panel_open, needs);
+    Arrangement {
+        columns_fold: arranged.columns_fold || needs.list_alone,
+        ..arranged
+    }
+}
+
+fn fit(width: i32, panel_open: bool, needs: Needs) -> Arrangement {
     let share = (f64::from(width) * PANEL_SHARE) as i32;
     let panel_natural = share.clamp(needs.panel, PANEL_WIDEST.max(needs.panel));
     let with_mailboxes = needs.mailboxes + needs.space;
@@ -115,7 +129,7 @@ pub fn arrange(width: i32, panel_open: bool, needs: Needs) -> Arrangement {
     if width - needs.panel >= with_mailboxes {
         Arrangement {
             mailboxes_fold: !panel_open && !mailboxes_fit_alone,
-            panel_overlays: false,
+            panel_overlays: !panel_open,
             panel_width: panel_natural.min(width - with_mailboxes),
             columns_fold: false,
         }
@@ -124,7 +138,7 @@ pub fn arrange(width: i32, panel_open: bool, needs: Needs) -> Arrangement {
         // when it opens and needs their room.
         Arrangement {
             mailboxes_fold: panel_open || !mailboxes_fit_alone,
-            panel_overlays: false,
+            panel_overlays: !panel_open,
             panel_width: panel_natural.min(width - needs.space),
             columns_fold: false,
         }
@@ -164,6 +178,8 @@ mod imp {
         pub(super) width: Cell<i32>,
         /// What the last decision was, applied or waiting to be.
         pub(super) planned: Cell<Option<Plan>>,
+        /// What the panes show now.
+        pub(super) applied: Cell<Option<Plan>>,
         pub(super) queued: Cell<bool>,
     }
 
@@ -210,18 +226,20 @@ mod imp {
                 return;
             };
             self.width.set(width);
-            self.decide();
+            self.decide(true);
             let (min, _, _, _) = child.measure(gtk::Orientation::Horizontal, height);
             child.allocate(width.max(min), height, baseline, None);
         }
     }
 
     impl Room {
-        /// Decides again for the last width, and applies the answer on
-        /// the next idle when it differs from the last one. Changing a
-        /// split view's state changes the sizes its panes ask for, which
-        /// GTK does not take in the middle of handing out space.
-        pub(super) fn decide(&self) {
+        /// Decides again for the last width. A change goes on screen now
+        /// when `now`, which only a pass about to hand out space may ask
+        /// for: libadwaita gives a pane what the content leaves it, so a
+        /// pass that runs on the old state squeezes a pane below its
+        /// minimum, and GTK warns each time. Otherwise, and when applying
+        /// is already under way, it lands on the next idle.
+        pub(super) fn decide(&self, now: bool) {
             let width = self.width.get();
             if width <= 0 {
                 return;
@@ -229,25 +247,43 @@ mod imp {
             let Some(planned) = self.decide.borrow().as_ref().map(|decide| decide(width)) else {
                 return;
             };
-            if self.planned.replace(Some(planned)) == Some(planned) || self.queued.replace(true) {
+            self.planned.set(Some(planned));
+            if self.applied.get() == Some(planned) {
+                return;
+            }
+            if now && self.apply_planned() {
+                return;
+            }
+            if self.queued.replace(true) {
                 return;
             }
             let room = self.obj().downgrade();
             glib::idle_add_local_once(move || {
                 let Some(room) = room.upgrade() else { return };
-                let imp = room.imp();
-                imp.queued.set(false);
-                let Some(planned) = imp.planned.get() else {
-                    return;
-                };
-                // Applying can close the panel, which asks for a decision
-                // of its own; no borrow may be held across it.
-                let apply = imp.apply.take();
-                if let Some(apply) = &apply {
-                    apply(planned);
-                }
-                imp.apply.replace(apply);
+                room.imp().queued.set(false);
+                room.imp().apply_planned();
             });
+        }
+
+        /// Puts the last decision on screen, unless an application is
+        /// already running; that one's changes ask for a decision of
+        /// their own, which waits for the next idle.
+        fn apply_planned(&self) -> bool {
+            let Some(planned) = self.planned.get() else {
+                return true;
+            };
+            // No borrow may be held across `apply`: it can close the
+            // panel, which asks for a decision.
+            if self.applied.get() == Some(planned) {
+                return true;
+            }
+            let Some(apply) = self.apply.take() else {
+                return false;
+            };
+            self.applied.set(Some(planned));
+            apply(planned);
+            self.apply.replace(Some(apply));
+            true
         }
     }
 }
@@ -280,7 +316,7 @@ impl Room {
     /// Decides again, for a change GTK does not hand a new width for,
     /// such as the panel opening or closing.
     pub fn rearrange(&self) {
-        self.imp().decide();
+        self.imp().decide(true);
     }
 }
 
@@ -294,7 +330,7 @@ pub(crate) async fn check_panes() {
     use gtk::graphene::Point;
     use std::rc::Rc;
 
-    let core = crate::core::Core::open(true).expect("isolated demo core");
+    let core = mailrs_client::core::Core::open(true).expect("isolated demo core");
     let gio = gtk::gio::Application::builder()
         .application_id("io.github.c9dev.PenguinMail.PanesTest")
         .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
@@ -385,7 +421,20 @@ mod tests {
         columns: 767,
         controls: 108,
         panel: 320,
+        list_alone: false,
     };
+
+    #[test]
+    fn the_full_width_list_stacks_at_any_width() {
+        let alone = Needs {
+            list_alone: true,
+            ..MAIL
+        };
+        for width in [500, 1000, 1600] {
+            assert!(arrange(width, false, alone).columns_fold, "at {width}");
+        }
+        assert!(!arrange(1600, false, MAIL).columns_fold);
+    }
 
     #[test]
     fn a_wide_window_keeps_everything_side_by_side() {
@@ -426,14 +475,17 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_panel_would_open_where_an_open_one_sits() {
-        for width in [900, 1100, 1330, 1600] {
-            assert_eq!(
-                arrange(width, false, MAIL).panel_overlays,
-                arrange(width, true, MAIL).panel_overlays,
-                "at {width}"
-            );
+    fn a_closed_panel_lies_over_the_space_at_every_width() {
+        for width in (360..2400).step_by(3) {
+            assert!(arrange(width, false, MAIL).panel_overlays, "at {width}");
         }
+    }
+
+    #[test]
+    fn an_open_panel_sits_beside_the_space_while_both_fit() {
+        assert!(!arrange(1330, true, MAIL).panel_overlays);
+        assert!(!arrange(1600, true, MAIL).panel_overlays);
+        assert!(arrange(1000, true, MAIL).panel_overlays);
     }
 
     #[test]

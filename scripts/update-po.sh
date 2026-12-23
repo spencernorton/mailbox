@@ -37,7 +37,11 @@ listed=$(grep -v '^#' po/POTFILES.in | grep -v '^$' | grep '\.rs$' | LC_ALL=C so
 number=0
 while read -r file; do
     number=$((number + 1))
-    xtr "${keywords[@]}" -o "$(printf '%s/1-%03d.pot' "$work" "$number")" "$file"
+    out=$(printf '%s/1-%03d.pot' "$work" "$number")
+    xtr "${keywords[@]}" -o "$out" "$file"
+    # xtr joins a file's directory and name with a backslash on Windows;
+    # the refs a person reads use a slash.
+    sed '/^#:/s|\\|/|g' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
 done <<< "$listed"
 # The desktop entry and the AppStream metainfo are not Rust at all. xgettext
 # reads the metainfo through the ITS rules AppStream installs, which leave
@@ -68,7 +72,7 @@ cat "$work/header.pot" "$work/merged.pot" > "$work/penguin-mail.pot"
 
 # POTFILES.in is what the extraction reads, so a file left out of it may be
 # a file whose words nobody can translate. Say so loudly, and fail the check.
-grep -rlE '(gettext|fill_plural)\(' --include='*.rs' app/src domain/src sync/src |
+grep -rlE '(gettext|fill_plural)\(' --include='*.rs' app/src client/src domain/src sync/src |
     LC_ALL=C sort > "$work/rust.txt"
 forgotten=$(LC_ALL=C comm -13 <(echo "$listed") "$work/rust.txt")
 if [ -n "$forgotten" ]; then

@@ -13,7 +13,8 @@ use mailrs_store::outbox::{self, Queued};
 use super::{Harness, beside, over};
 use crate::fake::FakeJmap;
 use crate::tests::Connected;
-use crate::{Outbox, Posted, Reheld, Reopened, now_millis, server_holds};
+use crate::tests::outbox::lapse_claim;
+use crate::{Kept, Outbox, Posted, Reheld, Reopened, now_millis, server_holds};
 
 const HOUR: EpochMillis = 3_600_000;
 const MINUTE: EpochMillis = 60_000;
@@ -306,6 +307,35 @@ async fn rescheduling_a_held_message_holds_it_again_at_the_new_hour() {
         to.contains(&"grace@example.com".to_string()),
         "the blind copy is held again: {to:?}"
     );
+}
+
+/// The upload for a new hour can outlast the claim on the row. The pass
+/// that comes round at that hour leaves the row to it: the server holds the
+/// message by the end, so a copy sent from here would be the second.
+#[tokio::test]
+async fn a_new_hour_that_comes_during_its_upload_is_left_to_the_server() {
+    let h = holding().await;
+    let id = scheduled(&h, now_millis() + HOUR).await;
+    let outbox = queue(&h);
+    h.fake.with(|s| {
+        s.calls.clear();
+        s.upload_delay = std::time::Duration::from_millis(500);
+    });
+    let at = now_millis() + MINUTE;
+
+    let moving = outbox.reschedule(id, at);
+    let its_hour = async {
+        while !h.fake.with(|s| s.calls.iter().any(|c| c == "upload")) {
+            tokio::task::yield_now().await;
+        }
+        lapse_claim(&h.db, id).await;
+        outbox.send_due(at + 2 * MINUTE).await.unwrap()
+    };
+    let (moved, pass) = tokio::join!(moving, its_hour);
+
+    assert!(pass.sent.is_empty(), "{pass:?}");
+    assert!(moved.unwrap().is_some());
+    assert_eq!((sent(&h), pending(&h)), (0, 1));
 }
 
 #[tokio::test]
@@ -669,6 +699,81 @@ async fn a_hold_the_server_refuses_to_report_on_stays_held_and_deleting_waits_fo
     assert_eq!(sent(&h), 0, "nothing goes after the delete");
 }
 
+/// Makes a hold whose answer was lost old enough that an empty look counts.
+async fn age_lost_hold(h: &Harness, id: i64) {
+    h.db.write(move |c| {
+        let mut row = outbox::find(c, id)?.unwrap();
+        let mark = row.held.take().unwrap();
+        let id_part = mark.splitn(3, ':').nth(2).unwrap().to_string();
+        row.held = Some(format!("unconfirmed:0:{id_part}"));
+        outbox::update(c, &row)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+/// Cancel Send on a message whose hold the server never kept puts it back
+/// in Drafts. That upload can run past the hour, and the pass that comes
+/// round then must not send what its writer called back.
+#[tokio::test]
+async fn a_message_called_back_is_not_sent_while_it_goes_back_to_drafts() {
+    let h = holding().await;
+    let id = put(&h, blind(&h, now_millis() + HOUR)).await;
+    h.fake
+        .with(|s| s.hold_failure = Some(JmapError::Network("connection reset".into())));
+    let at = now_millis() + 2 * HOUR;
+    let moved = queue(&h).reschedule(id, at).await.unwrap().unwrap();
+    age_lost_hold(&h, id).await;
+    let outbox = queue(&h);
+    h.fake.with(|s| {
+        s.calls.clear();
+        s.upload_delay = std::time::Duration::from_millis(500);
+    });
+
+    let row = [Target::thread(h.account_id, moved.thread_id.unwrap())];
+    let cancelling = outbox.cancel_scheduled(&row);
+    let its_hour = async {
+        while !h.fake.with(|s| s.calls.iter().any(|c| c == "upload")) {
+            tokio::task::yield_now().await;
+        }
+        outbox.send_due(at + MINUTE).await.unwrap()
+    };
+    let (cancelled, pass) = tokio::join!(cancelling, its_hour);
+
+    assert!(pass.sent.is_empty(), "{pass:?}");
+    assert_eq!(cancelled.unwrap().in_drafts, 1);
+    assert_eq!(sent(&h), 0);
+}
+
+/// Opening a held message calls it back as well, and puts it in Drafts for
+/// the composer. The hour can pass during that upload.
+#[tokio::test]
+async fn a_message_being_opened_is_not_sent_at_its_hour() {
+    let h = holding().await;
+    let at = now_millis() + HOUR;
+    let id = scheduled(&h, at).await;
+    let outbox = queue(&h);
+    h.fake.with(|s| {
+        s.calls.clear();
+        s.upload_delay = std::time::Duration::from_millis(500);
+    });
+
+    let opening = outbox.reopen_held(id);
+    let its_hour = async {
+        while !h.fake.with(|s| s.calls.iter().any(|c| c == "upload")) {
+            tokio::task::yield_now().await;
+        }
+        lapse_claim(&h.db, id).await;
+        outbox.send_due(at + MINUTE).await.unwrap()
+    };
+    let (opened, pass) = tokio::join!(opening, its_hour);
+
+    assert!(pass.sent.is_empty(), "{pass:?}");
+    assert!(matches!(opened.unwrap(), Reopened::Draft(_)));
+    assert_eq!(sent(&h), 0);
+}
+
 #[tokio::test]
 async fn cancel_after_a_new_hour_whose_hold_was_never_found_keeps_the_bcc() {
     let h = holding().await;
@@ -688,17 +793,7 @@ async fn cancel_after_a_new_hour_whose_hold_was_never_found_keeps_the_bcc() {
             .is_some_and(|held| held.starts_with("unconfirmed:"))
             && moved.draft_id.is_some()
     );
-    // Old enough that an empty look counts.
-    h.db.write(move |c| {
-        let mut row = outbox::find(c, id)?.unwrap();
-        let mark = row.held.take().unwrap();
-        let id_part = mark.splitn(3, ':').nth(2).unwrap().to_string();
-        row.held = Some(format!("unconfirmed:0:{id_part}"));
-        outbox::update(c, &row)?;
-        Ok(())
-    })
-    .await
-    .unwrap();
+    age_lost_hold(&h, id).await;
     let target = Target::thread(h.account_id, moved.thread_id.clone().unwrap());
     assert_eq!(
         queue(&h)
@@ -799,6 +894,30 @@ async fn copy_of(h: &Harness, id: i64) -> String {
     row(h, id).await.unwrap().draft_id.unwrap()
 }
 
+/// Send, with an Undo delay, from a composer on a message the server holds.
+#[tokio::test]
+async fn send_with_an_undo_delay_from_a_held_copy_calls_the_hold_back() {
+    let h = holding().await;
+    let id = scheduled(&h, now_millis() + HOUR).await;
+    let copy = copy_of(&h, id).await;
+    let outbox = queue(&h);
+    let kept = outbox
+        .keep_for_undo(from_copy(&h, &copy, now_millis()))
+        .await
+        .unwrap();
+    let Kept::SendNow(message) = kept else {
+        panic!("expected SendNow, got {kept:?}");
+    };
+    assert!(matches!(
+        outbox.post(*message).await.unwrap(),
+        Posted::Sent(_)
+    ));
+    h.fake.release_due(i64::MAX);
+    assert_eq!(sent(&h), 1, "{:?}", sent_text(&h));
+    assert!(sent_text(&h)[0].contains("Changed"));
+    assert!(row(&h, id).await.is_none());
+}
+
 #[tokio::test]
 async fn send_from_a_held_copy_sends_once_in_all() {
     let h = holding().await;
@@ -867,7 +986,10 @@ async fn an_edit_of_a_held_copy_sends_once_in_all() {
         .save_draft(changed(), open.thread_id.clone(), old.clone())
         .await
         .unwrap();
-    outbox.draft_saved(h.account_id, old, saved).await.unwrap();
+    outbox
+        .draft_saved(h.account_id, old, saved, false)
+        .await
+        .unwrap();
     h.fake.release_due(i64::MAX);
     let drained = queue(&h).send_due(at + MINUTE).await.unwrap();
     assert_eq!(drained.sent.len(), 1);
@@ -1063,7 +1185,7 @@ async fn removing_an_account_calls_its_holds_back_to_drafts() {
     );
     assert_eq!(
         outbox.call_back_account(h.account_id).await.unwrap(),
-        0,
+        crate::Left::default(),
         "every hold came back"
     );
     assert_eq!(pending(&h), 0);
@@ -1086,7 +1208,10 @@ async fn removing_an_account_whose_server_cannot_hear_counts_what_may_still_go()
     h.fake.with(|s| s.submission_get = false);
     assert_eq!(
         queue(&h).call_back_account(h.account_id).await.unwrap(),
-        1,
+        crate::Left {
+            held: 1,
+            unsaved: Vec::new()
+        },
         "the server may still send it"
     );
     assert_eq!(pending(&h), 1);

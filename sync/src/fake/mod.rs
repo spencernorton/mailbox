@@ -20,7 +20,8 @@ mod sent;
 
 pub use graph::{Area, FakeGraph, FakeMail, GraphState, ReplyWrites};
 pub use imap::{
-    FakeImap, FakeMailbox, FakeMessage, FakeSmtp, ImapState, SmtpState, Submitted, raw_message,
+    FakeImap, FakeMailbox, FakeMessage, FakeSmtp, Hold as ImapHold, ImapState, SmtpState,
+    Submitted, raw_message,
 };
 pub use jmap::{FakeEmail, FakeHold, FakeJmap, FakeMailbox as FakeJmapMailbox, JmapState, Sent};
 pub use mailrs_dav::client::Kind as DavKind;
@@ -187,6 +188,8 @@ pub struct FakeState {
     /// Every reader added to a Drive file: the file's id, the address,
     /// and how many calendar writes had reached the fake by then.
     pub drive_shares: Vec<(String, String, usize)>,
+    /// The Drive files the app deleted, by id.
+    pub drive_deleted: Vec<String>,
     /// What Drive's `about.get` reports; `None` answers no limit and no use.
     pub drive_storage: Option<mailrs_gmail::DriveStorage>,
     /// Play Google's answer to a write on an event already deleted: 410
@@ -401,6 +404,7 @@ impl FakeGmail {
                 offline: false,
                 drive_files: Vec::new(),
                 drive_shares: Vec::new(),
+                drive_deleted: Vec::new(),
                 drive_storage: None,
                 deleted_answers_gone: false,
                 deleted_calendars: Vec::new(),
@@ -712,7 +716,7 @@ impl FakeGmail {
         Ok(self.with(|s| {
             s.searched.push(query.to_string());
             let mut found = match label_id {
-                Some(labels::TRASH) => s.search(&format!("in:anywhere {query}")),
+                Some(labels::TRASH | labels::SPAM) => s.search(&format!("in:anywhere {query}")),
                 _ => s.search(query),
             };
             if let Some(label_id) = label_id {
@@ -1127,6 +1131,33 @@ impl GmailApi for FakeGmail {
         })
     }
 
+    async fn insert(
+        &self,
+        raw: &[u8],
+        label_ids: &[String],
+        at: Option<i64>,
+    ) -> Result<String, GmailError> {
+        self.call("users.messages.insert", cost::INSERT).await?;
+        self.with(|s| {
+            let id = format!("moved{}", s.messages.len() + 1);
+            let thread_id = format!("{id}-t");
+            let mut meta = meta(
+                &id,
+                &thread_id,
+                at.unwrap_or_else(|| s.now()),
+                &label_ids.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
+            meta.subject = header(raw, "Subject").unwrap_or_default();
+            s.messages.insert(id.clone(), meta);
+            s.raws.insert(id.clone(), raw.to_vec());
+            s.record(HistoryChange::MessageAdded {
+                id: id.clone(),
+                thread_id,
+            });
+            Ok(id)
+        })
+    }
+
     async fn save_draft(
         &self,
         draft_id: Option<&str>,
@@ -1524,6 +1555,13 @@ impl GmailApi for FakeGmail {
             s.drive_shares
                 .push((file_id.to_string(), email.to_string(), writes));
         });
+        Ok(())
+    }
+
+    async fn delete_file(&self, file_id: &str) -> Result<(), GmailError> {
+        self.call("drive.files.delete", 0).await?;
+        self.needs(mailrs_gmail::DRIVE_FILE_SCOPE)?;
+        self.with(|s| s.drive_deleted.push(file_id.to_string()));
         Ok(())
     }
 
@@ -2075,6 +2113,26 @@ impl GmailApi for FakeGmail {
         })
     }
 
+    async fn delete_contact(
+        &self,
+        resource: &str,
+        revision: Option<&str>,
+    ) -> Result<(), GmailError> {
+        self.needs(CONTACTS_WRITE_SCOPE)?;
+        self.with(|s| {
+            let index = s
+                .contacts
+                .iter()
+                .position(|p| p.resource == resource)
+                .ok_or(GmailError::NotFound)?;
+            if revision.is_some_and(|r| r != s.contacts[index].details.revision) {
+                return Err(GmailError::Changed);
+            }
+            s.contacts.remove(index);
+            Ok(())
+        })
+    }
+
     async fn create_contact(&self, fields: &ContactFields) -> Result<Person, GmailError> {
         self.call("people.createContact", cost::CONTACT_WRITE)
             .await?;
@@ -2104,6 +2162,13 @@ impl GmailApi for FakeGmail {
                 .iter_mut()
                 .find(|p| p.resource == resource)
                 .ok_or(GmailError::NotFound)?;
+            if fields
+                .expected_revision
+                .as_ref()
+                .is_some_and(|v| v != &person.details.revision)
+            {
+                return Err(GmailError::Changed);
+            }
             fill_person(person, fields);
             Ok(person.clone())
         })
@@ -2127,9 +2192,32 @@ fn fill_person(person: &mut Person, fields: &ContactFields) {
     }
     if let Some(phones) = &fields.phones {
         person.phone = phones.first().cloned();
+        person.details.phones = phones.clone();
     }
     if let Some(organization) = &fields.organization {
         person.organization = Some(organization.clone()).filter(|o| !o.is_empty());
+    }
+    let d = &fields.details;
+    if let Some(v) = &d.birthday {
+        person.details.birthday = v.clone();
+    }
+    if let Some(v) = &d.notes {
+        person.details.notes = v.clone();
+    }
+    if let Some(v) = &d.addresses {
+        person.details.addresses = v.clone();
+    }
+    if let Some(v) = &d.urls {
+        person.details.urls = v.clone();
+    }
+    if let Some(v) = &d.groups {
+        person.details.groups = v.clone();
+    }
+    if let Some(v) = &d.dates {
+        person.details.dates = v.clone();
+    }
+    if let Some(v) = &d.custom {
+        person.details.custom = v.clone();
     }
 }
 
@@ -2206,8 +2294,24 @@ fn built_raw(state: &FakeState, id: &str) -> Result<Vec<u8>, GmailError> {
         message = message.header("Return-Path", Raw::new(format!("<bounces@{domain}>")));
     }
     if let Some(domain) = &provenance.signed_by {
-        let checked = format!("mx.example; dkim=pass header.d={domain}");
-        message = message.header("Authentication-Results", Raw::new(checked));
+        let signature = format!("v=1; a=rsa-sha256; d={domain}; s=fake");
+        message = message.header("DKIM-Signature", Raw::new(signature));
+    }
+    if let Some(server) = provenance
+        .authentication
+        .as_ref()
+        .and_then(|auth| auth.server.as_ref())
+    {
+        let passes: String = provenance
+            .authentication
+            .iter()
+            .flat_map(|auth| &auth.dkim)
+            .map(|domain| format!("; dkim=pass header.d={domain}"))
+            .collect();
+        message = message.header(
+            "Authentication-Results",
+            Raw::new(format!("{server}{passes}")),
+        );
     }
     if let Some(encrypted) = provenance.encrypted {
         let with = if encrypted { "ESMTPS" } else { "SMTP" };

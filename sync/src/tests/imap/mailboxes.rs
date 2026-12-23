@@ -58,6 +58,7 @@ fn an_imap_account_offers_mail_alone() {
             auto_reply_contacts_only: false,
             search: true,
             tags: false,
+            lands_mail: true,
             focused: false,
             event_files: false,
             moves_events: false,
@@ -67,10 +68,9 @@ fn an_imap_account_offers_mail_alone() {
             out_of_office: false,
             focus_time: false,
             declines: false,
-            own_calls: None,
             free_busy: false,
             masked_email: false,
-            label_colors: false,
+            label_colors: true,
             shared_mailbox: false,
         }
     );
@@ -470,4 +470,69 @@ async fn folder_placements_report_new_ids_and_descendants_before_refresh() {
         |e| matches!(e, ChangeEvent::LabelsPlaced { moved, order, .. }
         if order.is_empty() && moved.contains(&("Home/Work/Child".into(), "Jobs/Child".into())))
     ));
+}
+
+async fn colors(h: &crate::tests::ImapHarness) -> Vec<(String, Option<String>)> {
+    let account_id = h.account_id;
+    h.db.read(move |c| mailboxes::listed(c, account_id))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.id, m.color))
+        .collect()
+}
+
+/// A folder server stores no colour, so this computer keeps it, through a
+/// new listing, a bootstrap and a rename.
+#[tokio::test]
+async fn a_folder_colour_stays_on_this_computer() {
+    let h = imap_harness().await;
+    h.bootstrap().await;
+    h.imap.add_mailbox("Trips", None);
+    h.sync.refresh_labels().await.unwrap();
+    let color = mailrs_gmail::LabelColor {
+        background_color: "#16a766".into(),
+        text_color: "#ffffff".into(),
+    };
+    h.sync.set_label_color("Trips", color).await.unwrap();
+    let green = Some("#16a766".to_string());
+    let trips = |colors: &[(String, Option<String>)]| {
+        colors
+            .iter()
+            .find(|(id, _)| id == "Trips")
+            .map(|(_, c)| c.clone())
+    };
+    assert_eq!(trips(&colors(&h).await), Some(green.clone()));
+
+    h.sync.refresh_labels().await.unwrap();
+    assert_eq!(trips(&colors(&h).await), Some(green.clone()));
+
+    h.sync.rebootstrap().await.unwrap();
+    assert_eq!(trips(&colors(&h).await), Some(green.clone()));
+
+    h.sync.rename_label("Trips", "Journeys").await.unwrap();
+    let after = colors(&h).await;
+    let journeys = after.iter().find(|(id, _)| id == "Journeys").unwrap();
+    assert_eq!(journeys.1, green);
+}
+
+/// The server deletes the mail with its folder, so the store must not keep
+/// it in search, Flagged and the counts.
+#[tokio::test]
+async fn deleting_a_folder_takes_its_stored_mail_out_of_the_store() {
+    let h = imap_harness().await;
+    h.imap.add_mailbox("Work", None);
+    h.imap.deliver_flagged(
+        "Work",
+        &super::message("w", "Kites", ""),
+        &[],
+        super::days_ago(1),
+    );
+    h.bootstrap().await;
+    h.sync.follow_mailbox("Work").await.unwrap();
+    assert_eq!(h.ids().await.len(), 1);
+
+    h.sync.delete_label("Work").await.unwrap();
+
+    assert!(h.ids().await.is_empty());
 }

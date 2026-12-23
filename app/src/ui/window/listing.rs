@@ -29,10 +29,10 @@ use mailrs_domain::{AccountId, Category, Folder, Target, ThreadSummary};
 use mailrs_sync::{Changed, Listing, Loaded, Scope, Stop, View};
 
 use super::on_screen::{OnScreen, Redraw, Revealed};
-use crate::search::typing::{self, Reach, Run, Typed, Typing};
 use crate::ui::Mailbox;
 use crate::ui::list_feed::{Named, Refresh, Splice, Ticket};
-pub(super) use crate::wanted::Answer;
+use mailrs_client::search::typing::{self, Reach, Run, Typed, Typing};
+pub(super) use mailrs_client::wanted::Answer;
 
 #[cfg(test)]
 mod fake;
@@ -62,6 +62,9 @@ pub(super) trait Pane {
     /// Redraws what a change to the mailbox on screen left stale, apart
     /// from the list, which the run lists itself.
     fn redraw(&self, redraw: &Redraw);
+    /// Another mailbox, filter or sort is about to be listed: a row kept
+    /// in the old list is let go.
+    fn release_kept(&self) {}
     /// A refresh is about to run: the counts and the open conversations
     /// it names catch up too.
     fn refreshing(&self, refresh: &Refresh);
@@ -97,6 +100,13 @@ pub(super) trait Lists {
         scope: Scope,
         view: View,
         held: Loaded,
+    ) -> Answer<'_, anyhow::Result<Listing>>;
+    /// The first page already in the store, without contacting the server.
+    fn cached_page(
+        &self,
+        mailbox: Mailbox,
+        scope: Scope,
+        view: View,
     ) -> Answer<'_, anyhow::Result<Listing>>;
     /// The stored mail that matches a search.
     fn stored_search(
@@ -281,6 +291,7 @@ impl ListingRun {
     pub(super) fn carry(self: &Rc<Self>, redraw: Redraw) {
         self.pane.redraw(&redraw);
         if let Some(ticket) = redraw.list {
+            self.pane.release_kept();
             self.first_page(ticket, Waiting::Spinner);
         }
     }
@@ -588,15 +599,35 @@ impl ListingRun {
         }
         let (scope, view) = self.asks(&mailbox);
         let remote = self.lists.is_remote(&mailbox, &scope);
-        if remote && waiting == Waiting::Spinner {
-            self.pane.loading();
-        }
+        let show_cache = waiting == Waiting::Spinner && remote;
         let want = self.kept(waiting, remote);
         let this = Rc::clone(self);
         self.lists.spawn(Box::pin(async move {
             if !this.state.borrow_mut().screen.feed().current(ticket) {
                 return;
             }
+            let mut cached = None;
+            if show_cache {
+                let found = this
+                    .lists
+                    .cached_page(mailbox.clone(), scope.clone(), view.clone())
+                    .await;
+                if !this.state.borrow_mut().screen.feed().current(ticket) {
+                    return;
+                }
+                match found {
+                    Ok(page) if !page.rows.is_empty() => {
+                        this.put_rows(ticket, page.clone());
+                        cached = Some(page);
+                    }
+                    Ok(_) => this.pane.loading(),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "could not list the stored folder");
+                        this.pane.loading();
+                    }
+                }
+            }
+            // Only the server's first page starts the paging cursor.
             let mut loaded = this
                 .lists
                 .list(
@@ -606,6 +637,25 @@ impl ListingRun {
                     Loaded::nothing(),
                 )
                 .await;
+            if let Ok(listing) = &mut loaded
+                && remote
+                && listing.rows.is_empty()
+                && !listing.more
+                && !listing.notices.is_empty()
+            {
+                // A failed remote query may return notices with no rows.
+                // Retain a cached page even when this was a reload.
+                if !show_cache && this.state.borrow_mut().screen.feed().current(ticket) {
+                    cached = this
+                        .lists
+                        .cached_page(mailbox.clone(), scope.clone(), view.clone())
+                        .await
+                        .ok();
+                }
+                if let Some(page) = cached {
+                    listing.rows = page.rows;
+                }
+            }
             if let Ok(listing) = &mut loaded {
                 this.extend(ticket, (&mailbox, &scope, &view), listing, want)
                     .await;
@@ -618,7 +668,7 @@ impl ListingRun {
     /// list holds when it keeps its rows, so mail arriving does not send a
     /// reader scrolled down the list back to its first page.
     ///
-    /// Known gap: a server list keeps 100 rows at most, the most a server
+    /// shortcut: a server list keeps 100 rows at most, the most a server
     /// search brings back, since each row costs a Gmail call.
     fn kept(&self, waiting: Waiting, remote: bool) -> usize {
         match waiting {
@@ -660,6 +710,8 @@ impl ListingRun {
                     }
                     listing.rows.extend(page.rows);
                     listing.more = page.more;
+                    // Without a cursor of its own the next page starts from
+                    // the rows the list holds by then, which may be fewer.
                     listing.next = page.next;
                 }
                 _ => return,
@@ -832,6 +884,7 @@ impl ListingRun {
         let mailbox = self.mailbox();
         let (_, view) = self.asks(&mailbox);
         let filtered = view.filter.active();
+        let sort = view.sort;
         let fresh = self.lists.changed(mailbox, named.clone(), view).await;
         let mailbox = self.mailbox();
         let prunes = mailbox.folder().is_some() && !filtered;
@@ -851,7 +904,7 @@ impl ListingRun {
                     .borrow_mut()
                     .screen
                     .feed()
-                    .place(fresh.rows, &held);
+                    .place(fresh.rows, &held, sort);
                 self.pane
                     .replace(&named, rows, &mailbox.title(), &fresh.subtitle);
             }

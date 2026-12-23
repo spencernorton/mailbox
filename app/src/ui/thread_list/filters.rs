@@ -86,7 +86,11 @@ impl Filters {
             .visible(false)
             .build();
         let chips = [
-            filter_chip(&gettext("Unread"), &gettext("Remove Unread filter"), &unread),
+            filter_chip(
+                &gettext("Unread"),
+                &gettext("Remove Unread filter"),
+                &unread,
+            ),
             filter_chip(
                 &gettext("Flagged"),
                 &gettext("Remove Flagged filter"),

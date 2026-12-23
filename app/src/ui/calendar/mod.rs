@@ -12,9 +12,17 @@
 //! `adw::Carousel` slides between, so a swipe follows the fingers and
 //! settles on a neighbour.
 
+// windows-gnu's clippy misses that the initializer is already const.
+#![cfg_attr(windows, allow(clippy::missing_const_for_thread_local))]
+
+use crate::ui::safe_popover::safe_popup;
+use mailrs_client::calendar_layout as layout;
+use mailrs_client::calendar_words as words;
 pub mod agenda;
 pub mod attachments;
 pub mod block;
+#[cfg(test)]
+pub(crate) mod checks;
 mod colour_pick;
 pub mod draft;
 pub mod drag;
@@ -25,7 +33,6 @@ pub mod headings;
 pub mod holding;
 pub mod holidays;
 pub mod kinds;
-pub mod layout;
 mod manage;
 pub mod menu;
 pub mod month;
@@ -42,10 +49,10 @@ mod schedule;
 pub mod scope;
 pub mod shown;
 pub mod sidebar;
+mod task_lane;
 pub mod time_axis;
 pub mod time_grid;
 pub mod tint;
-pub mod words;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -57,7 +64,7 @@ use gtk::{gdk, gio, glib};
 use mailrs_domain::calendar::series::{self, RepeatScope};
 use mailrs_domain::calendar::{Access, Calendar, Event, Occurrence};
 use mailrs_domain::invitation::Answer;
-use mailrs_domain::translate::{date_locale, fill, gettext, with_reason};
+use mailrs_domain::translate::{date_locale, fill, fill_plural, gettext, with_reason};
 use mailrs_domain::{Account, AccountId, EpochMillis, MailboxKind, Provider};
 use mailrs_sync::Permitted;
 use mailrs_sync::calendar_copy::Listed;
@@ -65,16 +72,16 @@ use mailrs_sync::calendar_copy::event_change::{self, Action, Ask, Edit, EventCha
 use mailrs_sync::calendar_copy::{Held, new_event_id};
 use mailrs_sync::{Offers, SyncError, Withheld};
 
-use crate::core::Core;
-use crate::permission::Permission;
-use crate::plugins::{MeetingLink, PluginMeetingProvider, external};
-use crate::settings::{Change, Settings};
 use crate::ui::autocomplete::Contacts;
 use agenda::Agenda;
 use block::{EventKey, key_of};
 use draft::Draft;
 use header::{Extra, HeaderRoom};
 use holding::Holding;
+use mailrs_client::core::Core;
+use mailrs_client::permission::Permission;
+use mailrs_client::plugins::{MeetingLink, PluginMeetingProvider, external};
+use mailrs_client::settings::{Change, Settings};
 use month::MonthGrid;
 use popover::EventPopover;
 use quick::Quick;
@@ -96,6 +103,8 @@ pub struct Hooks {
     pub change: Box<dyn Fn(Change)>,
     /// Asks the account for the permissions it left out.
     pub grant: Box<dyn Fn(AccountId)>,
+    /// Opens the page that adds a calendar account.
+    pub add_calendar: Box<dyn Fn()>,
     /// Explains that what the person did needs a permission the account
     /// withheld, and offers to ask for it, as every other refusal of that
     /// kind does before a browser opens: the calendar permission for an
@@ -106,7 +115,7 @@ pub struct Hooks {
     pub contacts: Box<dyn Fn() -> Contacts>,
     /// The meeting providers the enabled plugins offer, read from the
     /// registry once per editor open.
-    pub meetings: Box<dyn Fn() -> Vec<crate::plugins::PluginMeetingProvider>>,
+    pub meetings: Box<dyn Fn() -> Vec<PluginMeetingProvider>>,
     /// Sends the account's queued calendar changes now, then reloads.
     pub push: Box<dyn Fn(AccountId)>,
     /// Opens the mail that carries an invitation, switching away from the
@@ -129,6 +138,10 @@ pub struct Hooks {
     /// Opens a mail composer pre-filled with recipients, subject, and body,
     /// using `account_id` when it sends mail or the default mail account.
     pub compose_mail: Box<dyn Fn(AccountId, Vec<String>, String, String)>,
+    /// Opens a task on the Tasks page.
+    pub open_task: Box<dyn Fn(i64)>,
+    /// Ticks a task done, from its ring in the Tasks row.
+    pub tick_task: Box<dyn Fn(i64)>,
 }
 
 /// An account as the calendar reads it: who it is, what its provider
@@ -149,6 +162,9 @@ struct GridPage {
     root: gtk::Box,
     headings: headings::DayHeadings,
     tz_header: gtk::Box,
+    tasks: task_lane::TaskLane,
+    /// What the Tasks row's rings and titles call; the row holds it weakly.
+    doors: Rc<task_lane::Doors>,
     strip: AllDayStrip,
     scroller: gtk::ScrolledWindow,
     grid: TimeGrid,
@@ -165,6 +181,9 @@ struct Page {
     view: RefCell<PageView>,
 }
 
+/// Lends the preferences to the callback, which must not keep them.
+type SettingsSource = Box<dyn Fn(&mut dyn FnMut(&Settings))>;
+
 pub struct CalendarView {
     /// The page the window puts beside the sidebar.
     pub page: adw::ToolbarView,
@@ -176,7 +195,7 @@ pub struct CalendarView {
     /// binds it to the assistant panel's own toggle path.
     pub assistant_toggle: gtk::ToggleButton,
     core: Rc<Core>,
-    settings: Box<dyn Fn() -> Settings>,
+    settings: SettingsSource,
     hooks: Hooks,
     calendar_sidebar: Rc<CalendarSidebar>,
     title_bold: gtk::Label,
@@ -216,6 +235,9 @@ pub struct CalendarView {
     search_bar: gtk::SearchBar,
     search_entry: gtk::SearchEntry,
     views: gtk::Stack,
+    /// Over the views while no account reaches a calendar: connect one,
+    /// add one, or subscribe to a link, which needs none.
+    empty: adw::StatusPage,
     /// The quiet pill over the bottom of the grid or list that says older
     /// events are loading, or cannot load while offline.
     older_note: gtk::Box,
@@ -292,6 +314,12 @@ pub struct CalendarView {
     /// The toast that change's Undo is on, so a new one can dismiss it
     /// and its own watcher can tell it apart from a later toast.
     toast_up: RefCell<Option<adw::Toast>>,
+    /// While a card removes several events: the toast words and the held
+    /// changes so far, which share one Undo toast instead of one each.
+    batch: RefCell<Option<(String, Vec<u64>)>>,
+    /// The held changes that share a toast, with what Undo does besides
+    /// taking them back.
+    groups: RefCell<holding::Groups<Rc<dyn Fn()>>>,
     /// Whether the last calendar sync attempt came back with an error,
     /// for the offline line under the mini month.
     sync_failed: Cell<bool>,
@@ -316,10 +344,11 @@ impl CalendarView {
 
     pub fn new(
         core: Rc<Core>,
-        settings: impl Fn() -> Settings + 'static,
+        settings: impl Fn(&mut dyn FnMut(&Settings)) + 'static,
         hooks: Hooks,
     ) -> Rc<CalendarView> {
-        let kind = settings().calendar_view;
+        let mut kind = ViewKind::default();
+        settings(&mut |s| kind = s.calendar_view);
         let today = chrono::Local::now().date_naive();
 
         let title_bold = gtk::Label::builder()
@@ -540,6 +569,12 @@ impl CalendarView {
         crate::ui::name(&older_spinner, &gettext("Loading older events"));
         let over_views = gtk::Overlay::builder().child(&views).build();
         over_views.add_overlay(&older_note);
+        let empty = adw::StatusPage::builder()
+            .icon_name("penguin-mail-calendar-symbolic")
+            .css_classes(["calendar-empty", "compact"])
+            .visible(false)
+            .build();
+        over_views.add_overlay(&empty);
         card.append(&over_views);
 
         let bin = adw::Bin::builder()
@@ -674,6 +709,7 @@ impl CalendarView {
                 search_bar,
                 search_entry,
                 views,
+                empty,
                 older_note,
                 older_spinner,
                 older_label,
@@ -715,11 +751,19 @@ impl CalendarView {
                 refill_owed: Cell::new(false),
                 holding: RefCell::new(Holding::new()),
                 toast_up: RefCell::new(None),
+                batch: RefCell::new(None),
+                groups: RefCell::new(holding::Groups::new()),
                 sync_failed: Cell::new(false),
                 last_synced: Cell::new(None),
             }
         });
 
+        let ticker = Rc::downgrade(&view);
+        task_lane::set_tick(Rc::new(move |id| {
+            if let Some(view) = ticker.upgrade() {
+                (view.hooks.tick_task)(id);
+            }
+        }));
         let weak = Rc::downgrade(&view);
         new_event.connect_clicked(move |_| {
             if let Some(view) = weak.upgrade() {
@@ -855,12 +899,11 @@ impl CalendarView {
             }
         });
         view.calendar_sidebar.set_folded(
-            (view.settings)()
-                .folded_calendar_accounts
-                .into_iter()
-                .collect(),
+            view.settings_with(|s| s.folded_calendar_accounts.iter().cloned().collect()),
         );
 
+        view.calendar_sidebar
+            .set_muted(view.settings_with(|s| s.muted_calendars.iter().cloned().collect()));
         view.build_switch();
         view.rebuild_pages();
         view.show_range();
@@ -872,6 +915,9 @@ impl CalendarView {
     /// mail, the count of events waiting for an answer, and the rest when
     /// it next shows.
     pub fn reload(self: &Rc<Self>) {
+        // A computer that changed zone while this ran expands repeats in
+        // the zone it is in now.
+        mailrs_domain::calendar::local::refresh();
         if self.page.is_mapped() {
             self.run.reload();
         } else {
@@ -896,19 +942,24 @@ impl CalendarView {
         });
         self.keep_scroll.set(current_scroll);
         self.calendar_sidebar.week_start_changed();
+        self.calendar_sidebar
+            .set_birthdays(self.settings_with(|s| s.show_contact_birthdays));
+        self.calendar_sidebar
+            .set_tasks(self.settings_with(|s| s.show_tasks_in_calendar));
         self.rebuild_pages();
         self.show_range();
         self.run.fill_all();
-        self.run.read_sidebar(false);
+        self.run.read_sidebar(true);
+        self.run.search(self.search_entry.text().trim());
         if self.time_options.is_open() {
-            let settings = (self.settings)();
+            let settings = self.settings_with(Settings::clone);
             self.time_options.sync(&settings, self.visible_ref_day());
         }
     }
 
     /// Reordering clocks leaves each range, its events and its scroll in place.
     pub fn time_zone_order_changed(self: &Rc<Self>) {
-        let settings = (self.settings)();
+        let settings = self.settings_with(Settings::clone);
         let zones =
             time_axis::parse_secondary(&settings.calendar_time_zones, time_axis::local_zone());
         let today = chrono::Local::now().date_naive();
@@ -979,7 +1030,7 @@ impl CalendarView {
         self.slot_menu.hide();
         self.more.popdown();
         self.quick.hide();
-        let settings = (self.settings)();
+        let settings = self.settings_with(Settings::clone);
         self.time_options
             .popup_at(anchor, x, y, &settings, self.visible_ref_day());
     }
@@ -1055,7 +1106,10 @@ impl CalendarView {
     /// month: nothing while the account is online and its last sync
     /// succeeded, [`words::offline_line`] decides the rest.
     fn show_offline_line(&self) {
-        let last = self.last_synced.get().map(crate::clock_format::time_text);
+        let last = self
+            .last_synced
+            .get()
+            .map(mailrs_client::clock_format::time_text);
         let text =
             words::offline_line(self.core.network(), self.sync_failed.get(), last.as_deref());
         self.calendar_sidebar.set_offline_line(text.as_deref());
@@ -1137,7 +1191,7 @@ impl CalendarView {
             }
             closing.popdown();
         });
-        popover.popup();
+        let _ = safe_popup(&popover);
     }
 
     /// Moves `by` ranges forward, or back when negative. One step slides
@@ -1271,6 +1325,7 @@ impl CalendarView {
     pub fn set_accounts(self: &Rc<Self>, accounts: Vec<CalendarAccount>) {
         self.accounts.replace(accounts);
         self.load_categories();
+        self.show_empty();
         self.reload();
     }
 
@@ -1320,6 +1375,72 @@ impl CalendarView {
             );
             view.categories.replace(map);
         });
+    }
+
+    /// Fills the page that stands in for the grid while no account
+    /// reaches a calendar, or hides it.
+    fn show_empty(self: &Rc<Self>) {
+        let missing = mailrs_client::offered::no_calendar(&self.accounts.borrow());
+        self.empty.set_visible(missing.is_some());
+        let Some(connect) = missing else { return };
+        let (title, body) = match connect.is_empty() {
+            true => (
+                gettext("No Calendars Yet"),
+                gettext("Subscribe to a public calendar by its link, or add a calendar account."),
+            ),
+            false => (
+                gettext("Connect your Google calendar"),
+                gettext("Your browser opens once so you can allow it."),
+            ),
+        };
+        self.empty.set_title(&title);
+        self.empty.set_description(Some(&body));
+        let buttons = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(12)
+            .halign(gtk::Align::Center)
+            .build();
+        let button = |label: String, suggested: bool| {
+            let button = gtk::Button::builder()
+                .label(label)
+                .css_classes(["pill"])
+                .build();
+            if suggested {
+                button.add_css_class("suggested-action");
+            }
+            buttons.append(&button);
+            button
+        };
+        let first = connect.is_empty();
+        for (account, address) in connect {
+            let label = fill(&gettext("Connect {account}"), &[("account", &address)]);
+            let hooks = Rc::downgrade(self);
+            button(label, true).connect_clicked(move |_| {
+                if let Some(view) = hooks.upgrade() {
+                    (view.hooks.grant)(account);
+                }
+            });
+        }
+        let weak = Rc::downgrade(self);
+        button(gettext("Subscribe to Calendar Link…"), first).connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                view.list_changed(ListChange::Link);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        button(gettext("Add Calendar"), false).connect_clicked(move |_| {
+            if let Some(view) = weak.upgrade() {
+                (view.hooks.add_calendar)();
+            }
+        });
+        self.empty.set_child(Some(&buttons));
+    }
+
+    /// What `read` makes of the preferences, without copying them all.
+    fn settings_with<R>(&self, read: impl FnOnce(&Settings) -> R) -> R {
+        let (mut read, mut out) = (Some(read), None);
+        (self.settings)(&mut |s| out = read.take().map(|read| read(s)));
+        out.expect("the settings source calls back once")
     }
 
     /// What the view shows now.
@@ -1778,9 +1899,9 @@ impl CalendarView {
     }
 
     fn grid_page(self: &Rc<Self>) -> GridPage {
-        let settings = (self.settings)();
-        let secondary =
-            time_axis::parse_secondary(&settings.calendar_time_zones, time_axis::local_zone());
+        let secondary = self.settings_with(|s| {
+            time_axis::parse_secondary(&s.calendar_time_zones, time_axis::local_zone())
+        });
         let gutter = time_grid::gutter_width(secondary.len());
 
         let headings = headings::DayHeadings::new();
@@ -1827,6 +1948,7 @@ impl CalendarView {
             .build();
         let strip_row = gtk::Overlay::builder().child(&strip).build();
         strip_row.add_overlay(&all_day);
+        let tasks = task_lane::TaskLane::new(gutter as i32);
         let grid = TimeGrid::new();
         grid.set_secondary_zones(&secondary);
         let scroller = gtk::ScrolledWindow::builder()
@@ -1848,6 +1970,8 @@ impl CalendarView {
             .build();
         root.append(&headings_row);
         root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        root.append(&tasks.root);
+        root.append(&tasks.rule);
         root.append(&strip_row);
         root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         root.append(&scroller);
@@ -1860,10 +1984,11 @@ impl CalendarView {
         // keeps the rest. (The bar's own `visible` never changes: the
         // scrolled window shows and hides it as a child.)
         let keep_columns = {
-            let (scroller, headings_row, strip_row) = (
+            let (scroller, headings_row, strip_row, lane) = (
                 scroller.downgrade(),
                 headings_row.clone(),
                 strip_row.clone(),
+                tasks.root.clone(),
             );
             move |page: &gtk::Adjustment| {
                 let Some(scroller) = scroller.upgrade() else {
@@ -1872,6 +1997,7 @@ impl CalendarView {
                 let bar = (f64::from(scroller.width()) - page.page_size()).round() as i32;
                 headings_row.set_margin_end(bar.max(0));
                 strip_row.set_margin_end(bar.max(0));
+                lane.set_margin_end(bar.max(0));
             }
         };
         scroller.hadjustment().connect_changed(keep_columns);
@@ -2003,10 +2129,25 @@ impl CalendarView {
         });
         grid.connect_carousel_interactive(self.hold_pages());
         strip.connect_carousel_interactive(self.hold_pages());
+        let (open, tick) = (Rc::downgrade(self), Rc::downgrade(self));
+        let doors = Rc::new(task_lane::Doors {
+            open: Box::new(move |id| {
+                if let Some(view) = open.upgrade() {
+                    (view.hooks.open_task)(id);
+                }
+            }),
+            tick: Box::new(move |id| {
+                if let Some(view) = tick.upgrade() {
+                    (view.hooks.tick_task)(id);
+                }
+            }),
+        });
         GridPage {
             root,
             headings,
             tz_header,
+            tasks,
+            doors,
             strip,
             scroller,
             grid,
@@ -2105,7 +2246,7 @@ impl CalendarView {
             return;
         }
         page.drawn.set(Some(range));
-        let settings = (self.settings)();
+        let settings = self.settings_with(Settings::clone);
         let show_declined = settings.show_declined_events;
         let pending = self.run.pending();
         let days: Vec<NaiveDate> = (0..range.days)
@@ -2148,6 +2289,14 @@ impl CalendarView {
                     &[],
                 );
                 self.fill_headings(&grid.headings, &days, &places);
+                // The Tasks row takes the tasks; the grid and the all-day
+                // row draw the events.
+                grid.tasks.show(&days, &found, &grid.doors);
+                let found: Vec<Occurrence> = found
+                    .iter()
+                    .filter(|o| mailrs_client::tasks::calendar::task_of(o).is_none())
+                    .cloned()
+                    .collect();
                 grid.strip.show(&days, &found, &calendars);
                 grid.strip.set_can_create(!self.offered().is_empty());
                 let now = chrono::Local::now().timestamp_millis();
@@ -2258,7 +2407,7 @@ impl CalendarView {
         first: NaiveDate,
         last: NaiveDate,
     ) -> Vec<Occurrence> {
-        let show_declined = (self.settings)().show_declined_events;
+        let show_declined = self.settings_with(|s| s.show_declined_events);
         keep_agenda_events(
             found,
             show_declined,
@@ -2384,6 +2533,10 @@ impl CalendarView {
     /// show for an event the account may change as a whole; a guest gets
     /// Edit, limited to their own parts, and Remove.
     fn show_event(self: &Rc<Self>, anchor: &gtk::Widget, o: &Occurrence) {
+        if let Some(id) = mailrs_client::tasks::calendar::task_of(o) {
+            (self.hooks.open_task)(id);
+            return;
+        }
         if self
             .editor_opened
             .get()
@@ -2428,7 +2581,7 @@ impl CalendarView {
         // with no mail to send it.
         let proposable = !o.event.all_day
             && (o.event.organizer.is_some() || o.event.guests.iter().any(|g| g.organizer && !g.me))
-            && crate::offered::can_propose(self.provider_of(o.account_id), services);
+            && mailrs_client::offered::can_propose(self.provider_of(o.account_id), services);
         let propose_view = Rc::downgrade(self);
         let propose_o = o.clone();
         let on_propose = proposable.then(|| {
@@ -2449,7 +2602,7 @@ impl CalendarView {
             anchor,
             o,
             &calendar,
-            crate::offered::organizer_hears(self.provider_of(o.account_id), services),
+            mailrs_client::offered::organizer_hears(self.provider_of(o.account_id), services),
             move |answer, note| {
                 if let Some(view) = weak.upgrade() {
                     view.answer(occurrence.clone(), answer, note);
@@ -2476,6 +2629,10 @@ impl CalendarView {
         self.slot_menu.hide();
         self.time_options.hide();
         self.quick.hide();
+        // A task is no event, and its own page has its menu.
+        if mailrs_client::tasks::calendar::task_of(o).is_some() {
+            return;
+        }
         let provider = self.provider_of(o.account_id);
         let categories = self
             .categories
@@ -2486,15 +2643,14 @@ impl CalendarView {
         let running = self.core.account(o.account_id);
         let services = running.as_deref().map(|sync| sync.services());
         let proposable = !o.event.all_day
-            && (o.event.organizer.is_some()
-                || o.event.guests.iter().any(|g| g.organizer && !g.me))
-            && crate::offered::can_propose(provider, services);
-        let join = crate::meeting::join(&o.event);
+            && (o.event.organizer.is_some() || o.event.guests.iter().any(|g| g.organizer && !g.me))
+            && mailrs_client::offered::can_propose(provider, services);
+        let join = mailrs_client::meeting::join(&o.event);
         let has_mail_account = self
             .accounts
             .borrow()
             .iter()
-            .any(|(a, _, _)| a.provider.serves_mail());
+            .any(|(a, _, _)| a.serves_mail());
         let ctx = menu::EventMenuContext {
             occurrence: o.clone(),
             editing: self.editing(o),
@@ -2582,7 +2738,12 @@ impl CalendarView {
             EventAction::EmailAttendees(o) => {
                 let to = menu::other_attendee_emails(&o.event);
                 if !to.is_empty() {
-                    (self.hooks.compose_mail)(o.account_id, to, o.event.title.clone(), String::new());
+                    (self.hooks.compose_mail)(
+                        o.account_id,
+                        to,
+                        o.event.title.clone(),
+                        String::new(),
+                    );
                 }
             }
             EventAction::EmailOrganizer(o) => {
@@ -2671,12 +2832,13 @@ impl CalendarView {
             .find(|(a, _, c)| *a == o.account_id && c.id == o.event.calendar)
             .map(|(a, _, c)| (*a, c.clone()))
             .or_else(|| {
-                let settings = (self.settings)();
-                draft::preferred_calendar(
-                    &self.offered(),
-                    settings.preferred_account(crate::settings::AccountUse::Calendar),
-                    settings.last_calendar_account.as_deref(),
-                )
+                self.settings_with(|settings| {
+                    draft::preferred_calendar(
+                        &self.offered(),
+                        settings.preferred_account(mailrs_client::settings::AccountUse::Calendar),
+                        settings.last_calendar_account.as_deref(),
+                    )
+                })
             })
             .or_else(|| writable.first().map(|(a, _, c)| (*a, c.clone())));
         let Some((account, calendar)) = target else {
@@ -2807,7 +2969,7 @@ impl CalendarView {
     /// Ctrl+D: opens the editor on a duplicate of the focused event.
     pub fn duplicate_focused(self: &Rc<Self>) {
         let Some(o) = self.focused() else { return };
-        if !o.event.kind.made_elsewhere() {
+        if !o.event.kind.made_elsewhere() && mailrs_client::tasks::calendar::task_of(&o).is_none() {
             self.duplicate_event(&o);
         }
     }
@@ -2831,6 +2993,10 @@ impl CalendarView {
     /// withheld the calendar permission is asked for it instead, and
     /// an event nobody here may change opens its popover.
     fn edit_or_show(self: &Rc<Self>, o: &Occurrence, anchor: Option<&gtk::Widget>) {
+        if let Some(id) = mailrs_client::tasks::calendar::task_of(o) {
+            (self.hooks.open_task)(id);
+            return;
+        }
         match self.editing(o) {
             draft::Editing::Whole | draft::Editing::Guest => self.open_editor(o),
             draft::Editing::NeedsPermission => self.needs(Permission::Calendar, o.account_id),
@@ -2895,27 +3061,120 @@ impl CalendarView {
         let this = Rc::clone(self);
         let o = o.clone();
         glib::spawn_future_local(async move {
-            let said = match draft::limited(&o.event) {
-                true => gettext("Removed “{title}” from your calendar"),
-                false => gettext("Deleted “{title}”"),
-            };
-            // The block leaves with the refill the change starts, so the
-            // focus moves off it first.
-            let key = key_of(&o);
-            let changing = Changing {
-                account_id: o.account_id,
-                change: EventChange::Remove(o.clone()),
-                kept_time: None,
-                shown: Event::clone(&o.event),
-                when: None,
-                undo: Undo::Offer,
-                said,
-                failed: gettext("Could not delete the event: {reason}"),
-            };
-            if this.run.change(changing).await == Outcome::Done {
-                this.focus_past(&key);
-            }
+            this.remove(&o).await;
         });
+    }
+
+    async fn remove(self: &Rc<Self>, o: &Occurrence) -> Outcome {
+        let said = match draft::limited(&o.event) {
+            true => gettext("Removed “{title}” from your calendar"),
+            false => gettext("Deleted “{title}”"),
+        };
+        // The block leaves with the refill the change starts, so the
+        // focus moves off it first.
+        let key = key_of(o);
+        let changing = Changing {
+            account_id: o.account_id,
+            change: EventChange::Remove(o.clone()),
+            kept_time: None,
+            shown: Event::clone(&o.event),
+            when: None,
+            undo: Undo::Offer,
+            said,
+            failed: gettext("Could not delete the event: {reason}"),
+        };
+        let outcome = self.run.change(changing).await;
+        if outcome == Outcome::Done {
+            self.focus_past(&key);
+        }
+        outcome
+    }
+
+    /// Deletes the events `ids` of the copy, for a card that put them
+    /// there, under one Undo toast that brings every one back and then
+    /// calls `on_undo`. Answers whether any change was written. An event
+    /// the copy no longer holds, or the account may not change, is skipped.
+    pub async fn delete_events(
+        self: &Rc<Self>,
+        account_id: AccountId,
+        ids: &[String],
+        on_undo: impl Fn() + 'static,
+    ) -> bool {
+        let mut gone = Vec::new();
+        for id in ids {
+            let wanted = id.clone();
+            let found = self
+                .core
+                .read(move |c| mailrs_store::calendar::find_event(c, account_id, &wanted))
+                .await;
+            let Ok(Some(event)) = found else { continue };
+            let (start, end) = (event.start, event.end);
+            let o = Occurrence {
+                account_id,
+                event: std::sync::Arc::new(event),
+                start,
+                end,
+            };
+            match self.editing(&o) {
+                draft::Editing::Whole | draft::Editing::Guest => gone.push(o),
+                draft::Editing::NeedsPermission => self.needs(Permission::Calendar, account_id),
+                draft::Editing::None => {}
+            }
+        }
+        let said = match gone.as_slice() {
+            [] => return false,
+            [one] => {
+                let said = match draft::limited(&one.event) {
+                    true => gettext("Removed “{title}” from your calendar"),
+                    false => gettext("Deleted “{title}”"),
+                };
+                fill(&said, &[("title", &one.event.title)])
+            }
+            many => fill_plural(
+                "Removed {count} events from your calendar",
+                "Removed {count} events from your calendar",
+                many.len(),
+                &[("count", &many.len().to_string())],
+            ),
+        };
+        // All of them are one held change, so one Undo brings them all back.
+        let copy = self.core.calendar_copy();
+        let choice = event_change::Choice {
+            scope: None,
+            notify: mailrs_domain::calendar::Notify::Nobody,
+        };
+        let written = self
+            .core
+            .call(async move {
+                copy.remove_all(account_id, &gone, choice, Undo::Offer)
+                    .await
+            })
+            .await;
+        match written {
+            Ok(Permitted::Done(event_change::Changed::Held(held))) => {
+                let id = self.holding.borrow_mut().hold(held);
+                self.groups.borrow_mut().add(vec![id], Rc::new(on_undo));
+                self.reload();
+                self.offer_undo_for(said, vec![id]);
+                true
+            }
+            Ok(Permitted::Done(event_change::Changed::Queued(_))) => {
+                self.reload();
+                true
+            }
+            Ok(Permitted::NeedsPermission) => {
+                self.needs(Permission::Calendar, account_id);
+                false
+            }
+            Err(err) => {
+                self.say(&with_reason(
+                    &gettext("Could not delete the event: {reason}"),
+                    &err,
+                    &[],
+                ));
+                false
+            }
+        }
     }
 
     /// Moves the keyboard focus off `key`'s block, which a delete is about
@@ -2952,7 +3211,18 @@ impl CalendarView {
     /// toast shows at a time, so two Undo offers never stack: holding
     /// another dismisses this one, whose own `dismissed` handler queues
     /// it.
-    fn offer_undo(self: &Rc<Self>, said: String, id: u64) {
+    fn offer_undo(self: &Rc<Self>, said: String, ids: Vec<u64>) {
+        // A card removing several events collects them into one toast.
+        if let Some((words, held)) = self.batch.borrow_mut().as_mut() {
+            *words = said;
+            held.extend(ids);
+            return;
+        }
+        self.offer_undo_for(said, ids);
+    }
+
+    fn offer_undo_for(self: &Rc<Self>, said: String, ids: Vec<u64>) {
+        let Some(&id) = ids.first() else { return };
         // Take the toast out in a statement of its own: `dismiss` runs the
         // toast's dismissed handler at once, which borrows `toast_up`
         // again, and a borrow held across the call panics inside a GTK
@@ -2972,33 +3242,41 @@ impl CalendarView {
                 view.undo_held(id);
             }
         });
+        let (watched, ids) = (ids.clone(), ids);
         let weak = Rc::downgrade(self);
         toast.connect_dismissed(move |_| {
             if let Some(view) = weak.upgrade() {
                 view.toast_up.borrow_mut().take();
-                view.commit_held(id);
+                view.groups.borrow_mut().take(id);
+                for id in &ids {
+                    view.commit_held(*id);
+                }
             }
         });
         self.toast_up.replace(Some(toast.clone()));
         (self.hooks.toast)(toast);
-        self.watch_held(id);
+        self.watch_held(watched);
     }
 
     /// Polls whether `id` is still the copy's own waiting change, closing
     /// the toast at once if an assistant edit, made through `apply`,
     /// committed it first: an Undo that would do nothing is worse than
     /// none. Stops once the toast has gone, however it went.
-    fn watch_held(self: &Rc<Self>, id: u64) {
+    fn watch_held(self: &Rc<Self>, ids: Vec<u64>) {
         let weak = Rc::downgrade(self);
         glib::timeout_add_local(std::time::Duration::from_millis(500), move || {
             let Some(view) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
             let holding = view.holding.borrow();
-            let Some(held) = holding.peek(id) else {
+            let held: Vec<_> = ids.iter().filter_map(|id| holding.peek(*id)).collect();
+            if held.is_empty() {
                 return glib::ControlFlow::Break;
-            };
-            if view.core.calendar_copy().still_waiting(held) {
+            }
+            if held
+                .iter()
+                .all(|h| view.core.calendar_copy().still_waiting(h))
+            {
                 return glib::ControlFlow::Continue;
             }
             drop(holding);
@@ -3016,8 +3294,7 @@ impl CalendarView {
     /// own button does: Ctrl+Z while the toast would still be up. Does
     /// nothing once it has gone, however it went.
     pub fn undo_last_held(self: &Rc<Self>) {
-        // Read first: an `if let` keeps the borrow through its body, and
-        // `undo_held` borrows the holding mutably.
+        // The borrow ends here: `undo_held` borrows `holding` to write.
         let last = self.holding.borrow().last_id();
         if let Some(id) = last {
             self.undo_held(id);
@@ -3033,15 +3310,30 @@ impl CalendarView {
     }
 
     fn undo_held(self: &Rc<Self>, id: u64) {
-        let Some(held) = self.holding.borrow_mut().take(id) else {
-            return;
+        // One toast may hold several changes: Undo takes them all back.
+        let group = self.groups.borrow_mut().take(id);
+        let (ids, after) = match group {
+            Some((ids, after)) => (ids, Some(after)),
+            None => (vec![id], None),
         };
+        let held: Vec<_> = ids
+            .into_iter()
+            .filter_map(|id| self.holding.borrow_mut().take(id))
+            .collect();
+        if held.is_empty() {
+            return;
+        }
         let this = Rc::clone(self);
         glib::spawn_future_local(async move {
-            let copy = this.core.calendar_copy();
-            if let Err(err) = this.core.call(async move { copy.revert(held).await }).await {
-                tracing::warn!(%err, "could not take a calendar change back");
-                this.say(&words::undo_failed(&err));
+            for one in held {
+                let copy = this.core.calendar_copy();
+                if let Err(err) = this.core.call(async move { copy.revert(one).await }).await {
+                    tracing::warn!(%err, "could not take a calendar change back");
+                    this.say(&words::undo_failed(&err));
+                }
+            }
+            if let Some(after) = after {
+                after();
             }
             this.reload();
         });
@@ -3084,14 +3376,15 @@ impl CalendarView {
         if let Some(parent) = self.more.parent()
             && let Some(bounds) = anchor.compute_bounds(&parent)
         {
-            self.more.set_pointing_to(Some(&gdk::Rectangle::new(
+            let rect = gdk::Rectangle::new(
                 bounds.x().round() as i32,
                 bounds.y().round() as i32,
                 bounds.width().round().max(1.0) as i32,
                 bounds.height().round().max(1.0) as i32,
-            )));
+            );
+            self.more.set_pointing_to(Some(&rect));
         }
-        self.more.popup();
+        let _ = safe_popup(&self.more);
     }
 
     /// Sends a guest's answer, with `note` for the organizer. An
@@ -3237,12 +3530,13 @@ impl CalendarView {
     /// The draft for a new event from `start` to `end` on the default
     /// calendar, or `None` when no calendar takes new events.
     fn fresh_draft(&self, start: EpochMillis, end: EpochMillis) -> Option<Draft> {
-        let settings = (self.settings)();
-        let (account, calendar) = draft::preferred_calendar(
-            &self.offered(),
-            settings.preferred_account(crate::settings::AccountUse::Calendar),
-            settings.last_calendar_account.as_deref(),
-        )?;
+        let (account, calendar) = self.settings_with(|settings| {
+            draft::preferred_calendar(
+                &self.offered(),
+                settings.preferred_account(mailrs_client::settings::AccountUse::Calendar),
+                settings.last_calendar_account.as_deref(),
+            )
+        })?;
         Some(
             Draft::new(account, &calendar, start, end, draft::local_zone())
                 .with_provider(self.provider_of(account)),
@@ -3323,12 +3617,13 @@ impl CalendarView {
         end: EpochMillis,
     ) {
         let offered = self.offered();
-        let settings = (self.settings)();
-        let Some(default) = draft::preferred_calendar(
-            &offered,
-            settings.preferred_account(crate::settings::AccountUse::Calendar),
-            settings.last_calendar_account.as_deref(),
-        ) else {
+        let Some(default) = self.settings_with(|settings| {
+            draft::preferred_calendar(
+                &offered,
+                settings.preferred_account(mailrs_client::settings::AccountUse::Calendar),
+                settings.last_calendar_account.as_deref(),
+            )
+        }) else {
             return;
         };
         let Some((account, calendar)) =
@@ -3463,6 +3758,7 @@ impl CalendarView {
             offers,
             providers,
             categories: self.categories.borrow().clone(),
+            teams_defaults: self.teams_defaults(),
             contacts: (self.hooks.contacts)(),
             today: chrono::Local::now().date_naive(),
             ghost: Box::new(move |span| {
@@ -3492,6 +3788,17 @@ impl CalendarView {
         self.quick.show(&anchor, &rect, side, setup);
     }
 
+    /// The accounts whose new invitations get a Teams meeting by default.
+    fn teams_defaults(&self) -> HashSet<AccountId> {
+        let off = self.settings_with(|s| s.teams_disabled_by_default.clone());
+        self.accounts
+            .borrow()
+            .iter()
+            .filter(|(account, _, _)| !off.contains(&account.email))
+            .map(|(account, _, _)| account.id)
+            .collect()
+    }
+
     /// Asks an account's server when people are free, on the sync
     /// runtime: `None` when it would not say.
     fn schedules(&self) -> Rc<quick::Schedules> {
@@ -3518,6 +3825,7 @@ impl CalendarView {
     fn edit_with(self: &Rc<Self>, draft: Draft, options: editor::OpenOptions) {
         let contacts = (self.hooks.contacts)();
         let choices = editor::Choices {
+            teams_defaults: self.teams_defaults(),
             writable: self.writable(),
             hidden: self.hidden.borrow().clone(),
             calendars: self.calendars.borrow().clone(),
@@ -3544,7 +3852,7 @@ impl CalendarView {
             categories: self.categories.borrow().clone(),
             meetings: Rc::new(self.meetings()),
             schedules: Some(self.schedules()),
-            working_hours: (self.settings)().working_hours,
+            working_hours: self.settings_with(|s| s.working_hours),
         };
         let this = Rc::clone(self);
         editor::open(
@@ -3639,7 +3947,10 @@ impl CalendarView {
                     };
                     let answer =
                         external::run_command(&plugin_dir, &command, network, &payload).await?;
-                    Ok(answer.url.as_deref().and_then(crate::meeting::checked))
+                    Ok(answer
+                        .url
+                        .as_deref()
+                        .and_then(mailrs_client::meeting::checked))
                 })
             }),
         }
@@ -3701,11 +4012,34 @@ impl CalendarView {
     /// when the account allows it.
     fn list_changed(self: &Rc<Self>, change: ListChange) {
         match change {
+            ListChange::Birthdays(on) => {
+                if on != self.settings_with(|s| s.show_contact_birthdays) {
+                    (self.hooks.change)(Change::ShowContactBirthdays(on));
+                }
+            }
+            ListChange::Tasks(on) => {
+                if on != self.settings_with(|s| s.show_tasks_in_calendar) {
+                    (self.hooks.change)(Change::ShowTasksInCalendar(on));
+                }
+            }
             ListChange::Shown {
                 account,
                 calendar,
                 shown,
             } => self.set_shown(account, calendar, shown),
+            ListChange::Muted {
+                account,
+                calendar,
+                muted,
+            } => {
+                (self.hooks.change)(Change::CalendarMuted {
+                    account,
+                    calendar,
+                    muted,
+                });
+                self.calendar_sidebar
+                    .set_muted(self.settings_with(|s| s.muted_calendars.iter().cloned().collect()));
+            }
             ListChange::Folded { address, folded } => {
                 (self.hooks.change)(Change::CalendarAccountFolded {
                     email: address,
@@ -3745,6 +4079,26 @@ impl CalendarView {
         });
     }
 
+    fn birthday_accounts(&self) -> Vec<AccountId> {
+        self.settings_with(|settings| {
+            self.accounts
+                .borrow()
+                .iter()
+                .filter(|(account, _, _)| {
+                    settings.show_contact_birthdays
+                        && (self.core.demo || settings.reads_contacts(&account.email))
+                })
+                .map(|(account, _, _)| account.id)
+                .collect()
+        })
+    }
+
+    pub fn contacts_changed(self: &Rc<Self>) {
+        if self.settings_with(|s| s.show_contact_birthdays) {
+            self.preferences_changed();
+        }
+    }
+
     /// Redraws the calendar list and the mini month from what the copy
     /// lists and the busy days of the month `mini`.
     fn show_sidebar(self: &Rc<Self>, listed: Vec<Listed>, busy: &[Occurrence], mini: Range) {
@@ -3755,6 +4109,14 @@ impl CalendarView {
                 by_key.insert((one.account_id, calendar.id.clone()), calendar.clone());
             }
         }
+        for account in self.birthday_accounts() {
+            let calendar = mailrs_sync::calendar_copy::birthdays::calendar();
+            by_key.insert((account, calendar.id.clone()), calendar);
+        }
+        self.calendar_sidebar
+            .set_birthdays(self.settings_with(|s| s.show_contact_birthdays));
+        self.calendar_sidebar
+            .set_tasks(self.settings_with(|s| s.show_tasks_in_calendar));
         ensure_tints(by_key.values().map(|c| c.color.as_str()));
         self.calendars.replace(by_key);
         let rows: Vec<(Account, Offers, Withheld, Vec<Calendar>)> = self
@@ -3770,7 +4132,7 @@ impl CalendarView {
                 (account.clone(), *offers, *withheld, list)
             })
             .collect();
-        let show_declined = (self.settings)().show_declined_events;
+        let show_declined = self.settings_with(|s| s.show_declined_events);
         let pending = self.run.pending();
         let kept: Vec<Occurrence> = busy
             .iter()
@@ -3779,16 +4141,21 @@ impl CalendarView {
             .collect();
         let busy_days = shown::busy_days(&kept, mini.first, mini.days, &chrono::Local);
         let today = chrono::Local::now().date_naive();
+        let problems: HashMap<AccountId, HashMap<String, String>> = listed
+            .iter()
+            .map(|one| (one.account_id, one.problems.clone()))
+            .collect();
         let unlisted = listed
             .into_iter()
             .map(|one| (one.account_id, one.unlisted.into_iter().collect()))
             .collect();
-        let accounts = sidebar::take_off_the_list(
-            sidebar::sidebar_accounts(&rows, |id| {
-                self.core.missed(id, mailrs_sync::Missing::Calendar)
-            }),
-            &unlisted,
-        );
+        let mut accounts = sidebar::sidebar_accounts(&rows, |id| {
+            self.core.missed(id, mailrs_sync::Missing::Calendar)
+        });
+        for account in &mut accounts {
+            account.problems = problems.get(&account.id).cloned().unwrap_or_default();
+        }
+        let accounts = sidebar::take_off_the_list(accounts, &unlisted);
         self.hidden.replace(
             accounts
                 .iter()
@@ -3917,7 +4284,7 @@ fn keep_agenda_events(
 }
 
 /// "MON TUE WED …" over the month grid, starting on
-/// [`crate::locale_time::week_start_weekday`].
+/// [`mailrs_client::locale_time::week_start_weekday`].
 fn weekday_row() -> gtk::Box {
     let row = gtk::Box::builder()
         .homogeneous(true)
@@ -3926,8 +4293,9 @@ fn weekday_row() -> gtk::Box {
         .css_classes(["day-heading"])
         .build();
     let monday = NaiveDate::from_ymd_opt(2024, 1, 1).expect("2024-01-01 is a Monday");
-    for day in mailrs_domain::calendar::week::week_columns(crate::locale_time::week_start_weekday())
-    {
+    for day in mailrs_domain::calendar::week::week_columns(
+        mailrs_client::locale_time::week_start_weekday(),
+    ) {
         let label = gtk::Label::builder()
             .label(
                 (monday + Days::new(u64::from(day.num_days_from_monday())))
@@ -3991,7 +4359,7 @@ fn within_double_click(since: std::time::Duration) -> bool {
 pub(crate) async fn check_undo_shortcut() {
     use mailrs_sync::calendar_copy::event_change::{Changed, Choice};
 
-    let core = crate::core::Core::open(true).expect("isolated demo core");
+    let core = mailrs_client::core::Core::open(true).expect("isolated demo core");
     let gio = gio::Application::builder()
         .application_id("io.github.c9dev.PenguinMail.CalendarUndoTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -4049,14 +4417,20 @@ pub(crate) async fn check_undo_shortcut() {
     }
     let held = written.expect("the demo account holds a new event");
     let id = view.holding.borrow_mut().hold(held);
-    view.offer_undo("Added “Undo check”".into(), id);
-    assert!(view.toast_up.borrow().is_some(), "the held change offers Undo");
+    view.offer_undo("Added “Undo check”".into(), vec![id]);
+    assert!(
+        view.toast_up.borrow().is_some(),
+        "the held change offers Undo"
+    );
     view.undo_last_held();
     assert!(
         view.toast_up.borrow().is_none(),
         "Ctrl+Z closes the toast whose change it undid"
     );
-    assert!(view.holding.borrow().last_id().is_none(), "nothing is left held");
+    assert!(
+        view.holding.borrow().last_id().is_none(),
+        "nothing is left held"
+    );
     let mut gone = false;
     for _ in 0..200 {
         if matches!(read(event.id.clone()).await, Ok(None)) {
@@ -4086,9 +4460,9 @@ pub(crate) async fn check_undo_shortcut() {
 /// makes nothing.
 #[cfg(test)]
 pub(crate) async fn check_meeting_pick() {
-    use crate::plugins::meetings::{ID, SETTING_PERSONAL_LINK};
+    use mailrs_client::plugins::meetings::{ID, SETTING_PERSONAL_LINK};
 
-    let core = crate::core::Core::open(true).expect("isolated demo core");
+    let core = mailrs_client::core::Core::open(true).expect("isolated demo core");
     let gio = gio::Application::builder()
         .application_id("io.github.c9dev.PenguinMail.MeetingPickTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)

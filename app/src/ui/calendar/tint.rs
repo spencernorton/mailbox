@@ -107,7 +107,9 @@ mod tests {
     #[test]
     fn dark_mode_lifts_low_lightness_category_colours() {
         let css = stylesheet(&["#004e8c".into()]);
-        assert!(css.contains(".app-dark .cal-004e8c { --cal-colour: oklab(from #004e8c max(l, 0.58) a b); }"));
+        assert!(css.contains(
+            ".app-dark .cal-004e8c { --cal-colour: oklab(from #004e8c max(l, 0.58) a b); }"
+        ));
         assert!(css.contains("color-mix(in srgb, var(--cal-colour) 24%, var(--view-bg-color))"));
     }
 

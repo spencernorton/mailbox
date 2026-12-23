@@ -27,15 +27,19 @@
 
 *Demonstration accounts in an isolated sandbox, with made-up people and mail — nothing personal.*
 
-**Mailbox** is a mail and calendar app for Ubuntu 26.04, GNOME and Wayland. It keeps Microsoft 365, Outlook.com, Gmail and any IMAP, POP3 or JMAP account in one window with their calendars and contacts, and keeps them in sync from the system tray. It is NorviTech's build of [Penguin Mail](https://github.com/c9dev/penguin-mail), with its own scheduling, search and look.
+**Mailbox** is a mail and calendar app for Ubuntu 26.04, GNOME and Wayland. It keeps Microsoft 365, Outlook.com, Gmail, Exchange servers and any IMAP, POP3 or JMAP account in one window with their calendars and contacts, and keeps them in sync from the system tray. It is NorviTech's build of [Penguin Mail](https://github.com/c9dev/penguin-mail), with its own scheduling, search and look.
 
 ## What it does
 
-**Every account in one place.** Microsoft 365 and Outlook.com sign in through Microsoft's own page, Gmail through a free Google project of your own that Mailbox walks you through, and IMAP, POP3 and JMAP accounts sit beside them with their calendars and contacts. Sync runs from the tray, so new mail arrives while the window is closed.
+**Every account in one place.** Microsoft 365 and Outlook.com sign in through Microsoft's own page, Gmail through a free Google project of your own that Mailbox walks you through, and IMAP, POP3 and JMAP accounts sit beside them with their calendars and contacts. An Exchange server a company runs itself works for mail. Sync runs from the tray, so new mail arrives while the window is closed.
 
 **Meetings that fit everyone.** An event opens in a window of its own that draws the day for you and each guest from their free/busy. Best times recommends the five best times in the next two weeks, inside everyone's working hours and time zones, and says why each one ranks where it does; Use moves the meeting there.
 
 **Search that finds things.** Results are ranked by relevance and by what the mail means. Plural and past-tense forms find each other, names such as T-Mobile stay whole, and a typo still finds the word your mail holds.
+
+**What you write is kept.** Drafts save themselves, a message is stored the moment you press Send, and Mailbox asks before it closes on something unsent.
+
+**Contacts and tasks beside your mail.** One row per person across your accounts, and tasks you make from a message that tick themselves when you reply.
 
 **Plugins and smart folders.** Sandboxed plugins add folders, actions and meeting links, and a smart folder lists one folder from every account, such as every inbox at once.
 
@@ -56,11 +60,8 @@ sudo apt install mailbox
 
 ```sh
 scripts/ci-deps.sh
-PENGUIN_MAIL_MICROSOFT_CLIENT_ID=c321f746-3b83-4493-947b-9019ce9193cf \
-  cargo run --release -p mailrs --features packaging-norvi
+cargo run --release -p mailrs --features packaging-norvi
 ```
-
-*The ID is Mailbox's public Microsoft client, the one `debian/rules` builds the package with; without it Microsoft sign-in is hidden.*
 
 Mailbox is published as a Debian package for Ubuntu 26.04 only; there is no Flatpak, Snap or macOS build of it.
 
@@ -72,6 +73,7 @@ Mailbox is published as a Debian package for Ubuntu 26.04 only; there is no Flat
 - [docs/privacy-policy.md](docs/privacy-policy.md) — what Mailbox accesses, where it goes, and how it is protected.
 - [docs/search.md](docs/search.md) — how search ranks results and what it reads.
 - [docs/plugins.md](docs/plugins.md) — writing and running plugins.
+- [docs/message-actions.md](docs/message-actions.md) — handing a message to a program of your own.
 - [docs/assistant.md](docs/assistant.md) — the built-in assistant.
 - [docs/accessibility.md](docs/accessibility.md) — keyboard and screen-reader support.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — building, the checks, and how changes land.
@@ -100,7 +102,7 @@ Mailbox connects only to your own mail and calendar servers, to Microsoft's and 
 ```sh
 cargo test --workspace                                                # no network needed
 cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy -p mailrs --all-targets --features packaging-norvi -- -D warnings
+cargo clippy -p mailrs -p mailrs-client --all-targets --features mailrs/packaging-norvi -- -D warnings
 cargo clippy -p mailrs-cli --all-targets --features packaging-norvi -- -D warnings
 scripts/update-po.sh --check && scripts/metainfo.sh --check
 dpkg-buildpackage -us -uc -b -d && lintian --fail-on error,warning ../mailbox_*.deb
@@ -110,7 +112,7 @@ dpkg-buildpackage -us -uc -b -d && lintian --fail-on error,warning ../mailbox_*.
 
 [GPL-3.0-or-later](LICENSE) © Spencer Norton
 
-Mailbox is a fork of [Penguin Mail](https://github.com/c9dev/penguin-mail) (baseline commit `0369777`), inheriting its GPL-3.0-or-later licence. Upstream attribution and third-party notices live in [NOTICE](NOTICE).
+Mailbox is a fork of [Penguin Mail](https://github.com/c9dev/penguin-mail) (at its release 1.1.3), inheriting its GPL-3.0-or-later licence. Upstream attribution and third-party notices live in [NOTICE](NOTICE).
 
 ---
 

@@ -495,7 +495,8 @@ async fn a_message_read_by_its_structure_keeps_what_its_headers_say() {
     });
     let parts = h.sync.services().mail.fetch_structure(&id).await.unwrap();
     let body = mailrs_mime::body(&parts);
-    assert_eq!(body.provenance.signed_by.as_deref(), Some("example.com"));
+    let checks = body.provenance.authentication.unwrap();
+    assert_eq!(checks.dkim, ["example.com"]);
     assert_eq!(
         body.list_unsubscribe.as_deref(),
         Some("<https://news.example/u>")
@@ -642,4 +643,203 @@ async fn follow_mailbox_downloads_and_follows_custom_folder_on_microsoft() {
         h.stored(&later).await,
         "follow_mailbox registers the folder for subsequent delta syncs"
     );
+}
+
+/// Microsoft answers 403 for one quarantined message. The sync keeps the
+/// others instead of asking the person for more access.
+#[tokio::test]
+async fn one_refused_message_does_not_stop_the_sync() {
+    let h = outlook().await;
+    let inbox = h.fake.folder_id("inbox");
+    let first = h.fake.deliver(&inbox, fresh());
+    h.bootstrap_all().await;
+    let (bad, good) = (
+        h.fake.deliver(&inbox, fresh()),
+        h.fake.deliver(&inbox, fresh()),
+    );
+    h.fake.forbid(&bad);
+    h.look().await;
+    assert!(h.stored(&first).await && h.stored(&good).await);
+    assert!(!h.stored(&bad).await);
+    // A message quarantined after it was stored leaves the folder and
+    // answers 403 when the feed asks where it went: the store drops it.
+    let held_back = h.fake.add_folder("Held back", None);
+    h.fake.move_message(&first, &held_back);
+    h.fake.forbid(&first);
+    h.look().await;
+    assert!(!h.stored(&first).await);
+    assert!(h.stored(&good).await);
+}
+
+#[tokio::test]
+async fn a_refused_body_is_that_messages_error_not_a_permission_request() {
+    use crate::BackendError;
+    let h = outlook().await;
+    let id = h.fake.deliver(&h.fake.folder_id("inbox"), fresh());
+    h.fake.forbid(&id);
+    let err = h.sync.services().mail.fetch_raw(&[id]).await.unwrap_err();
+    assert!(
+        matches!(&err, BackendError::Refused(t) if t.starts_with("Microsoft is holding")),
+        "{err:?}"
+    );
+}
+
+/// A server rule fills a folder the person never opened; the folder's
+/// counts say so at the next listing.
+#[tokio::test]
+async fn mail_a_rule_files_into_an_unopened_folder_arrives() {
+    let h = outlook().await;
+    h.sync.services().mail.set_window_open(true);
+    let trips = h.fake.add_folder("Trips", None);
+    h.bootstrap_all().await;
+    h.look().await;
+    let id = h.fake.deliver(&trips, fresh());
+    h.look().await;
+    assert!(!h.stored(&id).await, "the first look only sees the count");
+    h.sync.services().mail.check_now();
+    h.look().await;
+    assert!(h.stored(&id).await);
+}
+
+/// The counts survive a restart: a folder filled while the app was closed
+/// shows in the first listing of the next run.
+#[tokio::test]
+async fn mail_filed_while_the_app_was_closed_arrives_after_a_restart() {
+    use crate::{AccountServices, AccountSync};
+    let h = outlook().await;
+    let trips = h.fake.add_folder("Trips", None);
+    h.bootstrap_all().await;
+    h.look().await;
+    let id = h.fake.deliver(&trips, fresh());
+    // A new service over the same store and server, as after a restart.
+    let (sender, _events) = async_channel::unbounded();
+    let again = AccountSync::new(
+        h.account_id,
+        AccountServices::fake_microsoft(std::sync::Arc::clone(&h.fake)),
+        h.db.clone(),
+        sender,
+    );
+    again.incremental().await.unwrap();
+    assert!(h.stored(&id).await);
+}
+
+/// A folder is read once after its counts change; reading it ends the mark.
+#[tokio::test]
+async fn a_folder_marked_by_its_counts_is_read_once() {
+    let h = outlook().await;
+    h.sync.services().mail.set_window_open(true);
+    let trips = h.fake.add_folder("Trips", None);
+    h.bootstrap_all().await;
+    h.look().await;
+    h.fake.deliver(&trips, fresh());
+    h.sync.services().mail.check_now();
+    h.look().await;
+    let first = h.fake.delta_reads(&trips);
+    assert!(first > 0);
+    h.sync.services().mail.check_now();
+    h.look().await; // counts unchanged since: not read again
+    assert_eq!(h.fake.delta_reads(&trips), first);
+    h.fake.deliver(&trips, fresh());
+    h.sync.services().mail.check_now();
+    h.look().await; // a new count marks it again
+    assert!(h.fake.delta_reads(&trips) > first);
+}
+
+/// A folder read once has a place in the saved state, as one the person
+/// opened does. After a restart only the opened one is read again: rules can
+/// fill dozens, and each would be asked about every few seconds from then on.
+#[tokio::test]
+async fn a_restart_follows_the_opened_folders_and_not_the_ones_read_once() {
+    use crate::{AccountServices, AccountSync};
+    let h = outlook().await;
+    let opened = h.fake.add_folder("Opened", None);
+    let filled = h.fake.add_folder("Filled", None);
+    h.bootstrap_all().await;
+    assert!(h.sync.services().mail.follow(&opened));
+    h.fake.deliver(&filled, fresh());
+    h.look().await;
+    let reads = || (h.fake.delta_reads(&opened), h.fake.delta_reads(&filled));
+    let before = reads();
+    assert!(before.0 > 0 && before.1 > 0);
+
+    let (sender, _events) = async_channel::unbounded();
+    let again = AccountSync::new(
+        h.account_id,
+        AccountServices::fake_microsoft(std::sync::Arc::clone(&h.fake)),
+        h.db.clone(),
+        sender,
+    );
+    again.incremental().await.unwrap();
+    assert!(reads().0 > before.0, "the opened folder keeps syncing");
+    assert_eq!(reads().1, before.1, "the other waits for its counts");
+}
+
+/// A folder made and filled since the last listing is read.
+#[tokio::test]
+async fn a_new_folder_that_holds_mail_is_read() {
+    let h = outlook().await;
+    h.sync.services().mail.set_window_open(true);
+    h.bootstrap_all().await;
+    h.look().await;
+    let rules = h.fake.add_folder("Rules", None);
+    let id = h.fake.deliver(&rules, fresh());
+    h.sync.services().mail.check_now();
+    h.look().await;
+    assert!(h.stored(&id).await);
+}
+
+/// A throttled folder listing still lets the Inbox be read.
+#[tokio::test]
+async fn a_failed_folder_listing_does_not_stop_the_inbox() {
+    let h = outlook().await;
+    h.sync.services().mail.set_window_open(true);
+    h.bootstrap_all().await;
+    h.look().await;
+    let id = h.fake.deliver(&h.fake.folder_id("inbox"), fresh());
+    h.fake
+        .fail_folder_listing(Some(mailrs_graph::GraphError::Throttled {
+            retry_after: None,
+        }));
+    h.sync.services().mail.check_now();
+    h.look().await;
+    assert!(h.stored(&id).await);
+}
+
+/// So does a count probe that fails between two sweeps.
+#[tokio::test]
+async fn a_failed_count_probe_does_not_stop_the_inbox() {
+    let h = outlook().await;
+    h.sync.services().mail.set_window_open(true);
+    h.bootstrap_all().await;
+    h.look().await;
+    let id = h.fake.deliver(&h.fake.folder_id("inbox"), fresh());
+    h.fake
+        .fail_folder_listing(Some(mailrs_graph::GraphError::Throttled {
+            retry_after: None,
+        }));
+    let crate::AnyMail::Microsoft(ms) = &h.sync.services().mail else {
+        panic!("expected Microsoft backend");
+    };
+    ms.expire_count_probe();
+    h.look().await;
+    assert!(h.stored(&id).await);
+}
+
+/// A flag set elsewhere on a message in a folder of your own arrives once
+/// the folder is open, though no message came or went and no count moved.
+#[tokio::test]
+async fn a_flag_set_elsewhere_in_an_opened_own_folder_arrives() {
+    let h = outlook().await;
+    h.sync.services().mail.set_window_open(true);
+    let projects = h.fake.add_folder("Projects", None);
+    let id = h.fake.deliver(&projects, fresh());
+    h.bootstrap_all().await;
+    h.look().await;
+    h.sync.follow_mailbox(&projects).await.unwrap();
+    assert!(h.stored(&id).await);
+    assert!(!h.held(&id).await.keywords.contains(&FLAGGED.to_string()));
+    h.fake.mark(&id, None, Some(true));
+    h.sync.services().mail.check_now();
+    h.look().await;
+    assert!(h.held(&id).await.keywords.contains(&FLAGGED.to_string()));
 }

@@ -146,13 +146,22 @@ fn read_body(event: &mut GraphEvent, body: &Value) {
         event.kind = Some("seriesMaster".into());
     }
     // Graph makes a Teams meeting once and keeps it.
-    if body["isOnlineMeeting"].as_bool() == Some(true) && event.online_meeting.is_none() {
+    if body["isOnlineMeeting"] == true
+        && body["onlineMeetingProvider"] == "teamsForBusiness"
+        && event.online_meeting.is_none()
+    {
         event.online_meeting = Some(OnlineMeeting {
-            join_url: Some(format!(
-                "https://teams.microsoft.com/l/meetup-join/{}",
-                event.id
-            )),
+            join_url: Some(format!("https://teams.microsoft.com/meet/{}", event.id)),
         });
+    }
+}
+
+/// What a write that asks for a Teams meeting answers on a tenant that
+/// turned Teams off.
+fn refuses_teams(s: &GraphState, body: &Value) -> Answer<()> {
+    match &s.teams_refused {
+        Some(err) if body.get("isOnlineMeeting").is_some() => Err(err.clone()),
+        _ => Ok(()),
     }
 }
 
@@ -172,6 +181,7 @@ pub(super) fn calendar_view_delta(
     if !s.calendars.iter().any(|c| c.id == calendar) {
         return Err(GraphError::NotFound);
     }
+    s.view_asks.push((start.to_string(), end.to_string()));
     let s = &*s;
     Round {
         log: &s.event_log,
@@ -273,9 +283,22 @@ pub(super) fn events_by_uid(
     }
     Ok(s.events
         .values()
-        .filter(|(on, e)| on == calendar && e.ical_uid.as_deref() == Some(uid))
-        .map(|(_, e)| e)
-        .cloned()
+        .filter(|(on, e)| {
+            on == calendar
+                && (e.ical_uid.as_deref() == Some(uid)
+                    || s.file_uids.get(&e.id).map(String::as_str) == Some(uid))
+        })
+        .map(|(_, e)| {
+            let mut e = e.clone();
+            // The call expands the property, as the real one does.
+            e.single_value_extended_properties = s.file_uids.get(&e.id).map(|value| {
+                vec![mailrs_graph::ExtendedProperty {
+                    id: mailrs_graph::EVENT_UID_ID.into(),
+                    value: value.clone(),
+                }]
+            });
+            e
+        })
         .collect())
 }
 
@@ -285,12 +308,18 @@ pub(super) fn create_event(s: &mut GraphState, calendar: &str, body: &Value) -> 
         return Err(GraphError::NotFound);
     }
     s.event_bodies.push(body.clone());
+    refuses_teams(s, body)?;
     let transaction = body["transactionId"].as_str();
-    if let Some(made) = transaction
+    // Graph refuses a second create under the same `transactionId`.
+    if transaction
         .and_then(|t| s.transactions.get(t))
-        .and_then(|id| s.events.get(id))
+        .is_some_and(|id| s.events.contains_key(id))
     {
-        return Ok(made.1.clone());
+        return Err(GraphError::Http {
+            status: if s.duplicate_conflicts { 409 } else { 400 },
+            code: "ErrorDuplicateTransactionId".into(),
+            message: "A transaction with this id already ran.".into(),
+        });
     }
     let id = s.new_id("event");
     let mut event = GraphEvent {
@@ -304,6 +333,9 @@ pub(super) fn create_event(s: &mut GraphState, calendar: &str, body: &Value) -> 
         ..GraphEvent::default()
     };
     read_body(&mut event, body);
+    if let Some(uid) = body["singleValueExtendedProperties"][0]["value"].as_str() {
+        s.file_uids.insert(id.clone(), uid.to_string());
+    }
     tagged(s, &mut event);
     if let Some(t) = transaction {
         s.transactions.insert(t.to_string(), id.clone());
@@ -332,6 +364,7 @@ pub(super) fn update_event(
     let (calendar, mut event) = s.events.get(id).cloned().ok_or(GraphError::NotFound)?;
     check_etag(&event, etag)?;
     s.event_bodies.push(body.clone());
+    refuses_teams(s, body)?;
     read_body(&mut event, body);
     tagged(s, &mut event);
     s.events
@@ -356,6 +389,17 @@ pub(super) fn respond(
     comment: Option<&str>,
 ) -> Answer<()> {
     s.refuses(Area::Calendar)?;
+    // Graph takes a declined meeting off the attendee's calendar.
+    if response == Response::Decline {
+        let (calendar, _) = s.events.remove(id).ok_or(GraphError::NotFound)?;
+        s.responses.push(Answered {
+            event: id.to_string(),
+            response,
+            comment: comment.filter(|c| !c.is_empty()).map(str::to_string),
+        });
+        log(s, &calendar, id);
+        return Ok(());
+    }
     let (calendar, event) = s.events.get_mut(id).ok_or(GraphError::NotFound)?;
     let text = match response {
         Response::Accept => "accepted",
@@ -451,6 +495,7 @@ pub(super) fn calendar_view_of(
     if !s.calendars.iter().any(|c| c.id == calendar) {
         return Err(GraphError::NotFound);
     }
+    s.view_asks.push((start.clone(), end.clone()));
     let mut found: Vec<&GraphEvent> = s
         .events
         .values()
@@ -550,14 +595,17 @@ mod tests {
     use crate::services::microsoft::GraphApi;
 
     #[tokio::test]
-    async fn a_create_retried_with_its_transaction_makes_one_event() {
+    async fn a_create_retried_with_its_transaction_is_refused_as_graph_does() {
         let fake = FakeGraph::new();
         let body = serde_json::json!({"subject": "Dentist", "transactionId": "pm123",
             "start": {"dateTime": "2026-10-01T09:00:00", "timeZone": "UTC"},
             "end": {"dateTime": "2026-10-01T10:00:00", "timeZone": "UTC"}});
-        let first = fake.create_event("cal-1", &body).await.unwrap();
-        let again = fake.create_event("cal-1", &body).await.unwrap();
-        assert_eq!(first.id, again.id);
+        fake.create_event("cal-1", &body).await.unwrap();
+        let again = fake.create_event("cal-1", &body).await;
+        assert!(
+            matches!(again, Err(GraphError::Http { status: 400, .. })),
+            "{again:?}"
+        );
         assert_eq!(fake.with(|s| s.events.len()), 1);
     }
 
@@ -596,8 +644,10 @@ mod tests {
         fake.respond(&made.id, Response::Decline, Some("Away"))
             .await
             .unwrap();
-        let held = fake.event(&made.id).await.unwrap();
-        assert_eq!(held.response_status.unwrap().response, "declined");
+        assert!(
+            matches!(fake.event(&made.id).await, Err(GraphError::NotFound)),
+            "a declined event leaves the calendar"
+        );
         assert_eq!(
             fake.with(|s| s.responses[0].comment.clone()),
             Some("Away".to_string())

@@ -2,6 +2,8 @@
 
 pub mod calendar;
 mod calendar_list;
+#[cfg(any(windows, test))]
+pub mod chunked;
 mod client;
 pub mod convert;
 pub mod drive;

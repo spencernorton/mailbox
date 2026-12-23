@@ -25,9 +25,10 @@
 pub(crate) mod checks;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::{Rc, Weak};
 
+use crate::ui::safe_popover::{may_present, safe_popup_at};
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use mailrs_domain::translate::{fill, fill_plural, gettext};
@@ -35,22 +36,26 @@ use mailrs_domain::{Category, FlagColor, Folder, MessageMeta, Target};
 
 use super::card_place::Host as CardHost;
 use super::find::FindBar;
-use super::invitation::{self, EventCard, Showing};
+use super::invitation::{self, EventCard};
 use super::pgp::PgpCard;
 use super::queued::QueuedCard;
-use super::toolbar::{self, Holds};
 use super::translation::TranslationCard;
 use super::{name, name_with_shortcut};
-use crate::compose::ReplyKind;
-use crate::offered::Filing;
-use crate::open_thread::inline::{self, Address};
-use crate::open_thread::run::{Fetched, InlinePictures};
-use crate::open_thread::{Article, OpenThread, Page, Served, Unsent};
-use crate::protection::run::{Claimed, Installed};
-use crate::protection::{self};
-use crate::render::{FOLD_MS, Theme};
-use crate::translation::Translation;
 use crate::web::{self, WebView};
+use mailrs_client::compose::ReplyKind;
+use mailrs_client::inline::{self, Address, Served};
+use mailrs_client::invitation::Showing;
+use mailrs_client::offered::Filing;
+use mailrs_client::open_thread::Translation;
+use mailrs_client::open_thread::run::{Fetched, InlinePictures};
+use mailrs_client::open_thread::{Article, OpenThread, Page, Unsent};
+use mailrs_client::packaging::{BUILT_FOR, Packaging};
+use mailrs_client::plugins::PluginActionContribution;
+use mailrs_client::protection::run::{Claimed, Installed};
+use mailrs_client::protection::{self};
+use mailrs_client::render::{FOLD_MS, Theme};
+use mailrs_client::settings::MailColors;
+use mailrs_client::toolbar::{self, Holds};
 
 pub enum Action {
     /// The event card asked for something: an answer, or a hand-off to the
@@ -66,6 +71,8 @@ pub enum Action {
         message_id: String,
         send: bool,
     },
+    /// A button of a booking or account card.
+    Card(mailrs_client::render::cards::Act),
     Reply(ReplyKind),
     EditDraft,
     Archive,
@@ -73,8 +80,15 @@ pub enum Action {
     Junk,
     ToggleStar,
     ToggleRead,
+    /// Mark read or unread whatever the thread is now, for the keys that
+    /// say which.
+    MarkRead,
+    MarkUnread,
     LoadImages,
     Unsubscribe,
+    /// Close the mailing list band, for good when the message names a
+    /// sender to remember it for.
+    HideListNotice,
     SaveAttachment {
         message_id: String,
         index: usize,
@@ -104,6 +118,19 @@ pub enum Action {
         x: f64,
         y: f64,
     },
+    /// A web link the reader clicked in a message body.
+    OpenLink(String),
+    /// The menu for a web or mail link in a message body, asked for by a
+    /// right click or the Menu key at the focused link. Carries the enclosing
+    /// `message_id` so the window can fall back to the message menu when
+    /// `href` has no usable address. The point is in the web view's own
+    /// coordinates.
+    LinkMenu {
+        message_id: String,
+        href: String,
+        x: f64,
+        y: f64,
+    },
     /// The translation card's button: translate the open message, or turn
     /// the translation it already has over.
     Translate,
@@ -123,12 +150,20 @@ pub enum Action {
 /// already intercepts, by clicking a link the way the page's own links are
 /// clicked.
 ///
+/// The `.menu` button on each message's header asks the same way. A web or
+/// mail link in an open message's body asks for its own menu through
+/// `mailrs:link/`, at the pointer, or at the focused link for the Menu key.
+///
 /// A right click over selected words keeps WebKit's own menu, so Copy
-/// still works on a quotation the reader picked out.
+/// still works on a quotation the reader picked out. On macOS, WKWebView
+/// selects the word or link under the pointer between `mousedown` and
+/// `contextmenu`; recording whether text was already selected on press
+/// allows the script to clear that automatic selection and open our menu
+/// instead.
 const MENU_SCRIPT: &str = r#"(function () {
   var asked = 0;
   var ask = function (article, x, y) {
-    var id = article.id.substring(2);
+    var id = encodeURIComponent(article.id.substring(2));
     var link = document.createElement('a');
     link.href = 'mailrs:menu/' + id + '/' + Math.round(x) + '/' + Math.round(y) +
       '/' + (++asked);
@@ -136,17 +171,154 @@ const MENU_SCRIPT: &str = r#"(function () {
     link.click();
     link.remove();
   };
+  var rangeNonEmpty = function (ranges) {
+    return Boolean(
+      ranges && ranges.length &&
+      (ranges[0].startContainer !== ranges[0].endContainer ||
+       ranges[0].startOffset !== ranges[0].endOffset)
+    );
+  };
+  var hasSelection = function (path) {
+    var sel = window.getSelection && window.getSelection();
+    if (sel && (String(sel) || sel.type === 'Range' || sel.isCollapsed === false)) return true;
+    if (!path) return false;
+    for (var i = 0; i < path.length; i++) {
+      var node = path[i];
+      if (!(node instanceof ShadowRoot)) continue;
+      if (node.getSelection && String(node.getSelection())) return true;
+      if (sel && typeof sel.getComposedRanges === 'function') {
+        try {
+          if (rangeNonEmpty(sel.getComposedRanges({ shadowRoots: [node] }))) return true;
+        } catch (_) {}
+        try {
+          if (rangeNonEmpty(sel.getComposedRanges(node))) return true;
+        } catch (_) {}
+      }
+    }
+    return false;
+  };
+  var clearSelection = function (path) {
+    var sel = window.getSelection && window.getSelection();
+    if (sel && sel.removeAllRanges) sel.removeAllRanges();
+    if (!path) return;
+    for (var i = 0; i < path.length; i++) {
+      var node = path[i];
+      if (node instanceof ShadowRoot && node.getSelection) {
+        var shadowSel = node.getSelection();
+        if (shadowSel && shadowSel.removeAllRanges) shadowSel.removeAllRanges();
+      }
+    }
+  };
+  var selectedAtPress = null;
+  document.addEventListener('mousedown', function (event) {
+    var menuPress = event.button === 2 || (event.button === 0 && event.ctrlKey);
+    selectedAtPress = menuPress ? hasSelection(event.composedPath()) : null;
+  }, true);
+  document.addEventListener('keydown', function () { selectedAtPress = null; }, true);
+  window.addEventListener('blur', function () { selectedAtPress = null; });
+  var hasUserSelection = function (path) {
+    var before = selectedAtPress;
+    selectedAtPress = null;
+    if (!hasSelection(path)) return false;
+    if (before !== false) return true;
+    clearSelection(path);
+    return false;
+  };
+  // Exposed for the WebKit checks in checks.rs.
+  window.mailrsHasSelection = hasSelection;
   var messageAt = function (node) {
     return node && node.closest ? node.closest('.message') : null;
   };
+  var supportedLink = function (link) {
+    return Boolean(link && link.href && /^(https?|mailto):/i.test(link.href.trim()));
+  };
+  var expandedArticle = function (node) {
+    if (!(node instanceof Element) || node.getRootNode() !== document ||
+        !node.classList.contains('body')) {
+      return null;
+    }
+    return node.closest ? node.closest('.message.expanded') : null;
+  };
+  // A web or mail link inside an open message's body, paired with its article
+  // so Rust can fall back to the message menu if the href is unusable. Walking
+  // composedPath() crosses shadow roots and handles text nodes.
+  var bodyLinkIn = function (path) {
+    var link = null;
+    for (var i = 0; i < path.length; i++) {
+      var node = path[i];
+      if (!link && node instanceof HTMLAnchorElement && node.hasAttribute('href')) {
+        link = node;
+      }
+      var article = expandedArticle(node);
+      if (article) return supportedLink(link) ? { link: link, article: article } : null;
+    }
+    return null;
+  };
+  var bodyLink = function (node) {
+    var link = node && node.closest ? node.closest('a[href]') : null;
+    if (!supportedLink(link)) return null;
+    var root = link.getRootNode();
+    var host = root instanceof ShadowRoot ? root.host : link;
+    var body = host.closest && host.closest('.message.expanded .body');
+    var article = body ? messageAt(body) : null;
+    return article ? { link: link, article: article } : null;
+  };
+  var clamp = function (value, max) {
+    return Math.max(0, Math.min(value, max));
+  };
+  var askLink = function (article, link, x, y) {
+    var id = encodeURIComponent(article.id.substring(2));
+    var anchor = document.createElement('a');
+    anchor.href = 'mailrs:link/' + id + '/' + Math.round(x) + '/' + Math.round(y) + '/' +
+      (++asked) + '/' + encodeURIComponent(link.href);
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  };
   document.addEventListener('contextmenu', function (event) {
-    if (String(window.getSelection())) return;
+    var path = event.composedPath();
+    if (hasUserSelection(path)) return;
+    var target = bodyLinkIn(path);
+    if (target) {
+      event.preventDefault();
+      askLink(target.article, target.link, event.clientX, event.clientY);
+      return;
+    }
     var article = messageAt(event.target);
     if (!article) return;
     event.preventDefault();
     ask(article, event.clientX, event.clientY);
   }, true);
+  // The visible button opens the menu at itself, below its right edge:
+  // it sits at the right of the header, so the menu opens leftwards.
+  document.addEventListener('click', function (event) {
+    var button = event.target.closest && event.target.closest('.message .menu');
+    if (!button) return;
+    event.preventDefault();
+    var box = button.getBoundingClientRect();
+    ask(messageAt(button), box.right, box.bottom + 2);
+  });
   window.mailrsMenuKey = function () {
+    var active = document.activeElement;
+    while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+      active = active.shadowRoot.activeElement;
+    }
+    var target = bodyLink(active);
+    if (target) {
+      var at = target.link.getBoundingClientRect();
+      if (at.width !== 0 || at.height !== 0) {
+        var offscreen = at.top < 0 || at.left < 0 ||
+          at.bottom > window.innerHeight || at.right > window.innerWidth;
+        if (offscreen && target.link.scrollIntoView) {
+          target.link.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          at = target.link.getBoundingClientRect();
+        }
+        var x = clamp(at.left, window.innerWidth || at.left);
+        var y = clamp(at.bottom + 2, window.innerHeight || (at.bottom + 2));
+        askLink(target.article, target.link, x, y);
+        return;
+      }
+    }
     var article = messageAt(document.activeElement) ||
       document.querySelector('.message.expanded');
     if (!article) return;
@@ -227,6 +399,7 @@ struct Buttons {
     read: gtk::Button,
     print: gtk::Button,
     source: gtk::Button,
+    add_task: gtk::Button,
     star: adw::SplitButton,
     reply: gtk::Button,
     reply_all: gtk::Button,
@@ -254,6 +427,7 @@ fn slot_widget(
         Slot::Read => buttons.read.clone().upcast(),
         Slot::Print => buttons.print.clone().upcast(),
         Slot::Source => buttons.source.clone().upcast(),
+        Slot::AddTask => buttons.add_task.clone().upcast(),
         Slot::Flag => buttons.star.clone().upcast(),
         Slot::Labels => labels.clone().upcast(),
         Slot::Tags => tags.clone().upcast(),
@@ -311,11 +485,11 @@ pub struct ConversationView {
     /// fills its popover each time it opens. Shown only where
     /// `toolbar::shows` says, beside the Labels button.
     pub tag_button: gtk::MenuButton,
-    /// Opens or closes the assistant beside the mail. The window wires
     /// Shown in the conversation header when the mail list and conversation
     /// stack into a single column, so the sidebar stays one click away even
     /// while reading a full-width email.
     pub sidebar_button: gtk::ToggleButton,
+    /// Opens or closes the assistant beside the mail. The window wires
     /// it to the assistant panel's own toggle path (R12) and hides it
     /// with `set_detached`, since a conversation of its own has no
     /// assistant panel to open.
@@ -324,6 +498,9 @@ pub struct ConversationView {
     /// pane cannot shrink.
     header: adw::HeaderBar,
     many: adw::StatusPage,
+    /// The empty pane in season: the scene and its greeting.
+    season: super::seasonal::Page,
+    seasoned: Cell<bool>,
     many_read: gtk::Button,
     many_star: gtk::Button,
     many_mute: gtk::Button,
@@ -337,6 +514,10 @@ pub struct ConversationView {
     pub card: Rc<EventCard>,
     /// Lays the card over its place in the page.
     card_host: Rc<CardHost>,
+    /// One strip for each open task made from this conversation.
+    pub task_strips: gtk::Box,
+    /// The band [`Self::task_strips`] sits in, shown while it holds one.
+    pub task_band: adw::Clamp,
     /// The card above that, shown when gpg has something to say about the
     /// message.
     seal: Rc<PgpCard>,
@@ -352,7 +533,10 @@ pub struct ConversationView {
     /// The messages the find bar opened, kept so they close again when it
     /// goes away.
     find_closed: RefCell<Vec<String>>,
-    list_banner: adw::Banner,
+    /// The mailing list band: words, Unsubscribe and a close button.
+    list_banner: gtk::Revealer,
+    /// Senders whose band the person hid; the settings' copy.
+    hidden_lists: RefCell<BTreeSet<String>>,
     /// The menu section whose first item adds or removes the sender as a VIP.
     sender_menu: gio::Menu,
     /// The Categorize Sender submenu, last in the sender section while
@@ -456,7 +640,7 @@ impl ConversationView {
         let mut empty = adw::StatusPage::builder()
             .title(gettext("No Conversation Selected"))
             .css_classes(["compact", "nothing-open"]);
-        if crate::packaging::BUILT_FOR != crate::packaging::Packaging::Norvi {
+        if BUILT_FOR != Packaging::Norvi {
             empty = empty.icon_name("penguin-mail-mark-symbolic");
         }
         let empty = empty.build();
@@ -467,11 +651,7 @@ impl ConversationView {
             .button_label(gettext("Load Images"))
             .revealed(false)
             .build();
-        let list_banner = adw::Banner::builder()
-            .title(gettext("This message is from a mailing list"))
-            .button_label(gettext("Unsubscribe"))
-            .revealed(false)
-            .build();
+        let (list_banner, unsubscribe, hide_list) = list_band();
         let bulk = adw::WrapBox::builder()
             .child_spacing(10)
             .line_spacing(10)
@@ -533,11 +713,18 @@ impl ConversationView {
         };
         let queued = QueuedCard::new();
         let web_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        super::narrow_with_page(&web_box);
         web_box.append(&queued.widget);
         web_box.append(&list_banner);
         web_box.append(&banner);
         web_box.append(&seal.widget);
         web_box.append(&translate.widget);
+        let task_strips = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .css_classes(["tk-strips"])
+            .build();
+        let task_band = super::page_column(&task_strips, "task-area");
+        web_box.append(&task_band);
         // The event card sits inside the message that carries the
         // invitation, laid over the place the page keeps for it.
         let card_host = CardHost::new(&webview, &card.widget);
@@ -546,6 +733,8 @@ impl ConversationView {
             .transition_type(gtk::StackTransitionType::Crossfade)
             .build();
         stack.add_named(&empty, Some("empty"));
+        let season = super::seasonal::Page::new(super::seasonal::Words::Reading);
+        stack.add_named(&season.widget, Some("season"));
         stack.add_named(&web_box, Some("thread"));
         stack.add_named(&many, Some("many"));
 
@@ -560,6 +749,19 @@ impl ConversationView {
         let buttons = Buttons {
             print: button("document-print-symbolic", gettext("Print…")),
             source: button("text-x-generic-symbolic", gettext("View Source")),
+            add_task: {
+                let add = gtk::Button::builder()
+                    .child(
+                        &adw::ButtonContent::builder()
+                            .icon_name("penguin-mail-task-symbolic")
+                            .label(gettext("Add Task"))
+                            .build(),
+                    )
+                    .tooltip_text(gettext("Add a task for this message"))
+                    .build();
+                name(&add, &gettext("Add Task"));
+                add
+            },
             archive: button(
                 "penguin-mail-archive-symbolic",
                 gettext("Archive (E or Ctrl+Alt+A)"),
@@ -656,6 +858,7 @@ impl ConversationView {
         let tags_item = gio::MenuItem::new(Some(&gettext("Tags…")), Some("win.tag"));
         tags_item.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
         marks.append_item(&tags_item);
+        marks.append(Some(&gettext("Add Task…")), Some("win.add-task"));
         let remind_menu = gio::Menu::new();
         marks.append_submenu(Some(&gettext("Remind Me")), &remind_menu);
         more.append_section(None, &marks);
@@ -667,7 +870,14 @@ impl ConversationView {
         views.append(Some(&gettext("Print…")), Some("win.print"));
         views.append(Some(&gettext("View Source")), Some("win.view-source"));
         views.append(Some(&gettext("Export…")), Some("win.export"));
+        views.append(
+            Some(&gettext("Create Rule from This Message…")),
+            Some("win.create-rule"),
+        );
         more.append_section(None, &views);
+        // The person's own message actions, shared by every view and
+        // listed from the settings.
+        more.append_section(None, &crate::ui::message_actions::section());
         more.append(
             Some(&gettext("Customize Toolbar…")),
             Some("win.customize-toolbar"),
@@ -687,7 +897,7 @@ impl ConversationView {
         let categories = gio::Menu::new();
         fill_categorize(
             &categories,
-            &crate::offered::categorize_choices(mailrs_sync::Offers::EVERYTHING),
+            &mailrs_client::offered::categorize_choices(mailrs_sync::Offers::EVERYTHING),
         );
         sender.append_submenu(Some(&gettext("Categorize Sender")), &categories);
         more.append_section(None, &sender);
@@ -721,7 +931,11 @@ impl ConversationView {
         // The labels have no one-press action of their own, so the icon
         // opens the same list as the arrow, as the whole button did
         // before it took the flag's shape.
-        label_button.connect_clicked(|button| button.popup());
+        label_button.connect_clicked(|button| {
+            if may_present(button) {
+                button.popup();
+            }
+        });
         // The window fills the popover each time it opens, so it lists the
         // tags and ticks of the mail the button reaches then.
         let tag_button = gtk::MenuButton::builder()
@@ -758,6 +972,7 @@ impl ConversationView {
         wire(&buttons.read, || Action::ToggleRead);
         buttons.print.set_action_name(Some("win.print"));
         buttons.source.set_action_name(Some("win.view-source"));
+        buttons.add_task.set_action_name(Some("win.add-task"));
         {
             let on_action = Rc::clone(&on_action);
             buttons
@@ -774,7 +989,17 @@ impl ConversationView {
         }
         {
             let on_action = Rc::clone(&on_action);
-            list_banner.connect_button_clicked(move |_| on_action(Action::Unsubscribe));
+            unsubscribe.connect_clicked(move |_| on_action(Action::Unsubscribe));
+        }
+        {
+            let on_action = Rc::clone(&on_action);
+            let band = list_banner.clone();
+            hide_list.connect_clicked(move |_| {
+                // A message with no sender has nothing to remember it for,
+                // so the band only goes for now.
+                band.set_reveal_child(false);
+                on_action(Action::HideListNotice);
+            });
         }
 
         let view = Rc::new_cyclic(|this| ConversationView {
@@ -785,6 +1010,8 @@ impl ConversationView {
             assistant_toggle,
             header: header.clone(),
             many,
+            season,
+            seasoned: Cell::new(false),
             many_read,
             many_star,
             many_mute,
@@ -795,12 +1022,15 @@ impl ConversationView {
             banner,
             card,
             card_host,
+            task_strips,
+            task_band,
             seal,
             translate,
             queued,
             find,
             find_closed: RefCell::new(Vec::new()),
             list_banner,
+            hidden_lists: RefCell::new(BTreeSet::new()),
             sender_menu,
             categorize_menu,
             mark_menu,
@@ -940,6 +1170,12 @@ impl ConversationView {
         view
     }
 
+    /// The senders whose mailing list band stays hidden.
+    pub fn set_hidden_lists(&self, hidden: BTreeSet<String>) {
+        *self.hidden_lists.borrow_mut() = hidden;
+        self.render_buttons();
+    }
+
     /// Words the VIP menu item for whether the sender is one already.
     pub fn set_sender_vip(&self, vip: bool) {
         self.sender_menu.remove(0);
@@ -1019,13 +1255,15 @@ impl ConversationView {
     /// asked from. The page measures in CSS pixels and the widget in its
     /// own, so the zoom level stands between the two.
     pub fn popup_message_menu(&self, model: &gio::Menu, x: f64, y: f64) {
+        super::link_preview::clear(&self.webview);
         let zoom = self.webview.zoom();
         let at = ((x * zoom) as i32, (y * zoom) as i32);
         self.menu_at.set(at);
         self.menu.set_menu_model(Some(model));
         self.menu
-            .set_pointing_to(Some(&gdk::Rectangle::new(at.0, at.1, 1, 1)));
-        self.menu.popup();
+            .set_halign(opens_towards(at.0, self.webview.widget().width()));
+        let rect = gdk::Rectangle::new(at.0, at.1, 1, 1);
+        let _ = safe_popup_at(&self.menu, &rect);
     }
 
     /// Puts `popover` where the message menu was, for an item that leads
@@ -1036,22 +1274,20 @@ impl ConversationView {
         }
         let (x, y) = self.menu_at.get();
         popover.set_has_arrow(false);
-        popover.set_halign(gtk::Align::Start);
+        popover.set_halign(opens_towards(x, self.webview.widget().width()));
         popover.set_parent(&self.webview.widget());
-        popover.set_pointing_to(Some(&gdk::Rectangle::new(x, y, 1, 1)));
-        popover.popup();
+        let rect = gdk::Rectangle::new(x, y, 1, 1);
+        let _ = safe_popup_at(popover, &rect);
     }
 
     /// The screenshot hook's way in: asks for the menu of the message at
-    /// `position`, counting from one, as a right click on it would. It
+    /// `position`, counting from one, by pressing its menu button. It
     /// goes through the page rather than around it, so a screenshot shows
     /// what a reader's own click shows.
     pub fn ask_message_menu(&self, position: usize) {
         self.webview.run(&format!(
-            "(function(){{var m=document.querySelectorAll('.message')[{}];if(!m)return;\
-                 var b=m.getBoundingClientRect();\
-                 m.dispatchEvent(new MouseEvent('contextmenu',{{bubbles:true,cancelable:true,\
-                 clientX:b.left+140,clientY:b.top+14}}));}})()",
+            "(function(){{var b=document.querySelectorAll('.message .menu')[{}];\
+                 if(b)b.click();}})()",
             position.saturating_sub(1)
         ));
     }
@@ -1105,8 +1341,8 @@ impl ConversationView {
 
     /// Adapts mail that paints its own colours for a dark page, or keeps
     /// it on white paper. A change draws the page again.
-    pub fn set_mail_colors(&self, colors: crate::settings::MailColors) {
-        let adapt = colors == crate::settings::MailColors::Adapt;
+    pub fn set_mail_colors(&self, colors: MailColors) {
+        let adapt = colors == MailColors::Adapt;
         if self.adapt_mail.replace(adapt) != adapt {
             self.render(false);
         }
@@ -1213,7 +1449,7 @@ impl ConversationView {
     }
 
     /// Replaces the plugin actions section in the conversation & thread menu.
-    pub fn set_plugin_actions(&self, actions: &[crate::plugins::PluginActionContribution]) {
+    pub fn set_plugin_actions(&self, actions: &[PluginActionContribution]) {
         self.plugins_menu.remove_all();
         for action in actions {
             let item = gio::MenuItem::new(Some(&action.label), None);
@@ -1275,7 +1511,7 @@ impl ConversationView {
         });
         self.stack.set_visible_child_name("many");
         self.banner.set_revealed(false);
-        self.list_banner.set_revealed(false);
+        self.list_banner.set_reveal_child(false);
         self.show_invitation(None);
         self.seal.hide();
         self.translate.hide();
@@ -1319,16 +1555,36 @@ impl ConversationView {
         self.clear();
     }
 
+    /// The page for a pane with nothing open: the scene in season, the
+    /// plain status page otherwise.
+    fn empty_page(&self) -> &'static str {
+        if self.seasoned.get() {
+            "season"
+        } else {
+            "empty"
+        }
+    }
+
+    /// Dresses the empty pane for `holiday`, or strips it.
+    pub fn set_season(&self, holiday: Option<mailrs_client::seasonal::Holiday>, motion: bool) {
+        self.seasoned.set(holiday.is_some());
+        self.season.set(holiday, motion);
+        let showing = self.stack.visible_child_name();
+        if matches!(showing.as_deref(), Some("empty" | "season")) {
+            self.stack.set_visible_child_name(self.empty_page());
+        }
+    }
+
     pub fn clear(&self) {
         super::link_preview::clear(&self.webview);
         self.find.close();
         *self.loading_for.borrow_mut() = None;
         *self.open.borrow_mut() = None;
         self.refuse_held();
-        self.stack.set_visible_child_name("empty");
+        self.stack.set_visible_child_name(self.empty_page());
         self.apply_toolbar(Holds::Nothing);
         self.banner.set_revealed(false);
-        self.list_banner.set_revealed(false);
+        self.list_banner.set_reveal_child(false);
         self.show_invitation(None);
         self.seal.hide();
         self.translate.hide();
@@ -1356,7 +1612,7 @@ impl ConversationView {
     }
 
     /// The calendars a file's events can go on, for the card's picker.
-    pub fn add_targets_known(&self, uid: &str, targets: Vec<crate::ui::invitation::AddTo>) {
+    pub fn add_targets_known(&self, uid: &str, targets: Vec<mailrs_client::invitation::AddTo>) {
         self.card.set_targets(uid, targets);
     }
 
@@ -1380,7 +1636,7 @@ impl ConversationView {
     /// The hours around the event on the card, from the calendar's copy.
     /// The card keeps them only while it still shows the invitation `uid`
     /// names.
-    pub fn strip_arrived(&self, uid: &str, strip: &crate::ui::invitation::strip::Strip) {
+    pub fn strip_arrived(&self, uid: &str, strip: &mailrs_client::invitation::strip::Strip) {
         self.card.set_strip(uid, strip);
     }
 
@@ -1453,6 +1709,15 @@ impl ConversationView {
         self.loading.set(self.loading.get() + 1);
     }
 
+    /// Drops a thread on its way in, unless it is the one on screen being
+    /// read again.
+    pub fn stop_loading_another(&self) {
+        if self.loading_target().is_some_and(|t| !self.is_showing(&t)) {
+            self.stop_loading();
+            *self.loading_for.borrow_mut() = None;
+        }
+    }
+
     /// Whether `target` is what the view shows now: the same account and
     /// thread, and the same one message when it shows one.
     pub fn is_showing(&self, target: &Target) -> bool {
@@ -1520,7 +1785,7 @@ impl ConversationView {
 
     /// Cleaned copies of the bodies the page said were loading, and the
     /// redraw that puts them in place.
-    pub fn cleaned(&self, cleaned: HashMap<String, crate::open_thread::Cleaned>) {
+    pub fn cleaned(&self, cleaned: HashMap<String, mailrs_client::open_thread::Cleaned>) {
         self.change(|open| open.take_cleaned(cleaned));
         self.render(false);
     }
@@ -1542,7 +1807,7 @@ impl ConversationView {
 
     /// The senders' photos, and the redraw that puts them in the message
     /// headers.
-    pub fn set_photos(&self, photos: crate::render::Photos) {
+    pub fn set_photos(&self, photos: mailrs_client::render::Photos) {
         self.change(|open| open.photos = photos);
         self.render(false);
     }
@@ -1614,8 +1879,66 @@ impl ConversationView {
 
     /// Puts the read receipt card up, marks it at work, or takes it down,
     /// and patches the article it sits in.
-    pub fn receipt_card(&self, card: crate::open_thread::run::ReceiptCard) {
+    pub fn receipt_card(&self, card: mailrs_client::open_thread::run::ReceiptCard) {
         if self.change(|open| open.take_receipt_card(card)).is_some() {
+            self.render(false);
+        }
+    }
+
+    /// Puts the booking and account cards in the message they belong to.
+    pub fn bookings_known(
+        &self,
+        message_id: String,
+        cards: Vec<mailrs_client::render::cards::Card>,
+    ) {
+        if self
+            .change(|open| open.take_cards(message_id, cards))
+            .is_some()
+        {
+            self.render(false);
+        }
+    }
+
+    /// Redraws booking `id`'s card for its calendar events now filed from
+    /// version `synced`, or gone with `None`.
+    pub fn card_synced(&self, id: i64, synced: Option<i64>) {
+        if self.change(|open| open.card_synced(id, synced)) == Some(true) {
+            self.render(false);
+        }
+    }
+
+    /// Takes booking `id`'s card off the page.
+    pub fn hide_card(&self, id: i64) {
+        if self.change(|open| open.hide_card(id)) == Some(true) {
+            self.render(false);
+        }
+    }
+
+    /// Takes booking `id`'s card off the page and gives it back, with its
+    /// message, so a report can put it back.
+    pub fn take_card(&self, id: i64) -> Option<(String, mailrs_client::render::cards::Card)> {
+        let taken = self.change(|open| open.take_card(id)).flatten();
+        if taken.is_some() {
+            self.render(false);
+        }
+        taken
+    }
+
+    /// Puts a reported card back, only while the thread it came from is on
+    /// screen: an Undo that arrives after the reader moved on changes nothing.
+    pub fn restore_card(
+        &self,
+        target: &Target,
+        message_id: String,
+        card: mailrs_client::render::cards::Card,
+    ) {
+        if !self.is_showing(target) {
+            return;
+        }
+        if self
+            .change(|open| open.restore_card(message_id, card))
+            .is_some()
+        {
             self.render(false);
         }
     }
@@ -1747,20 +2070,32 @@ impl ConversationView {
             Some((colors, _, dark)) => (Some(colors), dark),
             None => (None, style.is_dark()),
         };
+        // A theme from Preferences that sets the accent names it for the page.
+        #[allow(deprecated)]
+        let named = |name: &str| {
+            self.webview
+                .widget()
+                .style_context()
+                .lookup_color(name)
+                .map(|c| c.to_str().to_string())
+        };
         Theme {
             dark,
             colors,
-            accent: style.accent_color_rgba().to_str().to_string(),
-            accent_text: style
-                .accent_color()
-                .to_standalone_rgba(dark)
-                .to_str()
-                .to_string(),
+            accent: named("penguin_accent")
+                .unwrap_or_else(|| style.accent_color_rgba().to_str().to_string()),
+            accent_text: named("penguin_accent_text").unwrap_or_else(|| {
+                style
+                    .accent_color()
+                    .to_standalone_rgba(dark)
+                    .to_str()
+                    .to_string()
+            }),
             // A conversation in its own window has no assistant beside it.
             summarize: self.summarize.get() && !self.detached.get(),
             font: gtk::Settings::default()
                 .and_then(|settings| settings.gtk_font_name())
-                .map(|name| crate::render::css_family(&name))
+                .map(|name| crate::ui::css_family(&name))
                 .unwrap_or_default(),
             adapt_mail: self.adapt_mail.get(),
         }
@@ -1882,7 +2217,7 @@ impl ConversationView {
     fn refresh_remind_menu(&self) {
         self.remind.remove_all();
         let presets = gio::Menu::new();
-        for (label, at) in crate::format::remind_presets(chrono::Local::now()) {
+        for (label, at) in mailrs_client::format::remind_presets(chrono::Local::now()) {
             let item = gio::MenuItem::new(Some(&label), None);
             item.set_action_and_target_value(Some("win.remind-at"), Some(&at.to_variant()));
             presets.append_item(&item);
@@ -1898,7 +2233,7 @@ impl ConversationView {
         // nothing to act on. The card above it carries what does.
         if let Some(unsent) = &header.queued {
             self.apply_toolbar(Holds::Nothing);
-            self.list_banner.set_revealed(false);
+            self.list_banner.set_reveal_child(false);
             self.queued.show(unsent);
             return;
         }
@@ -1911,7 +2246,12 @@ impl ConversationView {
         } else {
             Holds::Message
         });
-        self.list_banner.set_revealed(header.unsubscribe);
+        let hidden = header
+            .unsubscribe
+            .as_ref()
+            .is_some_and(|sender| self.hidden_lists.borrow().contains(sender));
+        self.list_banner
+            .set_reveal_child(header.unsubscribe.is_some() && !hidden);
         let starred = header.starred;
         let star = &self.buttons.star;
         star.set_icon_name(if starred {
@@ -1964,6 +2304,33 @@ impl ConversationView {
         fill_categorize(&self.categorize_menu, set);
     }
 
+    /// What the New Task popover points at: the Add Task button, or the
+    /// whole pane when the toolbar keeps it in More.
+    pub fn add_task_anchor(&self) -> gtk::Widget {
+        let button = &self.buttons.add_task;
+        if button.is_mapped() {
+            button.clone().upcast()
+        } else {
+            self.page.clone().upcast()
+        }
+    }
+
+    /// The Add Task button says so once the conversation has a task.
+    pub fn set_task_added(&self, added: bool) {
+        if let Some(content) = self
+            .buttons
+            .add_task
+            .child()
+            .and_downcast::<adw::ButtonContent>()
+        {
+            content.set_label(&if added {
+                gettext("Task Added")
+            } else {
+                gettext("Add Task")
+            });
+        }
+    }
+
     pub fn set_toolbar(&self, saved: Option<&[toolbar::Slot]>) {
         for (capsule, _) in self.capsules.borrow_mut().drain(..) {
             while let Some(child) = capsule.first_child() {
@@ -1977,7 +2344,7 @@ impl ConversationView {
             let capsule = gtk::Box::builder()
                 .css_classes([if draft {
                     "draft-capsule"
-                } else if crate::packaging::BUILT_FOR == crate::packaging::Packaging::Norvi {
+                } else if BUILT_FOR == Packaging::Norvi {
                     "toolbar-actions"
                 } else {
                     "toolbar-capsule"
@@ -2074,18 +2441,19 @@ impl ConversationView {
                 message_id: message_id.to_string(),
             });
         } else if let Some(rest) = uri.strip_prefix("mailrs:menu/") {
-            let mut parts = rest.split('/');
-            if let (Some(id), Some(x), Some(y)) = (parts.next(), parts.next(), parts.next())
-                && id == script_safe(id)
-                && let (Ok(x), Ok(y)) = (x.parse(), y.parse())
-            {
-                actions(Action::MessageMenu {
-                    message_id: id.to_string(),
+            if let Some((message_id, x, y)) = parse_menu_uri(rest) {
+                actions(Action::MessageMenu { message_id, x, y });
+            }
+        } else if let Some(rest) = uri.strip_prefix("mailrs:link/") {
+            if let Some((message_id, href, x, y)) = parse_link_uri(rest) {
+                actions(Action::LinkMenu {
+                    message_id,
+                    href,
                     x,
                     y,
                 });
             }
-        } else if let Some(message_id) = crate::render::source_of(uri) {
+        } else if let Some(message_id) = mailrs_client::render::source_of(uri) {
             actions(Action::ViewSource {
                 message_id: message_id.to_string(),
             });
@@ -2095,18 +2463,17 @@ impl ConversationView {
             actions(Action::Summarize);
         } else if uri == "mailrs:explain" {
             actions(Action::Explain);
-        } else if let Some((message_id, send)) = crate::render::receipt::answer_of(uri) {
+        } else if let Some((message_id, send)) = mailrs_client::render::receipt::answer_of(uri) {
             actions(Action::Receipt {
                 message_id: message_id.to_string(),
                 send,
             });
+        } else if let Some(act) = mailrs_client::render::cards::action_of(uri) {
+            actions(Action::Card(act));
         } else if let Some(address) = uri.strip_prefix("mailto:") {
-            actions(Action::Mailto(
-                address.split('?').next().unwrap_or(address).to_string(),
-            ));
+            actions(Action::Mailto(address.to_string()));
         } else if uri.starts_with("https://") || uri.starts_with("http://") {
-            let window = self.page.root().and_downcast::<gtk::Window>();
-            gtk::UriLauncher::new(uri).launch(window.as_ref(), gio::Cancellable::NONE, |_| {});
+            actions(Action::OpenLink(uri.to_string()));
         }
     }
 
@@ -2195,8 +2562,10 @@ struct Header {
     /// A loose message, and whether an account exists to answer it from.
     loose: Option<bool>,
     draft: bool,
-    /// Whether the list banner offers to unsubscribe.
-    unsubscribe: bool,
+    /// Whether the list banner offers to unsubscribe, and for which
+    /// sender; empty when the message names none, which the band cannot
+    /// remember hiding.
+    unsubscribe: Option<String>,
     starred: bool,
     flag_color: Option<FlagColor>,
     muted: bool,
@@ -2210,15 +2579,64 @@ impl Header {
             loose: open.loose.as_ref().map(|loose| loose.has_account),
             draft: open.is_draft(),
             // A loose message is in no list to leave.
-            unsubscribe: !open.is_loose()
+            unsubscribe: (!open.is_loose()
                 && !open.unsubscribed
-                && open.list_unsubscribe().is_some(),
+                && open.list_unsubscribe().is_some())
+            .then(|| open.list_sender().unwrap_or_default()),
             starred: open.starred(),
             flag_color: open.flag_color,
             muted: open.muted(),
             unread: open.unread(),
         }
     }
+}
+
+/// The band above a message from a mailing list, in the look of the Follow
+/// Up band: a tint, the words, Unsubscribe and a close button.
+fn list_band() -> (gtk::Revealer, gtk::Button, gtk::Button) {
+    let title = gtk::Label::builder()
+        .label(gettext("This message is from a mailing list"))
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    let unsubscribe = gtk::Button::builder()
+        .label(gettext("Unsubscribe"))
+        .valign(gtk::Align::Center)
+        .build();
+    let close = gtk::Button::builder()
+        .icon_name("window-close-symbolic")
+        .tooltip_text(gettext("Hide for This Sender"))
+        .valign(gtk::Align::Center)
+        .css_classes(["flat", "circular"])
+        .build();
+    crate::ui::name(
+        &close,
+        &gettext("Hide the Mailing List Notice for This Sender"),
+    );
+    // The words and Unsubscribe share a line where there is room, and
+    // Unsubscribe drops under the words where there is not.
+    let words = adw::WrapBox::builder()
+        .child_spacing(10)
+        .line_spacing(6)
+        .hexpand(true)
+        .valign(gtk::Align::Center)
+        .build();
+    words.append(&title);
+    words.append(&unsubscribe);
+    let content = gtk::Box::builder()
+        .spacing(10)
+        .css_classes(["follow-up-banner"])
+        .accessible_role(gtk::AccessibleRole::Group)
+        .build();
+    content.append(&gtk::Image::from_icon_name("mail-unread-symbolic"));
+    content.append(&words);
+    content.append(&close);
+    let revealer = gtk::Revealer::builder()
+        .child(&content)
+        .reveal_child(false)
+        .transition_type(gtk::RevealerTransitionType::SlideDown)
+        .build();
+    (revealer, unsubscribe, close)
 }
 
 fn arrow_of(split: &adw::SplitButton) -> Option<gtk::MenuButton> {
@@ -2316,11 +2734,32 @@ fn script_id(id: &str) -> String {
     serde_json::to_string(&format!("m-{id}")).expect("a message id is a JSON string")
 }
 
-/// Keeps only characters accepted by the message menu's link format.
-fn script_safe(id: &str) -> String {
-    id.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        .collect()
+fn unescape_utf8(raw: &str) -> Option<String> {
+    let bytes = gtk::glib::Uri::unescape_bytes(raw, None).ok()?;
+    std::str::from_utf8(&bytes).ok().map(str::to_owned)
+}
+
+fn parse_menu_uri(rest: &str) -> Option<(String, f64, f64)> {
+    let mut parts = rest.split('/');
+    let (id, x, y) = (parts.next()?, parts.next()?, parts.next()?);
+    let message_id = unescape_utf8(id).filter(|id| !id.is_empty())?;
+    let (x, y) = (x.parse().ok()?, y.parse().ok()?);
+    Some((message_id, x, y))
+}
+
+fn parse_link_uri(rest: &str) -> Option<(String, String, f64, f64)> {
+    let mut parts = rest.splitn(5, '/');
+    let (id, x, y, _, href) = (
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+    );
+    let message_id = unescape_utf8(id).filter(|id| !id.is_empty())?;
+    let (x, y) = (x.parse().ok()?, y.parse().ok()?);
+    let href = unescape_utf8(href)?;
+    Some((message_id, href, x, y))
 }
 
 #[cfg(test)]
@@ -2351,7 +2790,7 @@ pub(crate) fn check_custom_theme_accent() {
         .and_downcast::<adw::StatusPage>()
         .expect("conversation stack has an empty StatusPage");
     assert_eq!(empty.title(), "No Conversation Selected");
-    if crate::packaging::BUILT_FOR == crate::packaging::Packaging::Norvi {
+    if BUILT_FOR == Packaging::Norvi {
         assert!(
             empty.icon_name().is_none(),
             "Norvi empty conversation pane omits the old icon, got {:?}",
@@ -2374,9 +2813,23 @@ fn may_redraw_after_crash(last: Option<std::time::Instant>, now: std::time::Inst
     last.is_none_or(|last| now.saturating_duration_since(last) >= CRASH_REDRAW_GAP)
 }
 
+/// Which way a menu opened at `x` grows: rightwards from a point in the
+/// left half of a view `width` wide, leftwards from one in the right half,
+/// so it stays inside a narrow window instead of running past its edge.
+fn opens_towards(x: i32, width: i32) -> gtk::Align {
+    if x > width / 2 {
+        gtk::Align::End
+    } else {
+        gtk::Align::Start
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{CRASH_REDRAW_GAP, may_redraw_after_crash, script_id};
+    use super::{
+        CRASH_REDRAW_GAP, may_redraw_after_crash, opens_towards, parse_link_uri, parse_menu_uri,
+        script_id,
+    };
 
     #[test]
     fn a_page_that_crashes_again_at_once_is_not_drawn_again() {
@@ -2387,6 +2840,41 @@ mod tests {
             Some(first),
             first + CRASH_REDRAW_GAP
         ));
+    }
+
+    #[test]
+    fn menu_and_link_uris_decode_imap_pop3_and_microsoft_ids() {
+        for id in [
+            "INBOX/1001/42",
+            "Work/Clients/1007/1",
+            "Šablony/1008/1",
+            "pop3/uidl-1/0",
+            "AAMkAGI2==",
+        ] {
+            let encoded = gtk::glib::Uri::escape_string(id, None, false);
+            assert_eq!(
+                parse_menu_uri(&format!("{encoded}/10/20/1")),
+                Some((id.to_string(), 10.0, 20.0))
+            );
+            assert_eq!(
+                parse_link_uri(&format!("{encoded}/10/20/2/https%3A%2F%2Fexample.com")),
+                Some((
+                    id.to_string(),
+                    "https://example.com".to_string(),
+                    10.0,
+                    20.0
+                ))
+            );
+        }
+        assert!(parse_menu_uri("%FF/10/20/1").is_none());
+        assert!(parse_link_uri("new/10/20/1/%FF").is_none());
+    }
+
+    #[test]
+    fn a_menu_opened_in_the_right_half_grows_leftwards() {
+        assert_eq!(opens_towards(380, 400), gtk::Align::End);
+        assert_eq!(opens_towards(40, 400), gtk::Align::Start);
+        assert_eq!(opens_towards(200, 400), gtk::Align::Start);
     }
 
     #[test]

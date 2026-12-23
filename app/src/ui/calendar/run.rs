@@ -42,9 +42,10 @@ use mailrs_sync::{Permitted, Waiting};
 use super::block::{EventKey, key_of};
 use super::next::{self, NextUp};
 use super::range::{self, Range, ViewKind};
-use super::{layout, scope, time_grid};
-pub use crate::wanted::Answer;
-use crate::wanted::{Screen, Wanted};
+use super::{scope, time_grid};
+use mailrs_client::calendar_layout as layout;
+pub use mailrs_client::wanted::Answer;
+use mailrs_client::wanted::{Screen, Wanted};
 
 #[cfg(test)]
 mod change_tests;
@@ -402,6 +403,8 @@ pub struct CalendarRun {
     /// event and the occurrence's own start, since every occurrence of an
     /// unsplit series shares one key.
     pending: RefCell<Option<(EventKey, EpochMillis)>>,
+    /// The next move of the range is the one that goes to `pending`.
+    going_to_open: Cell<bool>,
     /// The range each grid page was last scrolled for, so a refill of the
     /// same range leaves the scroll where the person put it.
     scrolled: RefCell<HashMap<PageId, Range>>,
@@ -432,6 +435,7 @@ impl CalendarRun {
             effects,
             ledger: Ledger::default(),
             pending: RefCell::new(None),
+            going_to_open: Cell::new(false),
             scrolled: RefCell::new(HashMap::new()),
             list: ListSpan {
                 first: Cell::new(today),
@@ -491,6 +495,7 @@ impl CalendarRun {
     /// Opens `key`'s occurrence at `start` once its page draws, for a
     /// search result the view moves to.
     pub fn open_once_drawn(&self, key: EventKey, start: EpochMillis) {
+        self.going_to_open.set(true);
         self.pending.replace(Some((key, start)));
     }
 
@@ -667,6 +672,11 @@ impl CalendarRun {
     /// the list, the mini month, and the older events the range needs.
     /// An open still reading its event gives way to the move.
     pub fn range_moved(self: &Rc<Self>) {
+        // An open the pages never drew belongs to the range it was asked
+        // in, unless this is the move that goes to it.
+        if !self.going_to_open.replace(false) {
+            self.pending.replace(None);
+        }
         self.ledger.start(Place::Open, Shows::Anything);
         self.fill_all();
         self.read_sidebar(false);
@@ -694,6 +704,7 @@ impl CalendarRun {
         let day = date_of(start, event.all_day);
         wanted.on_screen(|e| {
             self.pending.replace(Some((key, start)));
+            self.going_to_open.set(true);
             e.go_to(day);
         });
     }
@@ -1026,8 +1037,14 @@ impl CalendarRun {
             this.list.later.set(false);
             match found {
                 Ok(found) => {
+                    let empty = found.is_empty();
                     wanted.on_screen(|e| e.append_list(found, first, last));
                     this.list.last.set(Some(last));
+                    // An empty read adds no rows, so nothing scrolls and
+                    // nothing asks for the next one: read it now.
+                    if empty {
+                        this.load_later();
+                    }
                 }
                 Err(err) => tracing::warn!(%err, "could not read the calendar"),
             }
@@ -1226,7 +1243,7 @@ impl NextCard {
 
 /// The local midnight after `now`.
 fn local_midnight_after(now: EpochMillis) -> Option<EpochMillis> {
-    crate::format::local(now)
+    mailrs_client::format::local(now)
         .and_then(|today| today.date_naive().succ_opt())
         .and_then(|day| day.and_hms_opt(0, 0, 0))
         .and_then(|midnight| midnight.and_local_timezone(chrono::Local).earliest())

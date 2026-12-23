@@ -45,6 +45,7 @@ async fn recipient_lookup_can_copy_an_address_from_older_mail() {
         Default::default(),
     );
     let account = Account {
+        mail_off: false,
         id: h.account_id,
         email: "me@outlook.com".into(),
         state: AccountState::Ok,
@@ -134,6 +135,7 @@ async fn cached_and_older_search_results_open_without_duplicate_rows() {
         h.db.clone(),
     );
     let scope = Scope::of_mail_accounts(&[Account {
+        mail_off: false,
         id: h.account_id,
         email: "me@outlook.com".into(),
         state: AccountState::Ok,
@@ -199,6 +201,7 @@ async fn search_pages_show_each_match_once_in_both_views() {
     h.bootstrap_all().await;
     h.fake.with(|s| s.search_rest_ids = true);
     let scope = Scope::of_mail_accounts(&[Account {
+        mail_off: false,
         id: h.account_id,
         email: "me@outlook.com".into(),
         state: AccountState::Ok,
@@ -353,8 +356,9 @@ async fn a_finished_backlog_rests_until_there_is_more() {
     assert!(h.fake.with(|s| s.text_fetches.len()) > asked);
 }
 
-/// A message Graph refuses on its own keeps its preview, and neither
-/// holds up the other messages of its page nor is asked for again.
+/// A message Graph refuses on its own, or holds back in quarantine, keeps
+/// its preview, and neither holds up the other messages of its page nor is
+/// asked for again.
 #[tokio::test]
 async fn one_refused_message_does_not_hold_up_the_rest() {
     let h = outlook().await;
@@ -382,8 +386,19 @@ async fn one_refused_message_does_not_hold_up_the_rest() {
             ..FakeMail::default()
         },
     );
-    h.fake.with(|s| s.refused_texts.insert(refused.clone(), 400));
+    let held_back = h.fake.deliver(
+        &inbox,
+        FakeMail {
+            subject: "Held back",
+            text: long("Haena"),
+            at: now_millis() - 3 * DAY,
+            ..FakeMail::default()
+        },
+    );
+    h.fake
+        .with(|s| s.refused_texts.insert(refused.clone(), 400));
     h.bootstrap_all().await;
+    h.fake.forbid(&held_back);
     let account = h.account_id;
     let find = |word: &'static str| {
         let db = h.db.clone();
@@ -404,6 +419,7 @@ async fn one_refused_message_does_not_hold_up_the_rest() {
     }
     assert_eq!(find("poipu").await, [fine]);
     assert!(find("kapaa").await.is_empty());
+    assert!(find("haena").await.is_empty());
     let asked = h.fake.with(|s| s.text_fetches.len());
     assert!(!h.sync.recent_words_step().await.unwrap());
     assert_eq!(h.fake.with(|s| s.text_fetches.len()), asked);
@@ -428,7 +444,8 @@ async fn a_server_error_leaves_the_text_to_be_read_later() {
         },
     );
     h.bootstrap_all().await;
-    h.fake.with(|s| s.refused_texts.insert(message.clone(), 503));
+    h.fake
+        .with(|s| s.refused_texts.insert(message.clone(), 503));
     assert!(h.sync.recent_words_step().await.is_err());
     h.fake.with(|s| s.refused_texts.clear());
     while h.sync.recent_words_step().await.unwrap() {}
@@ -471,14 +488,16 @@ async fn older_mail_joins_the_search_index_and_a_search_finds_it() {
     h.bootstrap_all().await;
     assert!(!h.stored(&old).await);
     while h.sync.older_mail_step().await.unwrap() {}
-    assert!(!h.sync.older_mail_step().await.unwrap(), "read to the end once");
+    assert!(
+        !h.sync.older_mail_step().await.unwrap(),
+        "read to the end once"
+    );
     let account = h.account_id;
     let terms = mailrs_store::search::terms("hanauma");
-    let hits = h
-        .db
-        .read(move |c| mailrs_store::search::lexical(c, account, &terms, None, 10))
-        .await
-        .unwrap();
+    let hits =
+        h.db.read(move |c| mailrs_store::search::lexical(c, account, &terms, None, 10))
+            .await
+            .unwrap();
     let ids: Vec<&str> = hits.iter().map(|hit| hit.message_id.as_str()).collect();
     assert_eq!(ids, [old.as_str()], "the Trash's {binned} stays out");
     assert!(!hits[0].stored);
@@ -491,6 +510,7 @@ async fn older_mail_joins_the_search_index_and_a_search_finds_it() {
         h.db.clone(),
     );
     let scope = Scope::of_mail_accounts(&[Account {
+        mail_off: false,
         id: h.account_id,
         email: "me@outlook.com".into(),
         state: AccountState::Ok,

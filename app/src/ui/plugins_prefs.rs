@@ -9,10 +9,10 @@ use gtk::{gio, glib};
 use mailrs_domain::translate::{fill, fill_plural, gettext};
 
 use crate::app::App;
-use crate::plugins::{
+use mailrs_client::plugins::{
     PluginKind, PluginMeta, PluginSettingKind, PluginSettingSpec, external,
 };
-use crate::settings::{Change, PluginConfig};
+use mailrs_client::settings::{Change, PluginConfig};
 
 pub fn page(app: &Rc<App>, toasts: &adw::ToastOverlay) -> adw::PreferencesPage {
     let page = adw::PreferencesPage::builder()
@@ -417,8 +417,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::subtitle;
-    use crate::plugins::{PluginKind, PluginMeta};
-    use crate::settings::PluginConfig;
+    use mailrs_client::plugins::{PluginKind, PluginMeta};
+    use mailrs_client::settings::PluginConfig;
 
     /// A plugin that was on, then updated to ask for the internet, is off
     /// until the person agrees; its row says why.

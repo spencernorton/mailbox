@@ -1,10 +1,10 @@
 //! Model selection and tool sources for the current assistant pane.
 
 use super::AssistantPane;
-use crate::settings::{AiChange, AiProvider, Change, Choice, Feature, Use};
 use adw::prelude::*;
 use futures::FutureExt;
 use gtk::glib;
+use mailrs_client::settings::{AiChange, AiProvider, Change, Choice, Feature, Use};
 use mailrs_domain::translate::gettext;
 use std::rc::Rc;
 use std::time::Instant;
@@ -22,6 +22,9 @@ pub(super) fn icon_button(icon: &str, label: &str) -> gtk::Button {
 pub(super) fn model_label(provider: AiProvider, model: &str) -> String {
     if provider == AiProvider::ClaudeCode && model.is_empty() {
         return "Claude".to_string();
+    }
+    if model.is_empty() && provider != AiProvider::Off {
+        return provider.label();
     }
     let slug = model
         .strip_prefix("claude-")
@@ -248,7 +251,7 @@ fn models(
                 model: "list".into(),
             },
         );
-        let config = crate::assistant::model_for(&configured, Feature::Assistant);
+        let config = mailrs_client::assistant::model_for(&configured, Feature::Assistant);
         let core = Rc::clone(&pane.core);
         let found = match config {
             Ok(config) => {
@@ -290,6 +293,17 @@ fn models(
                         catalog.models.insert(
                             0,
                             mailrs_ai::Model::named("", gettext("Claude Code's own default")),
+                        );
+                    } else if matches!(provider, AiProvider::Grok | AiProvider::Copilot) {
+                        catalog.models.insert(
+                            0,
+                            mailrs_ai::Model::named(
+                                "",
+                                mailrs_domain::translate::fill(
+                                    &gettext("{tool}'s own default"),
+                                    &[("tool", &provider.label())],
+                                ),
+                            ),
                         );
                     }
                     for model in catalog.models {

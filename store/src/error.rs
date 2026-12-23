@@ -17,9 +17,11 @@ pub enum StoreError {
     SafetyCopy(String),
     /// The store file is empty but a copy taken before a migration lies
     /// beside it, so the empty file is not a new store.
-    #[error("the mail store is empty, but {} lies beside it and may hold the mail; move the empty store away to open that copy", .copy.display())]
+    #[error("the mail store is empty, but {} lies beside it and may hold the mail; to use that copy, give it the empty store's name, and to start afresh, move it elsewhere", .copy.display())]
     EmptyBesideCopy { copy: PathBuf },
-    /// A migration failed and the store is as it was before.
+    /// A migration failed. The store is as it was before, or, where another
+    /// program has it open, holds the steps that went through, and the next
+    /// opening goes on from there.
     #[error("could not update the mail store to version {version}; a copy from before is at {}: {reason}", .kept.display())]
     Migration {
         version: usize,

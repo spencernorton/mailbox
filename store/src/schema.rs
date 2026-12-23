@@ -4,8 +4,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use rusqlite::Connection;
 use rusqlite::functions::FunctionFlags;
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::{Result, StoreError};
 
@@ -1295,6 +1295,330 @@ END;
     r#"
 CREATE VIRTUAL TABLE search_words USING fts5vocab(search_text, row);
 "#,
+    // From here on the steps are Penguin Mail's again, its 70 to 87 as 74 to
+    // 91. A store may have had them under those numbers, so `missing` asks
+    // the store itself; a step added here needs its line in `LEAVES`.
+    "ALTER TABLE contacts ADD COLUMN details TEXT NOT NULL DEFAULT '{}';",
+    // Old cursors describe the smaller set of contact fields. Keep the
+    // cached cards until a complete read of the expanded fields succeeds.
+    "UPDATE contact_books SET sync_token = NULL, synced_at = 0;",
+    // Two contacts in different accounts that the person said are one
+    // human. Neither contact changes; All contacts shows them as one row.
+    // `shown_a` says whose name the row uses. No foreign key to `contacts`:
+    // a refresh replaces those rows, and a link must outlive that.
+    r#"
+CREATE TABLE IF NOT EXISTS contact_links (
+    account_a  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    resource_a TEXT NOT NULL,
+    account_b  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    resource_b TEXT NOT NULL,
+    shown_a    INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (account_a, resource_a, account_b, resource_b)
+);
+"#,
+    // Groups a server cannot keep, held on this computer beside the
+    // contact. Google's CardDAV drops CATEGORIES, so its contacts' groups
+    // live here. No foreign key to `contacts`, for the reason of the links.
+    r#"
+CREATE TABLE IF NOT EXISTS contact_local_groups (
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    resource   TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    PRIMARY KEY (account_id, resource, name)
+);
+"#,
+    // What mail says about a stay, a trip, an order, a bill or an account,
+    // read on this computer. One row per booking, keyed by its kind, the
+    // sender's domain and the sender's reference, so a later mail changes
+    // the one row. The body is the whole booking as JSON and nothing queries
+    // inside it; `brief` is the small part a list row reads. `booking_events`
+    // and `leg_status` wait for the calendar link and the flight status.
+    r#"
+CREATE TABLE IF NOT EXISTS bookings (
+    id           INTEGER PRIMARY KEY,
+    account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    kind         TEXT NOT NULL,
+    sender       TEXT NOT NULL,
+    reference    TEXT NOT NULL,
+    state        TEXT NOT NULL,
+    source       TEXT NOT NULL,
+    verified     INTEGER NOT NULL,
+    body         TEXT NOT NULL,
+    before       TEXT,
+    brief        TEXT NOT NULL,
+    starts_at    INTEGER,
+    ends_at      INTEGER,
+    version_at   INTEGER NOT NULL,
+    cancelled_at INTEGER,
+    hidden       INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (account_id, kind, sender, reference)
+);
+CREATE TABLE IF NOT EXISTS booking_messages (
+    account_id INTEGER NOT NULL,
+    message_id TEXT NOT NULL,
+    booking_id INTEGER NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+    position   INTEGER NOT NULL,
+    PRIMARY KEY (account_id, message_id, booking_id)
+);
+CREATE INDEX IF NOT EXISTS booking_messages_by_booking ON booking_messages(booking_id);
+CREATE TABLE IF NOT EXISTS booking_events (
+    booking_id INTEGER NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+    part       TEXT NOT NULL,
+    account_id INTEGER NOT NULL,
+    calendar   TEXT NOT NULL,
+    uid        TEXT NOT NULL,
+    PRIMARY KEY (booking_id, part)
+);
+CREATE TABLE IF NOT EXISTS booking_reads (
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    message_id TEXT NOT NULL,
+    outcome    TEXT NOT NULL,
+    tries      INTEGER NOT NULL DEFAULT 0,
+    read_at    INTEGER NOT NULL,
+    PRIMARY KEY (account_id, message_id)
+);
+CREATE TABLE IF NOT EXISTS leg_status (
+    booking_id INTEGER NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+    leg        TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    status     TEXT NOT NULL,
+    checked_at INTEGER NOT NULL,
+    calls      INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (booking_id, leg, source)
+);
+"#,
+    // The wrapper a message arrived in, and what its receiving server's
+    // headers said about its transport and sender (`domain::security`, two
+    // bits a check), kept on the message so the list can mark it, and so
+    // they outlive the cached body they were read from. Only a body read
+    // gives the second, so older messages have none until opened.
+    r#"
+ALTER TABLE messages ADD COLUMN protection TEXT;
+ALTER TABLE messages ADD COLUMN security INTEGER;
+UPDATE messages SET protection = b.protection FROM bodies b
+    WHERE b.account_id = messages.account_id AND b.message_id = messages.id
+      AND b.protection IS NOT NULL;
+"#,
+    // The version of a booking its calendar events were last filed from,
+    // so a card knows when a later mail makes Update Calendar the answer,
+    // and where each event sits in the calendar's copy. Outlook reads an
+    // event back under its own UID, so the card finds it by id, and keeps
+    // the UID only to file the event again.
+    r#"
+ALTER TABLE booking_events ADD COLUMN synced_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE booking_events ADD COLUMN event_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE booking_events ADD COLUMN event_start INTEGER NOT NULL DEFAULT 0;
+"#,
+    // Server certificates the person accepted, one row per account, host
+    // and port: the SHA-256 of the exact certificate, as 64 hex digits.
+    // Not secrets, so they live beside the account and go with it.
+    r#"
+CREATE TABLE account_certificates (
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    host       TEXT NOT NULL,
+    port       INTEGER NOT NULL,
+    sha256     TEXT NOT NULL,
+    PRIMARY KEY (account_id, host, port)
+);
+"#,
+    // An Exchange account's EWS address and the user name the server took at
+    // the last sign-in. The password lives in the keyring and never here.
+    r#"
+CREATE TABLE ews_accounts (
+    account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+    url        TEXT NOT NULL,
+    user_name  TEXT NOT NULL
+);
+"#,
+    "ALTER TABLE calendars ADD COLUMN supports_teams INTEGER NOT NULL DEFAULT 0;",
+    "ALTER TABLE calendars ADD COLUMN supports_meet INTEGER NOT NULL DEFAULT 0;",
+    // The date of the newest message of a thread that sits in a Sent
+    // mailbox, 0 for a thread with none. The Sent list sorts and dates its
+    // threads by it, so a reply from someone else does not move your own
+    // mail down the list.
+    r#"
+ALTER TABLE threads ADD COLUMN sent_at INTEGER NOT NULL DEFAULT 0;
+UPDATE threads SET sent_at = COALESCE((
+    SELECT MAX(m.date) FROM messages m
+    JOIN message_mailboxes l ON l.account_id = m.account_id AND l.message_id = m.id
+    JOIN mailboxes b ON b.key = l.mailbox
+    WHERE m.account_id = threads.account_id AND m.thread_id = threads.id AND b.role = 'sent'), 0);
+CREATE INDEX threads_by_sent_order ON threads(sent_at DESC, account_id, id) WHERE sent_at > 0;
+"#,
+    // Calendars subscribed to by link: the link, what the last fetch left
+    // for the next one to send, and why it failed. The calendar and its
+    // events are stored as any calendar's.
+    r#"
+CREATE TABLE feeds (
+    account_id    INTEGER NOT NULL,
+    calendar      TEXT NOT NULL,
+    url           TEXT NOT NULL,
+    named         INTEGER NOT NULL DEFAULT 0,
+    etag          TEXT,
+    last_modified TEXT,
+    fetched_at    INTEGER,
+    interval_secs INTEGER,
+    error         TEXT,
+    PRIMARY KEY (account_id, calendar),
+    FOREIGN KEY (account_id, calendar) REFERENCES calendars(account_id, id) ON DELETE CASCADE
+);
+"#,
+    // Two accounts may share an address when at most one of them has mail:
+    // a Google account added for its calendar and contacts beside an IMAP
+    // account at the same address. `email` stops being UNIQUE for that, which
+    // SQLite can only do by rebuilding the table, so this one runs with
+    // foreign keys off (see `migrate`) and checks them before it commits.
+    // A partial unique index keeps one mail account per address, and
+    // the same index refuses a later switch of `mail_off` to 0 that
+    // would make two. The three choices name another account and clear
+    // when it goes: where an accepted invitation is saved (account and
+    // calendar) and which account's contacts a message's new recipients
+    // are saved to. NULL means the account's own.
+    r#"-- foreign keys off
+CREATE TABLE accounts_new (
+    id              INTEGER PRIMARY KEY,
+    email           TEXT NOT NULL,
+    state           TEXT NOT NULL DEFAULT 'bootstrapping',
+    backfill_cursor TEXT,
+    backfill_done   INTEGER NOT NULL DEFAULT 0,
+    sync_gen        INTEGER NOT NULL DEFAULT 1,
+    added_at        INTEGER NOT NULL,
+    checked_at      INTEGER,
+    oauth_client    TEXT NOT NULL DEFAULT 'built_in',
+    provider        TEXT NOT NULL DEFAULT 'gmail',
+    sync_state      TEXT,
+    provider_name   TEXT,
+    granted_scopes  TEXT,
+    asked_scopes    TEXT,
+    rules_ran_until INTEGER,
+    pop3_remove     TEXT NOT NULL DEFAULT 'never'
+        CHECK (pop3_remove IN ('never', 'downloaded', 'days')),
+    pop3_remove_days INTEGER
+        CHECK (pop3_remove_days IS NULL OR pop3_remove_days > 0),
+    pop3_first_check_done INTEGER NOT NULL DEFAULT 0
+        CHECK (pop3_first_check_done IN (0, 1)),
+    window_days     INTEGER,
+    backfill_extends INTEGER NOT NULL DEFAULT 0,
+    mail_route      TEXT NOT NULL DEFAULT 'gmail_api',
+    goa_id          TEXT,
+    microsoft_session TEXT,
+    all_folders     INTEGER NOT NULL DEFAULT 0,
+    mail_off        INTEGER NOT NULL DEFAULT 0 CHECK (mail_off IN (0, 1)),
+    invitation_calendar_account INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+    invitation_calendar TEXT,
+    contacts_account INTEGER REFERENCES accounts(id) ON DELETE SET NULL
+);
+INSERT INTO accounts_new (id, email, state, backfill_cursor, backfill_done, sync_gen, added_at,
+    checked_at, oauth_client, provider, sync_state, provider_name, granted_scopes, asked_scopes,
+    rules_ran_until, pop3_remove, pop3_remove_days, pop3_first_check_done, window_days,
+    backfill_extends, mail_route, goa_id, microsoft_session, all_folders)
+SELECT id, email, state, backfill_cursor, backfill_done, sync_gen, added_at,
+    checked_at, oauth_client, provider, sync_state, provider_name, granted_scopes, asked_scopes,
+    rules_ran_until, pop3_remove, pop3_remove_days, pop3_first_check_done, window_days,
+    backfill_extends, mail_route, goa_id, microsoft_session, all_folders
+FROM accounts;
+DROP TABLE accounts;
+ALTER TABLE accounts_new RENAME TO accounts;
+CREATE UNIQUE INDEX accounts_mail_address ON accounts(email) WHERE mail_off = 0;
+CREATE INDEX accounts_by_address ON accounts(email);
+"#,
+    // A message stored when Send is pressed waits out its Undo delay in the
+    // table, so quitting or crashing in that time leaves it for the next
+    // start to send. While this is set, no list or count shows the row.
+    r#"
+ALTER TABLE outbox ADD COLUMN undoing INTEGER NOT NULL DEFAULT 0;
+"#,
+    // Tasks kept on this computer: lists, tasks and their steps. A task made
+    // from a message keeps the sender, subject and snippet, so it still says
+    // where it came from after the message or its account is gone;
+    // `account_id` is the only part that clears. `due` is an ISO date,
+    // `remind` is HH:MM and `reminded` the date a reminder last went up.
+    // `repeat_from` is the day a repeat started from, so a monthly task on the
+    // 31st comes back on the 31st after a short month. Ids are never reused,
+    // so putting a deleted task back cannot overwrite a newer one.
+    r#"
+CREATE TABLE task_lists (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    name     TEXT NOT NULL,
+    color    TEXT NOT NULL,
+    position INTEGER NOT NULL
+);
+CREATE TABLE tasks (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    list_id       INTEGER NOT NULL REFERENCES task_lists(id) ON DELETE CASCADE,
+    title         TEXT NOT NULL,
+    notes         TEXT NOT NULL DEFAULT '',
+    due           TEXT,
+    remind        TEXT,
+    repeat        TEXT CHECK (repeat IS NULL OR repeat IN ('daily', 'weekly', 'monthly', 'yearly')),
+    done_at       INTEGER,
+    created_at    INTEGER NOT NULL,
+    account_id    INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+    thread_id     TEXT,
+    message_id    TEXT,
+    from_name     TEXT,
+    from_email    TEXT,
+    subject       TEXT,
+    snippet       TEXT,
+    done_on_reply INTEGER NOT NULL DEFAULT 0,
+    reminded      TEXT,
+    repeat_from   TEXT,
+    sent_at       INTEGER,
+    outgoing      INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX tasks_by_list ON tasks(list_id);
+CREATE INDEX tasks_by_due ON tasks(due) WHERE due IS NOT NULL;
+CREATE INDEX tasks_by_thread ON tasks(account_id, thread_id) WHERE thread_id IS NOT NULL;
+CREATE TABLE task_steps (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id  INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    title    TEXT NOT NULL,
+    done     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX task_steps_by_task ON task_steps(task_id, position);
+"#,
+    // Who organized the event a stored invitation row is about, so a mail
+    // about the same UID from anyone else cannot take the row over.
+    r#"
+ALTER TABLE invitations ADD COLUMN organizer TEXT NOT NULL DEFAULT '';
+"#,
+    // The date of the newest draft of a thread, 0 for one with none, which
+    // the Drafts list sorts by, and of the newest message received, for the
+    // Last Received order. A thread with no mail received keeps the date of
+    // its newest message there. A draft no longer counts as the newest
+    // message of a thread that holds others, so writing a reply does not
+    // move the conversation.
+    r#"
+ALTER TABLE threads ADD COLUMN draft_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE threads ADD COLUMN received_at INTEGER NOT NULL DEFAULT 0;
+UPDATE threads SET draft_at = COALESCE((
+    SELECT MAX(m.date) FROM messages m
+    JOIN message_mailboxes l ON l.account_id = m.account_id AND l.message_id = m.id
+    JOIN mailboxes b ON b.key = l.mailbox
+    WHERE m.account_id = threads.account_id AND m.thread_id = threads.id AND b.role = 'drafts'), 0);
+UPDATE threads SET (last_message_at, snippet, from_display, from_email) = (
+    SELECT m.date, m.snippet, COALESCE(m.from_name, m.from_addr, ''), COALESCE(m.from_addr, '')
+    FROM messages m WHERE m.account_id = threads.account_id AND m.thread_id = threads.id
+    ORDER BY EXISTS (SELECT 1 FROM message_mailboxes l JOIN mailboxes b ON b.key = l.mailbox
+                     WHERE l.account_id = m.account_id AND l.message_id = m.id
+                     AND b.role = 'drafts'), m.date DESC, m.id DESC LIMIT 1)
+WHERE draft_at > 0 AND EXISTS (SELECT 1 FROM messages m
+    WHERE m.account_id = threads.account_id AND m.thread_id = threads.id);
+UPDATE threads SET received_at = COALESCE((
+    SELECT MAX(m.date) FROM messages m
+    WHERE m.account_id = threads.account_id AND m.thread_id = threads.id
+    AND (EXISTS (SELECT 1 FROM message_mailboxes l JOIN mailboxes b ON b.key = l.mailbox
+                 WHERE l.account_id = m.account_id AND l.message_id = m.id AND b.role = 'inbox')
+         OR NOT (EXISTS (SELECT 1 FROM message_mailboxes l JOIN mailboxes b ON b.key = l.mailbox
+                         WHERE l.account_id = m.account_id AND l.message_id = m.id
+                         AND b.role IN ('sent', 'drafts'))
+                 OR COALESCE(lower(m.from_addr) = (SELECT lower(email) FROM accounts
+                                                   WHERE id = m.account_id), 0)))),
+    last_message_at);
+CREATE INDEX threads_by_draft_order ON threads(draft_at DESC, account_id, id) WHERE draft_at > 0;
+CREATE INDEX threads_by_received_order ON threads(received_at DESC, account_id, id);
+"#,
 ];
 
 /// How long the copy taken before a migration stays once the store has
@@ -1306,7 +1630,9 @@ const KEEP_COPY_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// date. Before migrating a store that holds mail it copies it next to
 /// itself, and puts the copy back if the migration fails.
 pub fn open_connection(path: &Path) -> Result<Connection> {
-    open_with(path, MIGRATIONS)
+    let conn = open_with(path, MIGRATIONS)?;
+    repair_dates(&conn)?;
+    Ok(conn)
 }
 
 /// `open_connection` up to the end of `migrations`, so a test can hand it
@@ -1316,14 +1642,19 @@ fn open_with(path: &Path, migrations: &[&str]) -> Result<Connection> {
     // The second waits here until the first has brought it up to date: it
     // would fail on a step already taken, and put its copy back over a
     // store in use. A folder that takes no lock file opens without one.
-    let mut turn = path.as_os_str().to_os_string();
-    turn.push(".opening");
-    let _turn = std::fs::File::create(turn).and_then(|file| file.lock().map(|()| file));
+    let _turn =
+        std::fs::File::create(beside(path, ".opening")).and_then(|file| file.lock().map(|()| file));
+    // A copy ready to go back means the app stopped while putting it back,
+    // and the store may already lack its log.
+    if beside(path, READY).exists() {
+        finish_restore(path).map_err(|err| StoreError::SafetyCopy(err.to_string()))?;
+    }
     let mut conn = Connection::open(path)?;
     configure(&conn)?;
     conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))?;
     let current = usize::try_from(schema_version(&conn)?).unwrap_or(0);
-    if current == 0 || (current >= migrations.len() && !lacks_own_tables(&conn)?) {
+    let lacked = lacks_own_tables(&conn)?;
+    if current == 0 || (!lacked && missing(&conn, migrations.len())?.is_empty()) {
         // A store file cut to nothing by a power cut while a copy was put
         // back reads as version 0. The copy beside it is the mail.
         if current == 0
@@ -1337,16 +1668,35 @@ fn open_with(path: &Path, migrations: &[&str]) -> Result<Connection> {
         forget_old_copies(path, SystemTime::now());
     } else {
         let copy = copy_path(path, migrations.len());
-        safety_copy(&conn, &copy)?;
+        // An update that was cut off goes on from where it stopped. The copy
+        // from before it began stays: for Penguin Mail it is the way back.
+        let going_on = holds_less(&copy, &conn, migrations.len());
+        if !going_on {
+            safety_copy(&conn, &copy)?;
+        }
+        // A step that fills a column for every thread takes seconds in a
+        // large store the planner knows, and minutes in one it does not.
+        analyze(&conn)?;
         if let Err(err) = migrate(&mut conn, migrations) {
+            // A store from Penguin Mail that still lacks Mailbox's own tables
+            // is as it was, since they come first and in one transaction.
+            // Penguin Mail may have it open, and would go on saving mail in
+            // the file replaced.
+            let untouched = lacked && lacks_own_tables(&conn).unwrap_or(false);
+            // An app that has the store open would go on saving in the file
+            // replaced. Every step is there whole or not at all, so the next
+            // start can go on from here. SQLite leaves WAL only when nobody
+            // else is connected.
+            let alone = conn
+                .pragma_update_and_check(None, "journal_mode", "DELETE", |row| {
+                    row.get::<_, String>(0)
+                })
+                .is_ok_and(|mode| mode == "delete");
             drop(conn);
-            // A store that lacked only Mailbox's own tables is still as it
-            // was, since they come in one transaction. Penguin Mail may have
-            // it open, and would go on saving mail in the file replaced.
-            let put_back = if current < migrations.len() {
-                restore(path, &copy)
-            } else {
+            let put_back = if untouched || going_on || !alone {
                 Ok(())
+            } else {
+                restore(path, &copy)
             };
             let reason = match put_back {
                 Ok(()) => err.to_string(),
@@ -1359,12 +1709,82 @@ fn open_with(path: &Path, migrations: &[&str]) -> Result<Connection> {
             });
         }
     }
-    // 0x10000 looks at every table rather than the ones this connection
-    // has queried, which on opening is none; 0x02 analyzes the ones whose
-    // statistics are missing or stale. SQLite caps each analysis, so this
-    // costs milliseconds and does nothing once the statistics are current.
-    conn.execute_batch("PRAGMA optimize=0x10002")?;
+    analyze(&conn)?;
     Ok(conn)
+}
+
+/// Brings the planner's statistics up to date. 0x10000 looks at every table
+/// rather than the ones this connection has queried, which on opening is
+/// none; 0x02 analyzes the ones whose statistics are missing or stale.
+/// SQLite caps each analysis, so this costs milliseconds and does nothing
+/// once the statistics are current.
+fn analyze(conn: &Connection) -> Result<()> {
+    conn.execute_batch("PRAGMA optimize=0x10002")?;
+    Ok(())
+}
+
+/// The conversations an older version wrote: it knows nothing of the three
+/// dates, so it leaves them at 0 or older than the newest message. SQLite
+/// keeps an index right whichever version writes, and this version keeps
+/// the dates itself, so the index stays all but empty and an opening with
+/// nothing to repair reads a page or two. Made at every opening rather than
+/// in a step, so Mailbox's steps stay in line with Penguin Mail's.
+const BEHIND: &str = "CREATE INDEX IF NOT EXISTS threads_behind ON threads(account_id, id) \
+     WHERE received_at = 0 OR last_message_at > max(sent_at, draft_at, received_at)";
+
+/// Brings the dates of a thread's row up to date after an older version. A
+/// thread it added carries 0, so the Sent and Drafts lists would never show
+/// it, and one it only added to keeps the dates it had, at the bottom of
+/// the list. The search comes first, so an opening with nothing to repair
+/// takes no write lock.
+fn repair_dates(conn: &Connection) -> Result<()> {
+    conn.execute_batch(BEHIND)?;
+    let mut behind = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT account_id, id, last_message_at, sent_at, draft_at, received_at \
+             FROM threads t INDEXED BY threads_behind \
+             WHERE (received_at = 0 OR last_message_at > max(sent_at, draft_at, received_at)) \
+             AND EXISTS (SELECT 1 FROM messages m WHERE m.account_id = t.account_id \
+                 AND m.thread_id = t.id)",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let (account_id, id): (i64, String) = (row.get(0)?, row.get(1)?);
+            let kept = (row.get(3)?, row.get(4)?, row.get(5)?);
+            // A person's own mail filed outside Sent counts as none of the
+            // three, so its thread stands here for good and needs nothing.
+            if crate::messages::thread_dates(conn, account_id, &id, row.get(2)?)? != kept {
+                behind.push((account_id, id));
+            }
+        }
+    }
+    if behind.is_empty() {
+        return Ok(());
+    }
+    // An older version was here. It may also have added old sent mail or a
+    // draft to a thread whose newest message is another.
+    for (role, column, index) in [
+        ("sent", "sent_at", "threads_by_sent_order"),
+        ("drafts", "draft_at", "threads_by_draft_order"),
+    ] {
+        let undated = conn
+            .prepare(&format!(
+                "SELECT d.account_id, d.thread_id FROM mailboxes b \
+                 CROSS JOIN thread_mailboxes d ON d.mailbox = b.key AND d.listed = 1 \
+                 WHERE b.role = '{role}' \
+                 EXCEPT SELECT account_id, id FROM threads INDEXED BY {index} WHERE {column} > 0"
+            ))?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+        behind.extend(undated);
+    }
+    let tx = conn.unchecked_transaction()?;
+    for (account_id, thread_id) in &behind {
+        crate::messages::refresh_thread(&tx, *account_id, thread_id)?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// Where the copy taken before migrating to `version` goes: beside the
@@ -1375,47 +1795,103 @@ fn copy_path(path: &Path, version: usize) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// A copy taken before a migration that lies beside the store, if any.
+/// The version a copy was taken before, by its name; `None` for any other
+/// file, such as a copy a person named.
+fn copied_before(path: &Path, name: &std::ffi::OsStr) -> Option<usize> {
+    let store = path.file_name()?.to_str()?;
+    let version = name
+        .to_str()?
+        .strip_prefix(store)?
+        .strip_prefix(".before-")?;
+    version.parse().ok()
+}
+
+/// The newest copy taken before a migration that lies beside the store, if
+/// any.
 fn copy_beside(path: &Path) -> Option<PathBuf> {
-    let (dir, name) = (path.parent()?, path.file_name()?);
-    let prefix = format!("{}.before-", name.to_string_lossy());
-    std::fs::read_dir(dir)
+    std::fs::read_dir(path.parent()?)
         .ok()?
         .flatten()
-        .find(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
-        .map(|entry| entry.path())
+        .filter_map(|entry| Some((copied_before(path, &entry.file_name())?, entry.path())))
+        .max()
+        .map(|(_, copy)| copy)
+}
+
+/// Whether `copy` is whole and lacks steps this store has had, so it is from
+/// before an update that was cut off.
+fn holds_less(copy: &Path, conn: &Connection, end: usize) -> bool {
+    let behind = || -> Result<bool> {
+        let copy = Connection::open_with_flags(copy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(schema_version(&copy)? > 0 && missing(&copy, end)?.len() > missing(conn, end)?.len())
+    };
+    behind().unwrap_or(false)
 }
 
 /// Copies the store into `copy` as one file, write-ahead log included. A
-/// copy an earlier failed attempt left is the same store, since that
-/// attempt put it back, so it is replaced.
+/// copy an earlier failed attempt left is replaced: that attempt put it
+/// back, or could not and left the store and its log whole.
 fn safety_copy(conn: &Connection, copy: &Path) -> Result<()> {
     let target = copy
         .to_str()
         .ok_or_else(|| StoreError::SafetyCopy(format!("{} is not UTF-8", copy.display())))?;
     remove_if_present(copy).map_err(|err| StoreError::SafetyCopy(err.to_string()))?;
-    conn.execute("VACUUM INTO ?1", [target])
-        .map_err(|err| StoreError::SafetyCopy(err.to_string()))?;
+    if let Err(err) = conn.execute("VACUUM INTO ?1", [target]) {
+        // On a full disk the piece written would hold the last space.
+        let _ = remove_if_present(copy);
+        let _ = remove_if_present(&beside(copy, "-journal"));
+        return Err(StoreError::SafetyCopy(err.to_string()));
+    }
     Ok(())
 }
 
-/// Puts `copy` back over the store. The write-ahead log and its index
-/// belong to the store the failed migration left, so they go first.
+/// The name a copy waits under once it is whole and on disk.
+const READY: &str = ".restored";
+
+/// `path` with `suffix` after its whole name.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Puts `copy` back over the store. It is copied beside the store and
+/// synced before anything of the store goes, so a full disk leaves the
+/// store and its log as they were.
 fn restore(path: &Path, copy: &Path) -> io::Result<()> {
-    for suffix in ["-wal", "-shm"] {
-        let mut side = path.as_os_str().to_os_string();
-        side.push(suffix);
-        remove_if_present(Path::new(&side))?;
+    let aside = beside(path, ".restoring");
+    if let Err(err) = whole_copy(copy, &aside) {
+        // On a full disk the piece written would hold the last space.
+        let _ = remove_if_present(&aside);
+        return Err(err);
     }
-    // Copied beside the store and synced first, then renamed over it: a
-    // copy straight over the store empties it before the bytes are on disk.
-    let mut aside = path.as_os_str().to_os_string();
-    aside.push(".restoring");
-    let aside = PathBuf::from(aside);
-    std::fs::copy(copy, &aside)?;
-    std::fs::File::open(&aside)?.sync_all()?;
-    std::fs::rename(&aside, path)?;
-    mark_tally_stale(path).map_err(io::Error::other)
+    std::fs::rename(&aside, beside(path, READY))?;
+    finish_restore(path)
+}
+
+fn whole_copy(copy: &Path, aside: &Path) -> io::Result<()> {
+    // SQLite would roll a journal an earlier try left into this copy.
+    remove_if_present(&beside(aside, "-journal"))?;
+    std::fs::copy(copy, aside)?;
+    // Before the swap, so an app that stops during it loses no mark.
+    mark_tally_stale(aside).map_err(io::Error::other)?;
+    // Windows flushes only a file opened for writing.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(aside)?
+        .sync_all()
+}
+
+/// Swaps the whole copy in for the store. The write-ahead log and its index
+/// belong to the store the failed migration left, so they go first. The
+/// next start does this again if the app stops partway.
+// shortcut: an older version run between the two starts knows nothing of the
+// waiting copy, and what it saved goes when the copy is swapped in; date the
+// copy if people are seen to go back after a failed update.
+fn finish_restore(path: &Path) -> io::Result<()> {
+    for suffix in ["-wal", "-shm"] {
+        remove_if_present(&beside(path, suffix))?;
+    }
+    std::fs::rename(beside(path, READY), path)
 }
 
 /// The copy came from a VACUUM, which may number the messages' rowids
@@ -1442,15 +1918,11 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 /// since. A copy that cannot be read or removed stays, which costs disk
 /// space and nothing else.
 fn forget_old_copies(path: &Path, now: SystemTime) {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return;
-    };
-    let prefix = format!("{}.before-", name.to_string_lossy());
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Some(Ok(entries)) = path.parent().map(std::fs::read_dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+        if copied_before(path, &entry.file_name()).is_none() {
             continue;
         }
         let aged = entry
@@ -1477,7 +1949,20 @@ pub fn open_in_memory() -> Result<Connection> {
     let mut conn = Connection::open_in_memory()?;
     configure(&conn)?;
     migrate(&mut conn, MIGRATIONS)?;
+    conn.execute_batch(BEHIND)?;
     Ok(conn)
+}
+
+/// Whether opening the store at `path` would bring it up to this version
+/// first. A store that is not there yet needs nothing.
+pub fn needs_update(path: &Path) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    Ok(schema_version(&conn)? > 0
+        && (lacks_own_tables(&conn)? || !missing(&conn, MIGRATIONS.len())?.is_empty()))
 }
 
 pub fn schema_version(conn: &Connection) -> Result<i64> {
@@ -1569,6 +2054,75 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     Ok(false)
 }
 
+/// Up to here Mailbox and Penguin Mail count the same steps, so a store's
+/// version says which of them it has had. Past it the version means one
+/// thing in a store of Mailbox's and another in one of Penguin Mail's.
+const COUNTED: usize = 68;
+
+/// What each step past [`COUNTED`] leaves behind: a table, or a column of a
+/// table that was there. A store that holds it has had the step, whatever
+/// number that ran under.
+const LEAVES: [(usize, &str, Option<&str>); 23] = [
+    // Step 72 moves its rows on and drops it; see `missing`.
+    (69, "embeddings", None),
+    (70, "accounts", Some("all_folders")),
+    (71, "plugin_items", None),
+    (72, "search_docs", None),
+    (73, "search_words", None),
+    (74, "contacts", Some("details")),
+    // Leaves nothing of its own; see `missing`.
+    (75, "contacts", Some("details")),
+    (76, "contact_links", None),
+    (77, "contact_local_groups", None),
+    (78, "bookings", None),
+    (79, "messages", Some("security")),
+    (80, "booking_events", Some("event_start")),
+    (81, "account_certificates", None),
+    (82, "ews_accounts", None),
+    (83, "calendars", Some("supports_teams")),
+    (84, "calendars", Some("supports_meet")),
+    (85, "threads", Some("sent_at")),
+    (86, "feeds", None),
+    (87, "accounts", Some("mail_off")),
+    (88, "outbox", Some("undoing")),
+    (89, "tasks", None),
+    (90, "invitations", Some("organizer")),
+    (91, "threads", Some("received_at")),
+];
+
+const _: () = assert!(COUNTED + LEAVES.len() == MIGRATIONS.len());
+
+/// The steps of the first `end` this store has not had, by their place in
+/// [`MIGRATIONS`].
+fn missing(conn: &Connection, end: usize) -> Result<Vec<usize>> {
+    let current = usize::try_from(schema_version(conn)?).unwrap_or(0);
+    let mut steps: Vec<usize> = (current..end.min(COUNTED)).collect();
+    for index in COUNTED..end {
+        let version = index + 1;
+        let had = match LEAVES.iter().find(|(step, ..)| *step == version) {
+            // A step no other history numbers, such as a test's own.
+            None => current >= version,
+            Some((69, table, None)) => has_table(conn, table)? || has_table(conn, "search_docs")?,
+            Some((_, table, None)) => has_table(conn, table)?,
+            // 75 reads the contacts again for the column 74 adds. An app
+            // that stopped between the two left the version at 74.
+            Some((75, table, Some(column))) => current >= 75 && has_column(conn, table, column)?,
+            Some((_, table, Some(column))) => has_column(conn, table, column)?,
+        };
+        if !had {
+            steps.push(index);
+        }
+    }
+    // 75 first: a store Penguin Mail numbered 75 or higher would pass for one
+    // that had it once 74 is there.
+    if let Some(at) = steps.iter().position(|index| *index == 73)
+        && steps.get(at + 1) == Some(&74)
+    {
+        steps.swap(at, at + 1);
+    }
+    Ok(steps)
+}
+
 /// Whether Penguin Mail 1.1 or later upgraded this store. It numbers other
 /// steps 70 and up, so its stores pass for up to date here, but hold none
 /// of Mailbox's own tables.
@@ -1583,13 +2137,20 @@ fn lacks_own_tables(conn: &Connection) -> Result<bool> {
 /// way back but the copy: Penguin Mail lacks the functions the search
 /// index's triggers call, so it can save no new mail in the store after.
 fn add_own_tables(conn: &mut Connection) -> Result<()> {
-    let current = schema_version(conn)?;
     let tx = conn.transaction()?;
-    for version in [69, 71, 72, 73] {
-        tx.execute_batch(MIGRATIONS[version - 1])?;
+    for index in missing(&tx, 73)? {
+        tx.execute_batch(MIGRATIONS[index])?;
     }
-    tx.pragma_update(None, "user_version", current.max(73))?;
+    raise_version(&tx, 73)?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Never lowers it: a store from Penguin Mail may come with a higher one.
+fn raise_version(conn: &Connection, version: usize) -> Result<()> {
+    if schema_version(conn)? < version as i64 {
+        conn.pragma_update(None, "user_version", version as i64)?;
+    }
     Ok(())
 }
 
@@ -1597,24 +2158,58 @@ fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
     if lacks_own_tables(conn)? {
         add_own_tables(conn)?;
     }
-    let current = usize::try_from(schema_version(conn)?).unwrap_or(0);
-    for (index, sql) in migrations.iter().enumerate().skip(current) {
-        let tx = conn.transaction()?;
-        // Norvi shipped `embeddings` at version 69 before upstream shipped
-        // `accounts.all_folders` at version 69. If an upstream v69 database
-        // already has `all_folders`, create `embeddings` instead so both
-        // histories converge cleanly at version 70.
-        if index == 69
-            && sql.contains("ADD COLUMN all_folders")
-            && has_column(&tx, "accounts", "all_folders")?
-        {
-            tx.execute_batch(migrations[68])?;
-        } else {
-            tx.execute_batch(sql)?;
-        }
-        tx.pragma_update(None, "user_version", (index + 1) as i64)?;
-        tx.commit()?;
+    let steps = missing(conn, migrations.len())?;
+    if !steps.is_empty() {
+        // A step may drop a column it reads. The opening makes it again.
+        conn.execute_batch("DROP INDEX IF EXISTS threads_behind")?;
     }
+    for index in steps {
+        let sql = migrations[index];
+        // Rebuilding a table other tables point at needs foreign keys off,
+        // or dropping it would cascade through every row that names it.
+        // The pragma does nothing inside a transaction, so it is set here.
+        let rebuild = sql.starts_with(REBUILD_MARK);
+        if rebuild {
+            conn.pragma_update(None, "foreign_keys", false)?;
+        }
+        let done = run_one(conn, sql, index, rebuild);
+        if rebuild {
+            conn.pragma_update(None, "foreign_keys", true)?;
+        }
+        done?;
+    }
+    raise_version(conn, migrations.len())
+}
+
+/// What a migration that rebuilds a parent table starts with.
+const REBUILD_MARK: &str = "-- foreign keys off";
+
+fn run_one(conn: &mut Connection, sql: &str, index: usize, rebuild: bool) -> Result<()> {
+    let tx = conn.transaction()?;
+    let dangling = |conn: &Connection| {
+        conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get::<_, i64>(0)
+        })
+    };
+    let before = if rebuild { dangling(&tx)? } else { 0 };
+    tx.execute_batch(sql)?;
+    if rebuild && dangling(&tx)? > before {
+        let broken: Option<String> = tx
+            .query_row(
+                "SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(table) = broken {
+            return Err(StoreError::Corrupt {
+                column: "foreign key after a rebuild",
+                value: table,
+            });
+        }
+    }
+    raise_version(&tx, index + 1)?;
+    tx.commit()?;
     Ok(())
 }
 

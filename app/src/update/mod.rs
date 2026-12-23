@@ -36,6 +36,19 @@ pub enum State {
     },
 }
 
+impl State {
+    /// An install is under way or done and waits for the restart.
+    pub fn installing(&self) -> bool {
+        matches!(self, State::Installing(_) | State::Installed(_))
+    }
+}
+
+/// Whether `release` is something to offer this copy: newer than it, with
+/// the files its way of updating needs.
+pub fn worth_offering(release: &Release, running: Version, method: &Method) -> bool {
+    release.version > running && version::pick(release, method).is_some()
+}
+
 /// What keeps an installed update from restarting the app this moment.
 #[derive(Debug, Clone, Copy)]
 pub struct Blockers {
@@ -165,8 +178,8 @@ impl Updater {
         if demo && std::env::var_os("PENGUIN_MAIL_RELEASES_URL").is_none() {
             return None;
         }
-        let exe = crate::exe::path().ok()?;
-        install::method_for(crate::packaging::BUILT_FOR, &exe).map(Updater::new)
+        let exe = mailrs_client::exe::path().ok()?;
+        install::method_for(mailrs_client::packaging::BUILT_FOR, &exe).map(Updater::new)
     }
 
     pub fn new(method: Method) -> Updater {
@@ -198,6 +211,23 @@ impl Updater {
 /// `install`. The daemon's reply arrives on its own thread, as it does for
 /// new mail.
 pub fn announce(version: Version, install: async_channel::Sender<()>) {
+    // Windows sends a toast's clicks to the app's own activator, which
+    // notify-rust's handler never hears, so the app posts this one itself
+    // and its button runs the install-update action.
+    #[cfg(windows)]
+    {
+        drop(install);
+        crate::app::post_action_notice(
+            &fill(
+                &gettext("Penguin Mail {version} is available"),
+                &[("version", &version.to_string())],
+            ),
+            &gettext("Install it now, or later from the tray."),
+            &gettext("Install"),
+            "install-update",
+        );
+    }
+    #[cfg(not(windows))]
     std::thread::spawn(move || {
         let mut notification = notify_rust::Notification::new();
         notification
@@ -211,6 +241,9 @@ pub fn announce(version: Version, install: async_channel::Sender<()>) {
             .action("install", &gettext("Install"));
         #[cfg(target_os = "linux")]
         notification.hint(notify_rust::Hint::DesktopEntry(APP_ID.into()));
+        // Without it Windows files the toast under PowerShell.
+        #[cfg(windows)]
+        notification.app_id(APP_ID);
         match notification.show() {
             Ok(handle) => handle.wait_for_action(|key| {
                 if key == "install" {
@@ -233,6 +266,8 @@ pub fn tell(summary: String) {
             .icon(APP_ID);
         #[cfg(target_os = "linux")]
         notification.hint(notify_rust::Hint::DesktopEntry(APP_ID.into()));
+        #[cfg(windows)]
+        notification.app_id(APP_ID);
         let shown = notification.show();
         if let Err(err) = shown {
             tracing::warn!(error = %err, "could not show a notification");
@@ -259,6 +294,45 @@ mod tests {
 
     fn version(text: &str) -> Version {
         Version::parse(text).unwrap()
+    }
+
+    #[test]
+    fn a_release_without_this_installs_files_is_not_offered() {
+        let release = |assets: &[&str]| Release {
+            version: version("0.2.0"),
+            page: String::new(),
+            assets: assets
+                .iter()
+                .map(|name| version::Asset {
+                    name: (*name).into(),
+                    url: String::new(),
+                    api: None,
+                })
+                .collect(),
+        };
+        let method = Method::Deb;
+        let files = [
+            format!(
+                "penguin-mail_0.2.0_{}.deb",
+                if cfg!(target_arch = "aarch64") {
+                    "arm64"
+                } else {
+                    "amd64"
+                }
+            ),
+            "SHA256SUMS".to_string(),
+        ];
+        let names: Vec<&str> = files.iter().map(String::as_str).collect();
+        assert!(worth_offering(&release(&names), version("0.1.0"), &method));
+        assert!(!worth_offering(&release(&[]), version("0.1.0"), &method));
+        assert!(!worth_offering(&release(&names), version("0.2.0"), &method));
+    }
+
+    #[test]
+    fn an_install_under_way_is_not_taken_for_a_check_to_answer() {
+        assert!(State::Installing(version("0.2.0")).installing());
+        assert!(State::Installed(version("0.2.0")).installing());
+        assert!(!State::Current.installing());
     }
 
     #[test]

@@ -25,7 +25,7 @@ use base64::Engine;
 use gtk::{gdk, glib};
 use tokio::sync::{Mutex, Notify, Semaphore};
 
-use crate::core::Core;
+use mailrs_client::core::Core;
 use crate::recent::Recent;
 use crate::ui::{sender_logo, texture};
 

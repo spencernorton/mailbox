@@ -22,6 +22,10 @@ pub enum BackendError {
     NeedsReauth,
     #[error("network error: {0}")]
     Offline(String),
+    /// The server answered with trouble of its own, such as a 500. It may
+    /// pass, as being offline does, but the server did see the request.
+    #[error("network error: {0}")]
+    ServerFault(String),
     /// Too many calls; the server may say how long to wait. The words do
     /// not name a provider, because Microsoft, IMAP, JMAP, POP3 and CalDAV
     /// report the same kind. `SyncError::for_person` names the account
@@ -32,6 +36,10 @@ pub enum BackendError {
     /// an hour before it asks again.
     #[error("{}", download_limit())]
     DownloadLimit,
+    /// A server showed a certificate the system does not trust, or a
+    /// pinned server showed another one. The person may accept it.
+    #[error("{0}")]
+    Certificate(std::sync::Arc<mailrs_tls::CertIssue>),
     #[error("not found")]
     NotFound,
     /// A draft's send found the message already in Sent, so nothing went
@@ -40,6 +48,17 @@ pub enum BackendError {
     /// [`DraftSent::AlreadySent`](crate::DraftSent).
     #[error("it was already sent")]
     AlreadySent,
+    /// The connection ended after the server had the whole message and
+    /// before it answered. The message may have gone out, and on a server
+    /// that files no sent mail nothing can tell, so only the person sends
+    /// it again.
+    #[error(
+        "{}",
+        gettext(
+            "The connection ended before the server confirmed this message. It may have gone out, so ask before you send it again."
+        )
+    )]
+    Unconfirmed(String),
     /// The server no longer knows the sync state it was handed, and the
     /// caller reads everything again. Only the call that reads changes can
     /// say this, since elsewhere a 404 means a message or a label is gone.
@@ -60,6 +79,10 @@ pub enum BackendError {
     /// The provider has no such service or cannot do this.
     #[error("the server cannot do that")]
     Unsupported,
+    /// A change refused before it reached the server, in the reader's
+    /// language, such as a malformed date.
+    #[error("{0}")]
+    Invalid(String),
     /// The provider has the service switched off for the app, as a Google
     /// Cloud project can for an API. Only turning it on at `enable_url`
     /// helps, so no permission prompt is worth showing.
@@ -82,6 +105,7 @@ impl BackendError {
     pub fn is_transient(&self) -> bool {
         match self {
             BackendError::Offline(_)
+            | BackendError::ServerFault(_)
             | BackendError::RateLimited(_)
             | BackendError::DownloadLimit
             | BackendError::IncompleteBody => true,
@@ -101,6 +125,7 @@ impl From<GmailError> for BackendError {
             GmailError::Network(detail) => BackendError::Offline(detail),
             GmailError::RateLimited { retry_after } => BackendError::RateLimited(retry_after),
             GmailError::NotFound => BackendError::NotFound,
+            GmailError::Invalid(why) => BackendError::Invalid(why),
             GmailError::MissingScope => BackendError::NeedsPermission,
             GmailError::FileMissing(path) => BackendError::FileMissing(path),
             GmailError::ApiDisabled {

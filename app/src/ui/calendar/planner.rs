@@ -13,7 +13,7 @@ use mailrs_domain::EpochMillis;
 use mailrs_domain::calendar::hours::WorkingHours;
 use mailrs_domain::calendar::{BusyKind, BusySpan};
 
-use super::layout;
+use mailrs_client::calendar_layout as layout;
 
 const MINUTE: EpochMillis = 60_000;
 /// Starts lie this far apart.

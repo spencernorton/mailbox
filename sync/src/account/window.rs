@@ -9,6 +9,7 @@ use mailrs_store::{accounts, mailboxes, messages, window};
 
 use super::fetch::store_fetched;
 use super::{AccountSync, window_longer, window_reach};
+use crate::services::AnyMail;
 use crate::{BackendError, MailBackend, RemoteRef, SyncError, Want};
 
 const DAY_MILLIS: i64 = 24 * 60 * 60 * 1000;
@@ -38,12 +39,16 @@ impl AccountSync {
     pub async fn bootstrap(&self) -> Result<(), SyncError> {
         self.set_state(AccountState::Bootstrapping).await?;
         let start = self.mail.state_now().await?;
-        let listed = self.mail.mailboxes().await?;
+        let mut listed = self.mail.mailboxes().await?;
         let account_id = self.account_id;
         let window_days = self.window_days;
+        let colors_here = self.mail.keeps_colors_here();
         let generation = self
             .db
             .write(move |c| {
+                if colors_here {
+                    mailboxes::keep_colors(c, account_id, &mut listed)?;
+                }
                 mailboxes::replace_listed(c, account_id, &listed)?;
                 accounts::set_window_days(c, account_id, window_days)?;
                 accounts::start_generation(c, account_id, start.as_str())
@@ -133,11 +138,15 @@ impl AccountSync {
         }
         self.set_state(AccountState::Bootstrapping).await?;
         let start = self.mail.state_now().await?;
-        let listed = self.mail.mailboxes().await?;
+        let mut listed = self.mail.mailboxes().await?;
         let listed_ids: Vec<String> = listed.iter().map(|m| m.id.clone()).collect();
+        let colors_here = self.mail.keeps_colors_here();
         let generation = self
             .db
             .write(move |c| {
+                if colors_here {
+                    mailboxes::keep_colors(c, account_id, &mut listed)?;
+                }
                 mailboxes::replace_listed(c, account_id, &listed)?;
                 accounts::start_generation(c, account_id, start.as_str())
             })
@@ -246,7 +255,9 @@ impl AccountSync {
         let listed = server.window_ids(self.window_days, None).await?;
         // A label server lists per label even when it keeps refs: its
         // ids do not say which mailbox holds a message.
-        if self.renames() && !self.mail.capabilities().labels {
+        // An Exchange item id says nothing of its folder either.
+        if self.renames() && !self.mail.capabilities().labels && !matches!(server, AnyMail::Ews(_))
+        {
             let members = mailboxes_holding(&listed);
             return Ok((listed, members));
         }
@@ -256,6 +267,16 @@ impl AccountSync {
             members.insert(label.clone(), carrying.into_iter().map(|m| m.id).collect());
         }
         Ok((listed, members))
+    }
+
+    /// Whether window pages remain to load, as `backfill_step` reads it.
+    /// A failed read counts as no.
+    pub(crate) async fn backfilling(&self) -> bool {
+        let account_id = self.account_id;
+        self.db
+            .read(move |c| accounts::sync_cursor(c, account_id))
+            .await
+            .is_ok_and(|cursor| !cursor.backfill_done && cursor.state.is_some())
     }
 
     /// Loads the next window page. Returns true while pages remain.
@@ -314,7 +335,7 @@ impl AccountSync {
     /// asked nothing; a mailbox already followed is asked nothing either,
     /// since the slow poll covers it after its first successful load.
     pub async fn follow_mailbox(&self, mailbox: &str) -> Result<(), SyncError> {
-        if self.mail.capabilities().labels {
+        if !self.mail.follows_mailboxes() {
             return Ok(());
         }
         let Some(following) = self.mail.follow(mailbox).await else {

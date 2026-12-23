@@ -16,7 +16,7 @@ mod fetch;
 mod folders;
 mod outgoing;
 mod rules;
-mod search;
+pub(crate) mod search;
 mod settings;
 mod writes;
 
@@ -37,9 +37,9 @@ pub use api::GraphApi;
 pub(crate) use errors::backend;
 
 use super::{
-    Backfill, OlderMail, Changes, Found, IdentityService, KeywordsPage, MailBackend, MailCapabilities,
-    RawMessage, Refused, Relocated, RemoteRef, SearchQuery, SendAsAddress, SyncState, Unapplied,
-    Want, Withheld,
+    Backfill, Changes, Found, IdentityService, KeywordsPage, MailBackend, MailCapabilities,
+    OlderMail, RawMessage, Refused, Relocated, RemoteRef, SearchQuery, SendAsAddress, SyncState,
+    Unapplied, Want, Withheld,
 };
 use crate::api::{DraftRef, SavedDraft};
 use crate::{BackendError, MailOp};
@@ -125,6 +125,9 @@ pub(super) struct Known {
     pub totals: HashMap<String, u64>,
     /// A folder's id to the unread messages Graph says it holds.
     pub unreads: HashMap<String, u64>,
+    /// Folders whose counts changed between two listings, which the feed
+    /// reads beside the roles: a server rule fills them unseen.
+    pub moved: BTreeSet<String>,
     /// A category's name to its tag id.
     pub tags: BTreeMap<String, String>,
     /// A category's name to Graph's id for it, which a colour change names.
@@ -144,6 +147,8 @@ pub(super) struct Known {
     pub listed: bool,
     pub window_open: bool,
     pub last_slow: Option<Instant>,
+    /// When the folders were last listed, or last asked for in vain.
+    pub last_listed: Option<Instant>,
     /// When top-level folder counts were last probed between slow polls.
     pub last_count_probe: Option<Instant>,
     /// Consecutive Graph throttle responses; widens poll cadence temporarily
@@ -189,6 +194,7 @@ pub struct Microsoft<G> {
     known: Arc<Mutex<Known>>,
     handles: Arc<Mutex<Handles>>,
     refused: Arc<RefusedNow>,
+    created: Arc<super::created::Created>,
 }
 
 // By hand: a derive would ask for `G: Clone`, and the client is shared.
@@ -200,6 +206,7 @@ impl<G> Clone for Microsoft<G> {
             known: Arc::clone(&self.known),
             handles: Arc::clone(&self.handles),
             refused: Arc::clone(&self.refused),
+            created: Arc::clone(&self.created),
         }
     }
 }
@@ -254,6 +261,7 @@ impl<G: GraphApi> Microsoft<G> {
             known: Arc::new(Mutex::new(Known::default())),
             handles: Arc::new(Mutex::new(Handles::default())),
             refused: Arc::new(RefusedNow::default()),
+            created: Arc::default(),
         }
     }
 
@@ -296,12 +304,9 @@ impl<G: GraphApi> Microsoft<G> {
             return None;
         }
         let known = self.known();
-        categories.iter().find_map(|name| {
-            known
-                .category_colors
-                .get(&name.to_lowercase())
-                .cloned()
-        })
+        categories
+            .iter()
+            .find_map(|name| known.category_colors.get(&name.to_lowercase()).cloned())
     }
 
     /// The display name of the first Outlook master category whose preset
@@ -357,6 +362,23 @@ impl<G: GraphApi> Microsoft<G> {
             flag.store(true, Ordering::Relaxed);
             tracing::info!(?service, "the organization refuses this service");
             return crate::BackendError::Unsupported;
+        }
+        backend(err)
+    }
+
+    /// The backend error for a call about one calendar, contact or event.
+    /// A 403 there is that item's refusal (a colleague took a shared
+    /// calendar back), not the organization's switch for the whole
+    /// service, which only the calls that list the service can tell
+    /// ([`Microsoft::service_error`]). Nothing is turned off.
+    pub(super) fn item_error(
+        &self,
+        service: Service,
+        err: mailrs_graph::GraphError,
+    ) -> crate::BackendError {
+        let granted = self.graph.granted().is_none_or(|g| g.has(service.scope()));
+        if matches!(err, mailrs_graph::GraphError::AccessDenied { .. }) && granted {
+            return errors::not_allowed();
         }
         backend(err)
     }

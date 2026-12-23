@@ -66,10 +66,6 @@ impl Run {
         }
     }
 
-    fn running(&self) -> bool {
-        self.state.get() == State::Running
-    }
-
     /// The action ended. Answers the record to undo now when Undo was
     /// pressed while it ran.
     fn finish(&self, recorded: Option<Recorded>) -> Option<Recorded> {
@@ -130,9 +126,11 @@ pub(super) struct InFlight {
     next: Cell<u64>,
     leaving: RefCell<Vec<Held>>,
     shown: RefCell<Option<Shown>>,
-    /// The newest recorded action, which the keyboard's Undo reaches
-    /// while it still runs.
-    newest: RefCell<Option<Rc<Run>>>,
+    /// The actions of the newest recorded press, oldest first, which the
+    /// keyboard's Undo takes back together. Newest is by when the person
+    /// pressed and not by when an action ended, so a slow account that
+    /// finishes last does not come first.
+    newest: RefCell<Vec<Rc<Run>>>,
     /// The press whose actions are starting, while one press starts
     /// several.
     pressing: Cell<Option<u64>>,
@@ -209,16 +207,34 @@ impl InFlight {
             .collect()
     }
 
-    /// An action the window never announced, such as the assistant's, went
-    /// on the undo stack, so the keyboard's Undo reaches the stack's top
-    /// rather than the newest announced action.
-    pub(super) fn recorded_unannounced(&self) {
-        self.newest.replace(None);
+    /// `run` started, in the press under way or in one of its own, which is
+    /// then the newest.
+    fn started(&self, run: &Rc<Run>) {
+        run.press
+            .set(self.pressing.get().unwrap_or_else(|| self.fresh()));
+        let mut newest = self.newest.borrow_mut();
+        newest.retain(|held| held.press == run.press);
+        newest.push(Rc::clone(run));
     }
 
-    /// The newest action, when it still runs.
-    fn newest_running(&self) -> Option<Rc<Run>> {
-        self.newest.borrow().clone().filter(|run| run.running())
+    /// Leaves the keyboard's Undo to the top of the undo stack, after
+    /// something other than the window's own buttons acted or undid.
+    pub(super) fn forget_newest(&self) {
+        self.newest.borrow_mut().clear();
+    }
+
+    /// Something other than the window's own buttons recorded these, such
+    /// as the assistant or a rule run. They are newer than the newest press,
+    /// which only then gives way to the top of the undo stack.
+    pub(super) fn recorded_elsewhere(&self, recorded: &[Recorded]) {
+        if !recorded.is_empty() {
+            self.forget_newest();
+        }
+    }
+
+    /// Presses Undo on each action of the newest press.
+    fn undo_newest(&self) -> Vec<Pressed> {
+        press_undo(&self.newest.borrow())
     }
 
     /// The actions the toast on screen speaks for, with `run` added, when
@@ -262,19 +278,9 @@ fn joins(on_screen: (&MailAction, Option<&str>), incoming: (&MailAction, Option<
     }
 }
 
-/// The actions the keyboard's Undo takes back while a toast is on screen,
-/// given the actions the toast speaks for and the newest action: those of
-/// the newest press, as one drop on a smart folder starts in each account.
-/// A press before it is left for the next Ctrl+Z, even under one toast.
-fn keyboard_undo_runs(runs: &[Rc<Run>], newest: &Rc<Run>) -> Vec<Rc<Run>> {
-    match runs.iter().any(|run| Rc::ptr_eq(run, newest)) {
-        true => runs
-            .iter()
-            .filter(|run| run.press.get() == newest.press.get())
-            .cloned()
-            .collect(),
-        false => vec![Rc::clone(newest)],
-    }
+/// Presses Undo on each action of `runs`, newest first.
+fn press_undo(runs: &[Rc<Run>]) -> Vec<Pressed> {
+    runs.iter().rev().map(|run| run.undo()).collect()
 }
 
 impl MainWindow {
@@ -290,16 +296,21 @@ impl MainWindow {
         message: Option<String>,
     ) -> Rc<Run> {
         let run = Rc::new(Run::new(count));
-        let press = self.in_flight.pressing.get();
-        run.press
-            .set(press.unwrap_or_else(|| self.in_flight.fresh()));
-        self.in_flight.newest.replace(Some(Rc::clone(&run)));
+        self.in_flight.started(&run);
         let runs = self
             .in_flight
             .join(action, message.as_deref(), &run)
             .unwrap_or_else(|| Rc::new(RefCell::new(vec![Rc::clone(&run)])));
         self.show_toast(action.clone(), message, runs);
         run
+    }
+
+    /// Shows `message` with an Undo for an action that has already run, as
+    /// Mark All as Read on a folder does: `recorded` is the one entry the
+    /// whole run went into.
+    pub(super) fn announce_done(self: &Rc<Self>, message: String, recorded: Option<Recorded>) {
+        let action = MailAction::Triage(mailrs_sync::TriageAction::MarkRead);
+        let _ = self.announce(&action, 1, Some(message)).finish(recorded);
     }
 
     /// Puts up the toast for `runs` in place of the one on screen.
@@ -329,7 +340,7 @@ impl MainWindow {
         let (weak, undoing) = (Rc::downgrade(self), Rc::clone(&runs));
         toast.connect_button_clicked(move |_| {
             if let Some(win) = weak.upgrade() {
-                win.undo_runs(&undoing.borrow());
+                win.undo_pressed(press_undo(&undoing.borrow()));
             }
         });
         let weak = Rc::downgrade(self);
@@ -380,43 +391,22 @@ impl MainWindow {
         }
     }
 
-    /// The keyboard's Undo: the newest action while it still runs, which
-    /// waits for it to end, or the top of the undo stack.
+    /// The keyboard's Undo: every action of the newest press, as one drop
+    /// on a smart folder starts in each account, whether or not its toast
+    /// still shows. False once they are undone or recorded nothing, and the
+    /// top of the undo stack answers.
     pub(super) fn undo_newest(self: &Rc<Self>) -> bool {
-        let Some(run) = self.in_flight.newest_running() else {
-            return false;
-        };
-        run.undo();
-        self.say_now(&gettext("Undo will run when this finishes"));
-        true
-    }
-
-    /// The keyboard's Undo while the toast on screen speaks for several
-    /// actions of the newest press: all of them, and the toast goes, so
-    /// the next Ctrl+Z reaches the action before them. False when the
-    /// newest press started one action, or no toast shows it.
-    pub(super) fn undo_shown(self: &Rc<Self>) -> bool {
-        let runs = {
-            let shown = self.in_flight.shown.borrow();
-            let newest = self.in_flight.newest.borrow().clone();
-            match (shown.as_ref(), newest) {
-                (Some(shown), Some(newest)) => keyboard_undo_runs(&shown.runs.borrow(), &newest),
-                _ => Vec::new(),
-            }
-        };
-        // shortcut: once the toast goes (timed out, replaced, or a later press on it taken back), Ctrl+Z goes back to one account per press; group the drop's records in the core undo stack if that matters.
-        if runs.len() < 2 {
-            return false;
+        // shortcut: once a later press or the assistant acted, Ctrl+Z reaches this press on the core undo stack, one account a time; group its records there if that matters.
+        if self.in_flight.newest.borrow().len() > 1 {
+            self.in_flight.take_down();
         }
-        self.in_flight.take_down();
-        self.undo_runs(&runs);
-        true
+        self.undo_pressed(self.in_flight.undo_newest())
     }
 
-    /// The toast's Undo: each action it speaks for, newest first. One
-    /// still running is undone when it ends.
-    fn undo_runs(self: &Rc<Self>, runs: &[Rc<Run>]) {
-        let pressed: Vec<Pressed> = runs.iter().rev().map(|run| run.undo()).collect();
+    /// Carries out what pressing Undo came to for some actions, newest
+    /// first. One still running is undone when it ends. False when none was
+    /// left to undo.
+    fn undo_pressed(self: &Rc<Self>, pressed: Vec<Pressed>) -> bool {
         let now: Vec<Recorded> = pressed
             .iter()
             .filter_map(|p| match p {
@@ -428,7 +418,10 @@ impl MainWindow {
             self.undo_recorded(now);
         } else if pressed.contains(&Pressed::Later) {
             self.say_now(&gettext("Undo will run when this finishes"));
+        } else {
+            return false;
         }
+        true
     }
 
     /// Reverses these actions in order and says how it went: the first
@@ -479,10 +472,11 @@ impl MainWindow {
     }
 }
 
-/// Ctrl+Z in `win` takes back one press while its toast shows: the last
-/// of two moves into one folder, though their toast joined them. An
-/// action recorded with no toast after it, as the assistant's, is newer
-/// than the press on the toast, which Ctrl+Z then leaves.
+/// Ctrl+Z in `win` takes back one press: the last of two moves into one
+/// folder, though their toast joined them, and a drop across accounts
+/// whole, though its toast is gone. An action recorded with no toast after
+/// it, as the assistant's, is newer than the press on the toast, which
+/// Ctrl+Z then leaves.
 #[cfg(test)]
 pub(super) fn check_keyboard_undo(win: &Rc<MainWindow>) {
     use mailrs_sync::TriageAction;
@@ -500,6 +494,13 @@ pub(super) fn check_keyboard_undo(win: &Rc<MainWindow>) {
     // A drop across two accounts, as one press under the toast.
     let moved = || win.announce(&move_to, 1, words());
     let across = || win.in_flight.one_press(|| [moved(), moved()]);
+    let gone = across();
+    win.in_flight.take_down();
+    win.undo();
+    assert!(
+        gone.iter().all(|run| run.undo_wanted.get()),
+        "Ctrl+Z takes a drop back whole once its toast is gone"
+    );
     across();
     let unrecorded = Outcome {
         done: Vec::new(),
@@ -508,7 +509,7 @@ pub(super) fn check_keyboard_undo(win: &Rc<MainWindow>) {
     };
     win.mail_changed(&move_to, &unrecorded);
     assert!(
-        win.undo_shown(),
+        win.undo_newest(),
         "a change kept off the undo stack leaves Ctrl+Z on the drop"
     );
     let dropped = across();
@@ -518,13 +519,13 @@ pub(super) fn check_keyboard_undo(win: &Rc<MainWindow>) {
     };
     win.mail_changed(&move_to, &assistant);
     assert!(
-        !win.undo_shown() && !win.undo_newest(),
+        !win.undo_newest(),
         "Ctrl+Z after the assistant's move goes to the undo stack, not the drop on the toast"
     );
     let read_after = across();
     win.inboxes_read();
     assert!(
-        !win.undo_shown() && !win.undo_newest(),
+        !win.undo_newest(),
         "Ctrl+Z after the tray's Mark All as Read goes to the undo stack"
     );
     assert!(
@@ -657,27 +658,26 @@ mod tests {
 
     /// Ctrl+Z takes back every action of the newest press, such as each
     /// account's share of one drop on a smart folder, and leaves an
-    /// earlier press under the same toast for the next Ctrl+Z.
+    /// earlier press for the next Ctrl+Z.
     #[test]
     fn the_keyboard_takes_back_the_newest_press_whole() {
-        let run = |press| {
+        let in_flight = InFlight::default();
+        let start = |id| {
             let run = Rc::new(Run::new(1));
-            run.press.set(press);
+            in_flight.started(&run);
+            run.finish(Some(Recorded::for_tests(id)));
             run
         };
-        let (earlier, first, newest) = (run(1), run(2), run(2));
-        let runs = [Rc::clone(&earlier), Rc::clone(&first), Rc::clone(&newest)];
+        let now = |id| Pressed::Now(Recorded::for_tests(id));
+        let earlier = start(1);
+        in_flight.one_press(|| [start(2), start(3)]);
+        assert_eq!(in_flight.undo_newest(), [now(3), now(2)]);
+        assert_eq!(in_flight.undo_newest(), [Pressed::Nothing; 2]);
+        assert_eq!(earlier.undo(), now(1), "the press before it was left");
 
-        let taken = keyboard_undo_runs(&runs, &newest);
-        assert_eq!(taken.len(), 2);
-        assert!(Rc::ptr_eq(&taken[0], &first) && Rc::ptr_eq(&taken[1], &newest));
-
-        let elsewhere = run(3);
-        let older = keyboard_undo_runs(&runs, &elsewhere);
-        assert!(
-            older.len() == 1 && Rc::ptr_eq(&older[0], &elsewhere),
-            "a newer action off the toast is the one taken back"
-        );
+        in_flight.one_press(|| [start(4), start(5)]);
+        start(6);
+        assert_eq!(in_flight.undo_newest(), [now(6)], "a newer press alone");
     }
 
     #[test]
@@ -697,16 +697,43 @@ mod tests {
     }
 
     #[test]
-    fn the_keyboard_reaches_the_newest_action_only_while_it_runs() {
+    fn the_keyboard_undoes_the_newest_action_though_an_older_one_ended_last() {
         let in_flight = InFlight::default();
-        let run = Rc::new(Run::new(1));
-        in_flight.newest.replace(Some(Rc::clone(&run)));
-        assert!(in_flight.newest_running().is_some());
-        run.finish(Some(record()));
-        assert!(
-            in_flight.newest_running().is_none(),
+        let (slow, fast) = (Rc::new(Run::new(1)), Rc::new(Run::new(1)));
+        in_flight.started(&slow);
+        in_flight.started(&fast);
+        let newest = mailrs_sync::Recorded::for_tests(2);
+        fast.finish(Some(newest));
+        slow.finish(Some(mailrs_sync::Recorded::for_tests(1)));
+        assert_eq!(in_flight.undo_newest(), [Pressed::Now(newest)]);
+        assert_eq!(
+            in_flight.undo_newest(),
+            [Pressed::Nothing],
             "then the undo stack answers"
         );
+    }
+
+    #[test]
+    fn after_the_assistant_acts_the_keyboard_leaves_an_older_action_alone() {
+        let in_flight = InFlight::default();
+        let run = Rc::new(Run::new(1));
+        run.finish(Some(mailrs_sync::Recorded::for_tests(1)));
+        in_flight.started(&run);
+        in_flight.forget_newest();
+        assert_eq!(in_flight.undo_newest(), []);
+    }
+
+    #[test]
+    fn a_rule_run_leaves_the_keyboard_on_the_newest_press_unless_it_changed_mail() {
+        let in_flight = InFlight::default();
+        let archived = Rc::new(Run::new(1));
+        in_flight.started(&archived);
+        archived.finish(Some(record()));
+        in_flight.recorded_elsewhere(&[]);
+        assert_eq!(in_flight.newest.borrow().len(), 1, "no rule changed mail");
+        in_flight.recorded_elsewhere(&[Recorded::for_tests(8), Recorded::for_tests(9)]);
+        assert_eq!(in_flight.undo_newest(), [], "the undo stack answers");
+        assert_eq!(archived.undo(), Pressed::Now(record()), "and not the press");
     }
 
     #[test]

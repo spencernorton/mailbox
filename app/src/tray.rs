@@ -1,9 +1,11 @@
 //! The StatusNotifierItem shown by Ubuntu's AppIndicator extension.
 
 use crate::APP_ID;
+use gtk::{gdk, glib, prelude::*};
 use mailrs_domain::AccountId;
 use mailrs_domain::translate::{fill, fill_plural, gettext};
 
+#[derive(Clone, Debug, PartialEq)]
 pub enum TrayCommand {
     ReadAll,
     Toggle,
@@ -87,6 +89,8 @@ fn account_lines(accounts: &[AccountUnread]) -> Vec<AccountLine> {
 
 pub struct MailTray {
     pub unread: i64,
+    /// Draw the unread count beside the icon.
+    pub show_count: bool,
     /// Each account's id, address and unread INBOX count.
     pub accounts: Vec<AccountUnread>,
     pub commands: async_channel::Sender<TrayCommand>,
@@ -97,15 +101,34 @@ pub struct MailTray {
     /// Where the installed icons are when the host may not search there;
     /// see `installed_icons`.
     pub icon_theme_path: String,
+    /// The hatted mark at each size while a holiday is on; it takes the
+    /// place of the themed icon, and none leaves the usual ones.
+    pub season: Vec<ksni::Icon>,
 }
 
 /// The icon folder of the install this program runs from, for a host
 /// that does not search it, or nothing. A snap's icons are not on the
-/// host's search path, and without them the host draws a blank.
+/// host's search path, and without them the host draws a blank. A
+/// Flatpak's are exported to the host's theme, and its /app path means
+/// nothing to the host, so it names none.
 pub fn installed_icons() -> String {
-    crate::exe::path()
-        .ok()
-        .and_then(|exe| icons_beside(&exe))
+    mailrs_client::exe::path()
+        .map(|exe| icon_theme_path(mailrs_client::packaging::BUILT_FOR, &exe))
+        .unwrap_or_default()
+}
+
+/// A Flatpak names no folder: `/app/share/icons` does not exist on the
+/// host, and the AppIndicator extension then draws "..." without trying
+/// its own theme. The Flatpak exports every icon named after its app ID,
+/// so the host finds them by name.
+fn icon_theme_path(
+    packaging: mailrs_client::packaging::Packaging,
+    exe: &std::path::Path,
+) -> String {
+    if packaging == mailrs_client::packaging::Packaging::Flatpak {
+        return String::new();
+    }
+    icons_beside(exe)
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
@@ -118,6 +141,92 @@ fn icons_beside(exe: &std::path::Path) -> Option<std::path::PathBuf> {
     icons.join(glyph).is_file().then_some(icons)
 }
 
+/// The tray's unread colour icon at each size, set once by
+/// `load_pixmaps` on the GTK thread. A host that finds no icon by name
+/// draws these; the name stays first for hosts that do.
+static PIXMAPS: std::sync::OnceLock<Vec<ksni::Icon>> = std::sync::OnceLock::new();
+
+#[cfg(not(feature = "packaging-norvi"))]
+const UNREAD: [&[u8]; 5] = [
+    include_bytes!("../data/tray/unread-16.png"),
+    include_bytes!("../data/tray/unread-22.png"),
+    include_bytes!("../data/tray/unread-24.png"),
+    include_bytes!("../data/tray/unread-32.png"),
+    include_bytes!("../data/tray/unread-48.png"),
+];
+/// The NorviTech build sends Mailbox's own icon, never upstream's.
+#[cfg(feature = "packaging-norvi")]
+const UNREAD: [&[u8]; 4] = [
+    include_bytes!("../data/norvi/icons/16x16/apps/com.norvitech.Mailbox.png"),
+    include_bytes!("../data/norvi/icons/24x24/apps/com.norvitech.Mailbox.png"),
+    include_bytes!("../data/norvi/icons/32x32/apps/com.norvitech.Mailbox.png"),
+    include_bytes!("../data/norvi/icons/48x48/apps/com.norvitech.Mailbox.png"),
+];
+
+/// Decodes the bundled PNGs; call on the GTK thread before the tray starts.
+pub fn load_pixmaps() {
+    PIXMAPS.get_or_init(|| pixmaps(&UNREAD));
+}
+
+fn pixmaps(pngs: &[&'static [u8]]) -> Vec<ksni::Icon> {
+    pngs.iter()
+        .filter_map(|png| gdk::Texture::from_bytes(&glib::Bytes::from_static(png)).ok())
+        .map(|texture| pixmap(&texture))
+        .collect()
+}
+
+/// One texture as a pixmap a host can draw.
+pub fn pixmap(texture: &gdk::Texture) -> ksni::Icon {
+    let mut downloader = gdk::TextureDownloader::new(texture);
+    downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
+    let (rgba, stride) = downloader.download_bytes();
+    let (width, height) = (texture.width(), texture.height());
+    ksni::Icon {
+        width,
+        height,
+        data: argb(&rgba, width as usize, height as usize, stride),
+    }
+}
+
+/// The hatted mark with the unread dot on it. The hat sits top right, so
+/// the dot goes bottom right, the orange of the plain unread icon.
+fn with_dot(icon: &ksni::Icon) -> ksni::Icon {
+    let (w, h) = (icon.width as f32, icon.height as f32);
+    let (cx, cy, r) = (w * 0.8, h * 0.8, w * 0.17);
+    let mut data = icon.data.clone();
+    for (i, px) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (
+            (i as i32 % icon.width) as f32 + 0.5,
+            (i as i32 / icon.width) as f32 + 0.5,
+        );
+        // Edge pixels take a share of the dot by how far inside they are.
+        let cover = (r - (x - cx).hypot(y - cy) + 0.5).clamp(0.0, 1.0);
+        if cover == 0.0 {
+            continue;
+        }
+        let under = f32::from(px[0]) / 255.0;
+        let out = cover + under * (1.0 - cover);
+        for (c, dot) in px[1..].iter_mut().zip([235.0, 118.0, 37.0]) {
+            *c = ((dot * cover + f32::from(*c) * under * (1.0 - cover)) / out).round() as u8;
+        }
+        px[0] = (out * 255.0).round() as u8;
+    }
+    ksni::Icon {
+        width: icon.width,
+        height: icon.height,
+        data,
+    }
+}
+
+/// Straight RGBA rows (`stride` bytes apart) as the `[a, r, g, b]`
+/// bytes a StatusNotifierItem pixmap carries.
+fn argb(rgba: &[u8], width: usize, height: usize, stride: usize) -> Vec<u8> {
+    (0..height)
+        .flat_map(|y| rgba[y * stride..y * stride + width * 4].as_chunks::<4>().0)
+        .flat_map(|p| [p[3], p[0], p[1], p[2]])
+        .collect()
+}
+
 /// The text beside the icon for `unread`: the count, held to four
 /// characters, and nothing when nothing is unread.
 fn label(unread: i64) -> String {
@@ -128,6 +237,31 @@ fn label(unread: i64) -> String {
     }
 }
 
+/// One row of the tray menu, drawn from the same state on every shell.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MenuRow {
+    /// A row that sends `command` when chosen.
+    Item {
+        label: String,
+        enabled: bool,
+        command: TrayCommand,
+    },
+    /// A greyed row that sends nothing, like "No unread mail".
+    Disabled {
+        label: String,
+    },
+    Separator,
+}
+
+/// The handle `App::tray` holds: on Linux the StatusNotifierItem's, on
+/// Windows the notification-area icon's. Both take `update` closures.
+#[cfg(not(windows))]
+pub type Handle = ksni::Handle<MailTray>;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{Handle, remove, spawn};
+
 impl MailTray {
     fn send(&self, command: TrayCommand) {
         let _ = self.commands.try_send(command);
@@ -135,6 +269,68 @@ impl MailTray {
 
     fn summary(&self) -> String {
         summary(self.unread)
+    }
+
+    fn shown_label(&self) -> String {
+        if self.show_count {
+            label(self.unread)
+        } else {
+            String::new()
+        }
+    }
+
+    /// The full menu as platform-neutral rows, so the AppIndicator menu
+    /// and the Windows context menu stay the same menu.
+    pub fn menu_model(&self) -> Vec<MenuRow> {
+        let mut rows: Vec<MenuRow> = account_lines(&self.accounts)
+            .into_iter()
+            .map(|line| match line {
+                AccountLine::Unread { id, label } => MenuRow::Item {
+                    label,
+                    enabled: true,
+                    command: TrayCommand::OpenInbox(id),
+                },
+                AccountLine::NoUnread(label) => MenuRow::Disabled { label },
+            })
+            .collect();
+        if !rows.is_empty() {
+            rows.push(MenuRow::Separator);
+        }
+        let item = |label: String, command: TrayCommand| MenuRow::Item {
+            label,
+            enabled: true,
+            command,
+        };
+        rows.push(MenuRow::Item {
+            label: gettext("Mark All as Read"),
+            enabled: self.unread > 0,
+            command: TrayCommand::ReadAll,
+        });
+        rows.push(item(gettext("Open Penguin Mail"), TrayCommand::Open));
+        rows.push(item(gettext("New Message"), TrayCommand::Compose));
+        rows.push(item(gettext("Check for Mail"), TrayCommand::Check));
+        if let Some(version) = &self.update {
+            rows.push(MenuRow::Separator);
+            rows.push(item(
+                fill(
+                    &gettext("Install Update {version}"),
+                    &[("version", version)],
+                ),
+                TrayCommand::InstallUpdate,
+            ));
+            rows.push(item(
+                fill(&gettext("What's New in {version}"), &[("version", version)]),
+                TrayCommand::WhatsNew,
+            ));
+        } else if self.can_update {
+            rows.push(item(
+                gettext("Check for Updates"),
+                TrayCommand::CheckForUpdates,
+            ));
+        }
+        rows.push(MenuRow::Separator);
+        rows.push(item(gettext("Quit"), TrayCommand::Quit));
+        rows
     }
 }
 
@@ -154,10 +350,31 @@ impl ksni::Tray for MailTray {
         self.icon_theme_path.clone()
     }
 
+    /// Only the unread state sends a pixmap: Plasma reads it before the
+    /// name, and the read state's themed glyph must follow the panel colour.
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        if !self.season.is_empty() {
+            return if self.unread > 0 {
+                self.season.iter().map(with_dot).collect()
+            } else {
+                self.season.clone()
+            };
+        }
+        match (self.unread > 0, PIXMAPS.get()) {
+            (true, Some(icons)) => icons.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     /// A complete color icon keeps the unread dot orange on hosts that
     /// recolor symbolic icons or omit overlays. The read icon follows the
     /// panel's foreground color.
     fn icon_name(&self) -> String {
+        // A host draws a name it finds before a pixmap, so a holiday's hat
+        // goes out with no name.
+        if !self.season.is_empty() {
+            return String::new();
+        }
         match self.unread {
             ..=0 => format!("{APP_ID}-symbolic"),
             _ => format!("{APP_ID}-unread"),
@@ -173,11 +390,11 @@ impl ksni::Tray for MailTray {
     /// GNOME's AppIndicator extension and Ayatana panels draw this beside
     /// the icon at the panel's font size.
     fn x_ayatana_label(&self) -> String {
-        label(self.unread)
+        self.shown_label()
     }
 
     fn x_ayatana_label_guide(&self) -> String {
-        label(self.unread)
+        self.shown_label()
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
@@ -204,67 +421,29 @@ impl ksni::Tray for MailTray {
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::{MenuItem, StandardItem};
-        let mut items: Vec<MenuItem<Self>> = account_lines(&self.accounts)
+        self.menu_model()
             .into_iter()
-            .map(|line| match line {
-                AccountLine::Unread { id, label } => StandardItem {
+            .map(|row| match row {
+                MenuRow::Item {
                     label,
-                    activate: Box::new(move |tray: &mut Self| {
-                        tray.send(TrayCommand::OpenInbox(id));
-                    }),
+                    enabled,
+                    command,
+                } => StandardItem {
+                    label,
+                    enabled,
+                    activate: Box::new(move |tray: &mut Self| tray.send(command.clone())),
                     ..Default::default()
                 }
                 .into(),
-                AccountLine::NoUnread(label) => StandardItem {
+                MenuRow::Disabled { label } => StandardItem {
                     label,
                     enabled: false,
                     ..Default::default()
                 }
                 .into(),
+                MenuRow::Separator => MenuItem::Separator,
             })
-            .collect();
-        if !items.is_empty() {
-            items.push(MenuItem::Separator);
-        }
-        let item = |label: &str, command: fn() -> TrayCommand| -> MenuItem<Self> {
-            StandardItem {
-                label: label.into(),
-                activate: Box::new(move |tray: &mut Self| tray.send(command())),
-                ..Default::default()
-            }
-            .into()
-        };
-        items.push(
-            StandardItem {
-                label: gettext("Mark All as Read"),
-                enabled: self.unread > 0,
-                activate: Box::new(|tray: &mut Self| {
-                    tray.send(TrayCommand::ReadAll);
-                }),
-                ..Default::default()
-            }
-            .into(),
-        );
-        items.push(item(&gettext("Open Penguin Mail"), || TrayCommand::Open));
-        items.push(item(&gettext("New Message"), || TrayCommand::Compose));
-        items.push(item(&gettext("Check for Mail"), || TrayCommand::Check));
-        if let Some(version) = &self.update {
-            items.push(MenuItem::Separator);
-            let install = fill(
-                &gettext("Install Update {version}"),
-                &[("version", version)],
-            );
-            let notes = fill(&gettext("What's New in {version}"), &[("version", version)]);
-            items.push(item(&install, || TrayCommand::InstallUpdate));
-            items.push(item(&notes, || TrayCommand::WhatsNew));
-        } else if self.can_update {
-            items.push(item(&gettext("Check for Updates"), || {
-                TrayCommand::CheckForUpdates
-            }));
-        }
-        items.push(MenuItem::Separator);
-        items.push(item(&gettext("Quit"), || TrayCommand::Quit));
-        items
+            .collect()
     }
 }
 
@@ -276,11 +455,71 @@ mod tests {
         let (commands, _received) = async_channel::unbounded();
         super::MailTray {
             unread,
+            show_count: true,
             accounts: Vec::new(),
             commands,
             can_update: false,
             update: None,
             icon_theme_path: String::new(),
+            season: Vec::new(),
+        }
+    }
+
+    use ksni::Tray as _;
+
+    fn hatted(unread: i64) -> super::MailTray {
+        let mut tray = tray(unread);
+        tray.season = vec![ksni::Icon {
+            width: 16,
+            height: 16,
+            data: vec![255; 16 * 16 * 4],
+        }];
+        tray
+    }
+
+    /// Holiday hat and unread mail: the dot shows, in orange, away from the hat.
+    #[test]
+    fn a_hatted_icon_with_unread_mail_carries_the_dot() {
+        let icon = &hatted(2).icon_pixmap()[0];
+        let at = |x: usize, y: usize| &icon.data[(y * 16 + x) * 4..][..4];
+        assert_eq!(at(13, 13), [255, 235, 118, 37]);
+        assert_eq!(at(2, 2), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_hatted_icon_with_nothing_unread_has_no_dot() {
+        assert_eq!(hatted(0).icon_pixmap()[0].data, vec![255; 16 * 16 * 4]);
+    }
+
+    /// The padding at the end of each row is left out, and each pixel
+    /// goes from RGBA to the `[a, r, g, b]` a pixmap carries.
+    #[test]
+    fn a_padded_rgba_row_becomes_argb() {
+        let rgba = [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9, 10, 11, 12, 13, 14, 15, 16, 17, 9, 9, 9, 9,
+        ];
+        assert_eq!(
+            super::argb(&rgba, 2, 2, 12),
+            [4, 1, 2, 3, 8, 5, 6, 7, 13, 10, 11, 12, 17, 14, 15, 16]
+        );
+    }
+
+    /// Every bundled size decodes, in the size its file name says, and
+    /// draws something.
+    #[test]
+    fn the_bundled_pngs_decode_at_every_size() {
+        // Mailbox's own icon has no 22 px copy.
+        let sizes: &[i32] = match cfg!(feature = "packaging-norvi") {
+            true => &[16, 24, 32, 48],
+            false => &[16, 22, 24, 32, 48],
+        };
+        for set in [super::UNREAD] {
+            let icons = super::pixmaps(&set);
+            assert_eq!(icons.iter().map(|i| i.width).collect::<Vec<_>>(), sizes);
+            for icon in icons {
+                assert_eq!(icon.data.len(), (icon.width * icon.height * 4) as usize);
+                assert!(icon.data.as_chunks::<4>().0.iter().any(|p| p[0] > 0));
+            }
         }
     }
 
@@ -311,6 +550,16 @@ mod tests {
             "Penguin Mail: 1 unread message"
         );
         assert!(tray.icon_pixmap().is_empty());
+    }
+
+    #[test]
+    fn icon_only_draws_the_dot_but_no_count() {
+        use ksni::Tray;
+        let mut tray = tray(7);
+        tray.show_count = false;
+        assert_eq!(tray.icon_name(), format!("{}-unread", crate::APP_ID));
+        assert_eq!(tray.x_ayatana_label(), "");
+        assert_eq!(tray.x_ayatana_label_guide(), "");
     }
 
     #[test]
@@ -380,7 +629,9 @@ mod tests {
         ] {
             let svg = std::fs::read_to_string(apps.join(format!("{name}.svg"))).unwrap();
             assert!(
-                svg.contains(r#"<style id="current-color-scheme" type="text/css">.ColorScheme-Text{"#),
+                svg.contains(
+                    r#"<style id="current-color-scheme" type="text/css">.ColorScheme-Text{"#
+                ),
                 "{name} names KDE's color scheme"
             );
             let shapes = ["<path", "<rect", "<circle"]
@@ -414,6 +665,26 @@ mod tests {
         assert_eq!(
             super::icons_beside(&exe),
             Some(root.path().join("share/icons"))
+        );
+    }
+
+    /// The Flatpak's /app/share/icons is invisible to the host's shell, so
+    /// the tray names no folder there, though the glyph sits in it.
+    #[test]
+    fn a_flatpak_names_no_icon_folder_but_a_snap_does() {
+        use mailrs_client::packaging::Packaging;
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("bin/penguin-mail");
+        let glyph = root
+            .path()
+            .join("share/icons/hicolor/symbolic/apps")
+            .join(format!("{}-unread-symbolic.svg", crate::APP_ID));
+        std::fs::create_dir_all(glyph.parent().unwrap()).unwrap();
+        std::fs::write(&glyph, "<svg/>").unwrap();
+        assert_eq!(super::icon_theme_path(Packaging::Flatpak, &exe), "");
+        assert_eq!(
+            super::icon_theme_path(Packaging::Snap, &exe),
+            root.path().join("share/icons").to_string_lossy()
         );
     }
 
@@ -480,17 +751,35 @@ mod tests {
     }
 
     #[test]
+    fn a_holiday_sends_its_own_pixmap_and_no_name() {
+        use ksni::Tray;
+        let mut tray = tray(3);
+        assert_eq!(tray.icon_name(), format!("{}-unread", crate::APP_ID));
+        tray.season = vec![ksni::Icon {
+            width: 1,
+            height: 1,
+            data: vec![255, 1, 2, 3],
+        }];
+        assert_eq!(tray.icon_name(), "");
+        assert_eq!(tray.icon_pixmap().len(), 1);
+        tray.unread = 0;
+        assert_eq!(tray.icon_pixmap().len(), 1, "read or unread, the hat stays");
+    }
+
+    #[test]
     fn choosing_an_account_line_asks_to_open_that_inbox() {
         use ksni::Tray;
         use ksni::menu::MenuItem;
         let (commands, received) = async_channel::unbounded();
         let mut tray = super::MailTray {
             unread: 4,
+            show_count: true,
             accounts: vec![unread(1, "a@example.com", 0), unread(2, "b@example.com", 4)],
             commands,
             can_update: false,
             update: None,
             icon_theme_path: String::new(),
+            season: Vec::new(),
         };
         let menu = tray.menu();
         let MenuItem::Standard(line) = &menu[0] else {

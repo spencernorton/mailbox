@@ -60,7 +60,11 @@ impl std::fmt::Debug for EngineConfig {
             .field("body_cache_bytes", &self.body_cache_bytes)
             .field(
                 "embedder",
-                &self.embedder.lock().map(|held| held.is_some()).unwrap_or(false),
+                &self
+                    .embedder
+                    .lock()
+                    .map(|held| held.is_some())
+                    .unwrap_or(false),
             )
             .field("body_prefetch_count", &self.body_prefetch_count)
             .field("backfill_pause", &self.backfill_pause)
@@ -198,6 +202,28 @@ impl SyncEngine {
         }
     }
 
+    /// Check for Mail from the person: pokes every account, and signs in
+    /// again first on those that are offline, since their connection may
+    /// be a dead socket that a poke alone would wait on.
+    pub fn refresh_all(&self) {
+        for running in self.lock().values() {
+            if running.sync.is_offline() {
+                running.sync.services().mail.reset_connections();
+            }
+        }
+        self.poke_all();
+    }
+
+    /// Drops every account's connections and checks at once. The computer
+    /// woke from sleep or changed network, so the sockets are not to be
+    /// trusted.
+    pub fn reconnect_all(&self) {
+        for running in self.lock().values() {
+            running.sync.services().mail.reset_connections();
+        }
+        self.poke_all();
+    }
+
     /// Tells the loops whether the computer has a network. Without one a
     /// loop waits instead of asking Gmail and backing off again and again;
     /// a poke still sends it to Gmail once, since the app's view of the
@@ -273,6 +299,34 @@ fn signs_in_with_password(services: &AccountServices) -> bool {
     matches!(services.mail, AnyMail::Imap(_) | AnyMail::Pop3(_))
 }
 
+/// What the account does about `err`, its `failures`th in a row.
+fn verdict(services: &AccountServices, err: &SyncError, failures: u32) -> Failure {
+    match (&services.mail, err) {
+        (AnyMail::Ews(_), SyncError::Backend(BackendError::NeedsReauth)) => {
+            exchange_refusal(failures)
+        }
+        _ => classify(err, signs_in_with_password(services)),
+    }
+}
+
+/// How many refusals in a row an Exchange account takes before it asks for
+/// a sign-in, and how long it waits between them. A Windows domain locks an
+/// account after a handful of wrong passwords, and a changed password
+/// looks the same as a server that lost its domain controller for a minute.
+const EXCHANGE_REFUSALS: u32 = 3;
+const EXCHANGE_WAIT: Duration = Duration::from_secs(5 * 60);
+
+/// What an Exchange account does after its `failures`th refusal in a row.
+fn exchange_refusal(failures: u32) -> Failure {
+    match failures < EXCHANGE_REFUSALS {
+        true => Failure::Retry {
+            state: AccountState::BackingOff,
+            retry_after: Some(EXCHANGE_WAIT),
+        },
+        false => Failure::Reauth,
+    }
+}
+
 /// `password` says the account signs in with a saved password. A mail
 /// server refuses every login while it restarts or updates, and the saved
 /// password is still right afterwards, so a refusal there waits and tries
@@ -285,10 +339,16 @@ fn classify(err: &SyncError, password: bool) -> Failure {
             retry_after: None,
         },
         SyncError::Backend(BackendError::NeedsReauth) => Failure::Reauth,
-        SyncError::Backend(BackendError::Offline(_)) => Failure::Retry {
-            state: AccountState::Offline,
+        SyncError::Backend(BackendError::Certificate(_)) => Failure::Retry {
+            state: AccountState::NeedsCertificate,
             retry_after: None,
         },
+        SyncError::Backend(BackendError::Offline(_) | BackendError::ServerFault(_)) => {
+            Failure::Retry {
+                state: AccountState::Offline,
+                retry_after: None,
+            }
+        }
         SyncError::Backend(BackendError::DownloadLimit) => Failure::Retry {
             state: AccountState::DownloadLimit,
             retry_after: Some(crate::error::DOWNLOAD_LIMIT_WAIT),
@@ -325,6 +385,7 @@ async fn supervise(
     }
     let mut crashed = false;
     loop {
+        let started = std::time::Instant::now();
         let run = run_account(
             Arc::clone(&sync),
             Arc::clone(&poke),
@@ -335,6 +396,10 @@ async fn supervise(
             // The loop ends by itself only when Google rejects the refresh
             // token, and it has recorded that already.
             return;
+        }
+        // A crash long after the last one is a first crash again.
+        if started.elapsed() > Duration::from_secs(60 * 60) {
+            crashed = false;
         }
         if crashed {
             tracing::error!(
@@ -415,7 +480,13 @@ async fn run_account(
                     // user action that is already waiting.
                     let pause = match sync.foreground_waiting() {
                         true => config.backfill_busy_pause,
-                        false => config.backfill_pause,
+                        // Only the window pages go faster; reading mail
+                        // for bookings and prefetching bodies keep the
+                        // engine's pace.
+                        false => match mail.backfill_pause() {
+                            Some(pause) if sync.backfilling().await => pause,
+                            _ => config.backfill_pause,
+                        },
                     };
                     tokio::select! {
                         _ = tokio::time::sleep(pause) => {}
@@ -436,7 +507,7 @@ async fn run_account(
                     }
                 }
             }
-            Err(err) => match classify(&err, signs_in_with_password(sync.services())) {
+            Err(err) => match verdict(sync.services(), &err, failures) {
                 Failure::Reauth => {
                     tracing::warn!(
                         account = sync.account_id(),
@@ -447,6 +518,9 @@ async fn run_account(
                 }
                 Failure::Retry { state, retry_after } => {
                     tracing::warn!(account = sync.account_id(), error = %err, "sync failed; backing off");
+                    if let SyncError::Backend(BackendError::Certificate(issue)) = &err {
+                        crate::certificate::note(sync.account_id(), Arc::clone(issue));
+                    }
                     if reported != Some(state) {
                         reported = Some(state);
                         report(&sync, state).await;
@@ -505,12 +579,15 @@ pub(crate) async fn tick(
     // After the look at new mail, so a longer window never holds it up.
     sync.follow_window().await?;
     if local {
-        return Ok(false);
+        // Mail that lives only in the store is read for bookings too, from
+        // the store; there is nothing to prefetch or prune.
+        return reading_for_bookings(sync).await;
     }
     // Also after the look at new mail, for the same reason.
     sync.list_mailboxes_once().await?;
     if Instant::now() >= *next_prune {
         sync.prune(now_millis()).await?;
+        sync.prune_bookings(now_millis()).await?;
         sync.reconcile_inbox().await?;
         sync.refresh_labels().await?;
         *next_prune = Instant::now() + PRUNE_INTERVAL;
@@ -519,6 +596,9 @@ pub(crate) async fn tick(
     if sync.backfill_step().await? {
         return Ok(true);
     }
+    // One step at every pass, beside the search index's backlog below: that
+    // can run for hours, and a trip or a parcel should not wait for it.
+    let more = reading_for_bookings(sync).await?;
     // After the window is whole, and before the older mail, so the mail a
     // search most often looks for has its words first.
     if sync.recent_words_step().await? {
@@ -529,15 +609,33 @@ pub(crate) async fn tick(
     if sync.older_mail_step().await? {
         return Ok(true);
     }
-    let embedder = config
-        .embedder
-        .lock()
-        .expect("embedder poisoned")
-        .clone();
+    let embedder = config.embedder.lock().expect("embedder poisoned").clone();
     if sync.embed_step(embedder.as_deref()).await? {
         return Ok(true);
     }
-    sync.prefetch_bodies_step(config.body_prefetch_count).await
+    Ok(sync
+        .prefetch_bodies_step(config.body_prefetch_count)
+        .await?
+        || more)
+}
+
+/// One step of reading mail for bookings. A failure is logged and the tick
+/// goes on, so a body that will not come never holds up the prefetch; a
+/// sign-in that needs care is the exception, since the prefetch would meet
+/// it too.
+async fn reading_for_bookings(sync: &AccountSync) -> Result<bool, SyncError> {
+    match sync.bookings_step().await {
+        Err(
+            err @ SyncError::Backend(
+                crate::BackendError::NeedsReauth | crate::BackendError::NeedsPermission,
+            ),
+        ) => Err(err),
+        Err(err) => {
+            tracing::debug!(account = sync.account_id(), %err, "reading for bookings failed");
+            Ok(false)
+        }
+        Ok(more) => Ok(more),
+    }
 }
 
 /// How long to wait before the first prune and inbox check, given when
@@ -595,11 +693,48 @@ mod tests {
     }
 
     #[test]
+    fn an_untrusted_certificate_waits_for_the_person_and_keeps_its_state() {
+        let issue = std::sync::Arc::new(mailrs_tls::CertIssue {
+            host: "mail.mynet.test".into(),
+            port: 993,
+            der: vec![1],
+            reason: mailrs_tls::Reason::UnknownIssuer,
+            pinned: None,
+        });
+        let err = SyncError::Backend(BackendError::Certificate(issue.clone()));
+        let Failure::Retry { state, .. } = classify(&err, true) else {
+            panic!("a certificate waits");
+        };
+        assert_eq!(state, AccountState::NeedsCertificate);
+        crate::certificate::note(77_001, issue.clone());
+        assert_eq!(crate::certificate::pending(77_001), Some(issue));
+        crate::certificate::clear(77_001);
+        assert_eq!(crate::certificate::pending(77_001), None);
+    }
+
+    #[test]
     fn another_servers_refusal_stays_a_plain_refusal() {
         let refused = mailrs_imap::ImapError::Refused("[OVERQUOTA] Quota exceeded".into());
         assert!(matches!(
             BackendError::from(refused),
             BackendError::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn an_exchange_account_waits_out_a_few_refusals_and_then_asks() {
+        for failures in 0..EXCHANGE_REFUSALS {
+            assert!(matches!(
+                exchange_refusal(failures),
+                Failure::Retry {
+                    state: AccountState::BackingOff,
+                    retry_after: Some(EXCHANGE_WAIT)
+                }
+            ));
+        }
+        assert!(matches!(
+            exchange_refusal(EXCHANGE_REFUSALS),
+            Failure::Reauth
         ));
     }
 

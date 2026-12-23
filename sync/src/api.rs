@@ -117,6 +117,15 @@ pub trait GmailApi: Send + Sync + 'static {
         thread_id: Option<&str>,
     ) -> impl Future<Output = Result<String, GmailError>> + Send;
 
+    /// Files raw RFC 822 bytes Gmail never received, under `label_ids`,
+    /// with `at` as the arrival hour. Returns the new message id.
+    fn insert(
+        &self,
+        raw: &[u8],
+        label_ids: &[String],
+        at: Option<i64>,
+    ) -> impl Future<Output = Result<String, GmailError>> + Send;
+
     /// Creates a draft, or replaces draft `draft_id`.
     fn save_draft(
         &self,
@@ -216,6 +225,14 @@ pub trait GmailApi: Send + Sync + 'static {
         resource: &str,
         fields: &ContactFields,
     ) -> impl Future<Output = Result<Person, GmailError>> + Send;
+    fn delete_contact(
+        &self,
+        resource: &str,
+        revision: Option<&str>,
+    ) -> impl Future<Output = Result<(), GmailError>> + Send {
+        let _ = (resource, revision);
+        async { Err(GmailError::NotFound) }
+    }
     /// Every calendar on the account. Answers `GmailError::MissingScope`
     /// until the account grants the calendar list permission.
     fn calendars(&self)
@@ -289,6 +306,8 @@ pub trait GmailApi: Send + Sync + 'static {
         file_id: &str,
         email: &str,
     ) -> impl Future<Output = Result<(), GmailError>> + Send;
+    /// Deletes the Drive file `file_id`, one the app uploaded.
+    fn delete_file(&self, file_id: &str) -> impl Future<Output = Result<(), GmailError>> + Send;
     /// How full the Google account's storage is. Needs `drive.file`.
     fn drive_storage(
         &self,
@@ -462,6 +481,15 @@ impl GmailApi for AccountClient {
         Ok(self.client.send(raw, thread_id).await?.id)
     }
 
+    async fn insert(
+        &self,
+        raw: &[u8],
+        label_ids: &[String],
+        at: Option<i64>,
+    ) -> Result<String, GmailError> {
+        Ok(self.client.insert(raw, label_ids, at).await?.id)
+    }
+
     async fn save_draft(
         &self,
         draft_id: Option<&str>,
@@ -594,6 +622,10 @@ impl GmailApi for AccountClient {
         self.client.share_file(file_id, email).await
     }
 
+    async fn delete_file(&self, file_id: &str) -> Result<(), GmailError> {
+        self.client.delete_drive_file(file_id).await
+    }
+
     async fn drive_storage(&self) -> Result<mailrs_gmail::DriveStorage, GmailError> {
         self.client.drive_storage().await
     }
@@ -682,6 +714,14 @@ impl GmailApi for AccountClient {
 
     async fn create_contact(&self, fields: &ContactFields) -> Result<Person, GmailError> {
         self.client.create_contact(fields).await
+    }
+
+    async fn delete_contact(
+        &self,
+        resource: &str,
+        revision: Option<&str>,
+    ) -> Result<(), GmailError> {
+        self.client.delete_contact(resource, revision).await
     }
 
     async fn update_contact(

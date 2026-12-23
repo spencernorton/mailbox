@@ -4,8 +4,10 @@
 pub mod accounts;
 pub mod address_book;
 pub mod bodies;
+pub mod bookings;
 pub mod calendar;
 pub mod calendar_list;
+pub mod certificates;
 pub mod contact_offers;
 pub mod contacts;
 mod db;
@@ -14,6 +16,8 @@ pub mod drafts;
 pub mod embeddings;
 mod error;
 pub mod event_reminders;
+pub mod ews;
+pub mod feeds;
 pub mod flags;
 pub mod follow_ups;
 pub mod image_senders;
@@ -33,11 +37,12 @@ pub mod receipts;
 pub mod reminders;
 pub mod remote_refs;
 pub mod rule_changes;
-pub mod search;
 mod schema;
+pub mod search;
 pub mod servers;
 pub mod services;
 pub mod switch;
+pub mod tasks;
 pub mod templates;
 pub mod threading;
 pub mod threads;
@@ -46,7 +51,7 @@ pub mod window;
 
 pub use db::Db;
 pub use error::{Result, StoreError};
-pub use schema::{open_connection, open_in_memory, schema_version};
+pub use schema::{needs_update, open_connection, open_in_memory, schema_version};
 
 #[cfg(test)]
 pub(crate) mod testing {

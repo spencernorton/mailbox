@@ -12,6 +12,10 @@ use mailrs_imap::{
 
 /// An account's IMAP server.
 pub trait ImapApi: Send + Sync + 'static {
+    /// Drops the connections, so the next call signs in again. No default
+    /// body: `AnyImap` forwards only what the trait makes it list.
+    fn reset(&self);
+
     /// What the server offers after login.
     fn capabilities(&self) -> impl Future<Output = Result<Capabilities, ImapError>> + Send;
 
@@ -162,10 +166,14 @@ pub trait ImapApi: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), ImapError>> + Send;
 
     /// Files `raw` in `mailbox` with `flags`; its UID under UIDPLUS.
+    /// `at`, when given, becomes the copy's INTERNALDATE, so a message
+    /// carried in from another account arrives with the hour it first
+    /// came.
     fn append(
         &self,
         mailbox: &str,
         flags: &[String],
+        at: Option<i64>,
         raw: &[u8],
     ) -> impl Future<Output = Result<Option<AppendUid>, ImapError>> + Send;
 
@@ -201,6 +209,10 @@ pub trait Submit: Send + Sync + 'static {
 }
 
 impl ImapApi for ImapClient {
+    fn reset(&self) {
+        ImapClient::reset(self);
+    }
+
     async fn quota_root(&self, mailbox: &str) -> Result<Vec<QuotaUse>, ImapError> {
         ImapClient::quota_root(self, mailbox).await
     }
@@ -318,9 +330,10 @@ impl ImapApi for ImapClient {
         &self,
         mailbox: &str,
         flags: &[String],
+        at: Option<i64>,
         raw: &[u8],
     ) -> Result<Option<AppendUid>, ImapError> {
-        ImapClient::append(self, mailbox, flags, raw).await
+        ImapClient::append(self, mailbox, flags, at, raw).await
     }
 
     async fn create(&self, mailbox: &str) -> Result<(), ImapError> {
@@ -404,7 +417,7 @@ mod tests {
         sendable(ImapApi::move_to(&client, "INBOX", &uids, "Archive"));
         sendable(ImapApi::copy_to(&client, "INBOX", &uids, "Archive"));
         sendable(ImapApi::expunge(&client, "INBOX", &uids));
-        sendable(ImapApi::append(&client, "INBOX", &[], b"raw"));
+        sendable(ImapApi::append(&client, "INBOX", &[], None, b"raw"));
         sendable(ImapApi::create(&client, "INBOX"));
         sendable(ImapApi::rename(&client, "INBOX", "Old"));
         sendable(ImapApi::delete(&client, "INBOX"));

@@ -131,7 +131,7 @@ async fn run() -> Result<()> {
     secure_dirs();
     let dir = data_dir()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
-    let db = Db::open(&dir.join("mailrs.db"))?;
+    let db = open_store(&dir)?;
     match cli.command {
         Command::Account(AccountCommand::Add) => add_account(&db).await,
         Command::Account(AccountCommand::List) => list_accounts(&db).await,
@@ -170,6 +170,25 @@ async fn run() -> Result<()> {
             action,
         } => triage(&db, &load_config()?, &account, &thread_id, action).await,
     }
+}
+
+/// Opens the store. An app left running from before its package was updated
+/// goes on writing the way it knows, so its store is brought up to date at
+/// its next start and not under it.
+fn open_store(dir: &Path) -> Result<Db> {
+    let path = dir.join("mailrs.db");
+    let _lock = if mailrs_store::needs_update(&path)? {
+        match SyncLock::take(dir) {
+            Err(LockError::Held) => bail!(
+                "{APP} is still running from before its last update; quit it and open it \
+                 again, then run this command"
+            ),
+            lock => Some(lock?),
+        }
+    } else {
+        None
+    };
+    Ok(Db::open(&path)?)
 }
 
 /// `config.toml`, or the defaults when there is none. The file holds the
@@ -298,8 +317,12 @@ async fn remove_account(db: &Db, email: &str) -> Result<()> {
             Provider::Gmail => format!(
                 "Removed {email}. Revoke Google's side at https://myaccount.google.com/permissions if you want."
             ),
-            Provider::Imap | Provider::Pop3 | Provider::Jmap | Provider::CalDav =>
-                format!("Removed {email} and its password or token."),
+            Provider::Imap
+            | Provider::Pop3
+            | Provider::Jmap
+            | Provider::Ews
+            | Provider::CalDav
+            | Provider::Feeds => format!("Removed {email} and its password or token."),
             Provider::Microsoft => format!(
                 "Removed {email} and its sign-in. Revoke Microsoft's side at https://account.live.com/consent/Manage if you want."
             ),
@@ -435,8 +458,8 @@ async fn list_threads(db: &Db, account: Option<&str>, label: String, limit: i64)
             if t.unread { '*' } else { ' ' },
             t.account_id,
             t.id,
-            truncate(&t.from, 22),
-            truncate(&t.subject, 48),
+            truncate(&plain(&t.from), 22),
+            truncate(&plain(&t.subject), 48),
             format_date(t.last_message_at)
         );
     }
@@ -459,19 +482,24 @@ async fn show_thread(db: &Db, config: &Config, email: &str, thread_id: &str) -> 
     for message in messages {
         println!(
             "From:    {}",
-            message
-                .from
-                .as_ref()
-                .map(|a| a.display())
-                .unwrap_or("(unknown)")
+            plain(
+                message
+                    .from
+                    .as_ref()
+                    .map(|a| a.display())
+                    .unwrap_or("(unknown)")
+            )
         );
         println!("Date:    {}", format_date(message.date));
-        println!("Subject: {}\n", message.subject);
+        println!("Subject: {}\n", plain(&message.subject));
         let body = match bodies.next() {
             Some((_, body)) => body?,
             None => sync.body(&message.id).await?,
         };
-        println!("{}", body.text.or(body.html).unwrap_or_default().trim_end());
+        println!(
+            "{}",
+            plain(body.text.or(body.html).unwrap_or_default().trim_end())
+        );
         println!("{}", "-".repeat(72));
     }
     Ok(())
@@ -667,9 +695,21 @@ async fn account_sync(db: &Db, config: &Config, email: &str) -> Result<AccountSy
 
 async fn find_account(db: &Db, email: &str) -> Result<Account> {
     let owned = email.to_string();
-    db.read(move |c| accounts::account_by_email(c, &owned))
+    db.read(move |c| accounts::mail_account_by_email(c, &owned))
         .await?
         .with_context(|| format!("no account {email}; `{COMMAND} account list` shows them"))
+}
+
+/// `text` without the control characters a terminal would act on, such as
+/// an escape sequence that clears the screen, sets the window title or
+/// draws over the list. Line breaks and tabs stay.
+fn plain(text: &str) -> String {
+    text.chars()
+        .map(|c| match c.is_control() && !matches!(c, '\n' | '\t') {
+            true => '\u{FFFD}',
+            false => c,
+        })
+        .collect()
 }
 
 fn truncate(s: &str, width: usize) -> String {
@@ -695,7 +735,14 @@ fn format_date(millis: EpochMillis) -> String {
 mod tests {
     use mailrs_domain::{MailSet, Role};
 
-    use super::set_named;
+    use super::{plain, set_named};
+
+    #[test]
+    fn a_terminal_code_in_mail_text_prints_without_its_escape_character() {
+        let shown = plain("Hi\x1b[2J\x1b]0;owned\x07 there\n\tok\r");
+        assert!(!shown.contains('\x1b') && !shown.contains('\x07') && !shown.contains('\r'));
+        assert!(shown.contains("\n\tok"));
+    }
 
     #[test]
     fn the_command_names_itself_and_its_app_for_this_build() {
@@ -717,6 +764,28 @@ mod tests {
             cli.render_version(),
             format!("{} {}\n", super::COMMAND, env!("CARGO_PKG_VERSION"))
         );
+    }
+
+    /// The app was left running over an update of its package. Bringing its
+    /// store up to date is for its next start, so the command waits.
+    #[test]
+    fn an_older_store_is_left_to_the_app_that_runs_on_it() {
+        use mailrs_sync::lock::SyncLock;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mailrs.db");
+        let store = mailrs_store::open_connection(&path).unwrap();
+        store.execute_batch("DROP TABLE feeds").unwrap();
+        drop(store);
+
+        let app = SyncLock::take(dir.path()).unwrap();
+        let refused = super::open_store(dir.path()).err().expect("refused");
+        assert!(refused.to_string().contains("before its last update"));
+        assert!(mailrs_store::needs_update(&path).unwrap());
+
+        drop(app);
+        assert!(super::open_store(dir.path()).is_ok());
+        let _app = SyncLock::take(dir.path()).unwrap();
+        assert!(super::open_store(dir.path()).is_ok(), "nothing to update");
     }
 
     #[test]

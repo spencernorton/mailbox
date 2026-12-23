@@ -1,7 +1,7 @@
 //! Event reminders on the desktop: the check that reads the calendar
 //! copy and posts what is due, the timer that brings the next check, and
 //! the three things a reminder offers. What is due and when to look
-//! again come from [`crate::event_reminders::plan`]; this file reads the
+//! again come from [`mailrs_client::event_reminders::plan`]; this file reads the
 //! store, posts, and records.
 //!
 //! `super::notifications` delivers through the platform. On Linux, GNOME
@@ -22,8 +22,8 @@ use mailrs_store::event_reminders::{self as shown_log, Key};
 use mailrs_sync::now_millis;
 
 use super::App;
-use crate::event_reminders::notice;
-use crate::event_reminders::plan::{self, Due, LOOK_AHEAD, LOOK_BACK, SNOOZE};
+use mailrs_client::event_reminders::notice;
+use mailrs_client::event_reminders::plan::{self, Due, LOOK_AHEAD, LOOK_BACK, SNOOZE};
 
 impl App {
     /// Registers the reminder actions and runs the first check. Each
@@ -68,17 +68,18 @@ impl App {
                 .await;
             let next = match read {
                 Ok((occurrences, calendars, log)) => {
-                    let enabled = this.settings_with(|s| s.event_reminders);
-                    let plan = plan::plan(&occurrences, &calendars, &log, now, enabled);
+                    let (enabled, muted) =
+                        this.settings_with(|s| (s.event_reminders, s.muted_calendars.clone()));
+                    let plan = plan::plan(&occurrences, &calendars, &log, now, enabled, |a, c| {
+                        muted.contains(&mailrs_client::settings::muted_key(a, c))
+                    });
+                    let mut accepted = Vec::with_capacity(plan.post.len());
                     for due in &plan.post {
-                        this.post_reminder(due, now);
+                        accepted.push(this.post_reminder(due, now).await);
                     }
-                    let done: Vec<(Key, EpochMillis)> = plan
-                        .post
-                        .iter()
-                        .chain(&plan.quiet)
-                        .map(|due| (due.key.clone(), due.ends))
-                        .collect();
+                    // A reminder the desktop refused stays unrecorded, so
+                    // the next check or a restart posts it again.
+                    let done: Vec<(Key, EpochMillis)> = plan::recorded(&plan, &accepted);
                     // Pruning runs on every check, whether or not
                     // anything is newly due, so a row past its keep time
                     // never lingers through a quiet stretch.
@@ -95,6 +96,13 @@ impl App {
                     tracing::warn!(error = %err, "could not read the calendar for reminders");
                     None
                 }
+            };
+            // Task reminders share the timer: the next wake is the earlier
+            // of the next event's and the next task's, or midnight.
+            let tasks = this.post_task_reminders().await;
+            let next = match (next, tasks) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
             };
             this.reminders_running.set(false);
             this.wake_reminders_at(next, now);
@@ -115,10 +123,13 @@ impl App {
         self.reminder_wake.replace(Some(source));
     }
 
-    fn post_reminder(&self, due: &Due, now: EpochMillis) {
+    async fn post_reminder(&self, due: &Due, now: EpochMillis) -> bool {
         let shown = notice::notice(due, now, &chrono::Local);
-        self.notifications.reminder(&shown);
-        tracing::info!(event = %due.key.event, minutes = due.key.minutes, "posted an event reminder");
+        let accepted = self.notifications.reminder(&shown).await;
+        if accepted {
+            tracing::info!(event = %due.key.event, minutes = due.key.minutes, "posted an event reminder");
+        }
+        accepted
     }
 
     fn install_reminder_actions(self: &Rc<Self>) {
@@ -156,7 +167,7 @@ impl App {
             let Some(link) = found
                 .ok()
                 .flatten()
-                .and_then(|event| crate::meeting::join(&event))
+                .and_then(|event| mailrs_client::meeting::join(&event))
                 .map(|join| join.url)
             else {
                 return;

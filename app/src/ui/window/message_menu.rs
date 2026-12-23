@@ -25,10 +25,10 @@ use super::MainWindow;
 use super::press::{Button, Press, Scope};
 use super::reach::Reach;
 use super::triage::Marks;
-use crate::offered::Filing;
-use crate::open_thread::OpenThread;
 use crate::ui::Mailbox;
 use crate::ui::conversation::{Action, ConversationView};
+use mailrs_client::offered::Filing;
+use mailrs_client::open_thread::OpenThread;
 
 /// One message of the open thread, as far as its menu cares.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +122,7 @@ pub(super) enum Item {
     Tags,
     Export,
     CopyAddress,
+    CreateRule,
     /// Shows a message adapted for the dark style in its sender's colours.
     OriginalColors,
     /// Adapts a message shown in its sender's colours for the dark style
@@ -151,6 +152,7 @@ impl Item {
             Item::Tags => gettext("Tags…"),
             Item::Export => gettext("Export…"),
             Item::CopyAddress => gettext("Copy Address"),
+            Item::CreateRule => gettext("Create Rule from This Message…"),
             Item::OriginalColors => gettext("Show Original Colors"),
             Item::AdaptColors => gettext("Adapt Colors to Dark Style"),
         }
@@ -174,6 +176,7 @@ impl Item {
             Item::Tags => "win.message-tag",
             Item::Export => "win.message-export",
             Item::CopyAddress => "win.message-copy-address",
+            Item::CreateRule => "win.message-create-rule",
             Item::OriginalColors | Item::AdaptColors => "win.message-colors",
         })
     }
@@ -199,6 +202,9 @@ pub(super) fn groups(message: &Message, mailbox: &Mailbox, offers: Offers) -> Ve
     if message.loose {
         groups.push(out);
         return groups;
+    }
+    if message.answerable && offers.rules {
+        out.push(Item::CreateRule);
     }
     let mut filing = vec![Item::Archive];
     filing.extend(delete_item(mailbox, offers.delete_forever));
@@ -237,6 +243,12 @@ fn delete_item(mailbox: &Mailbox, erases: bool) -> Option<Item> {
         _ if mailbox.folder() == Some(Folder::Trash) => erases.then_some(Item::DeleteForever),
         _ => Some(Item::Trash),
     }
+}
+
+/// Whether the person's message actions belong in the menu. A loose
+/// message is in no account, so there is no stored copy to hand over.
+fn runs_actions(message: &Message) -> bool {
+    !message.loose
 }
 
 /// The heading over the menu. The items under it are worded as the header
@@ -311,6 +323,13 @@ impl MainWindow {
         };
         let offers = self.offers(target.account_id);
         let model = menu_model(&message, &groups(&message, &self.mailbox_of(view), offers));
+        let actions = self.settings_with(|s| s.message_actions.clone());
+        if runs_actions(&message) && !actions.is_empty() {
+            model.append_section(
+                None,
+                &crate::ui::message_actions::for_message(&actions, &message.id),
+            );
+        }
         view.popup_message_menu(&model, x, y);
     }
 
@@ -418,7 +437,11 @@ impl MainWindow {
     }
 
     /// What an action on one message of `view` applies to.
-    fn message_target(&self, view: &ConversationView, message_id: &str) -> Option<Target> {
+    pub(super) fn message_target(
+        &self,
+        view: &ConversationView,
+        message_id: &str,
+    ) -> Option<Target> {
         view.find(|open| target_of(open, message_id))
     }
 }
@@ -530,10 +553,24 @@ mod tests {
             loose: true,
             ..message()
         };
-        assert!(items(&adapted, &inbox()).ends_with(&[Item::CopyAddress, Item::OriginalColors]));
+        assert!(items(&adapted, &inbox()).ends_with(&[
+            Item::CopyAddress,
+            Item::OriginalColors,
+            Item::CreateRule
+        ]));
         assert!(items(&original, &inbox()).ends_with(&[Item::CopyAddress, Item::AdaptColors]));
         assert!(!items(&message(), &inbox()).contains(&Item::OriginalColors));
         assert_eq!(Item::AdaptColors.action(), Item::OriginalColors.action());
+    }
+
+    #[test]
+    fn a_loose_message_offers_no_message_actions() {
+        assert!(runs_actions(&message()));
+        let loose = Message {
+            loose: true,
+            ..message()
+        };
+        assert!(!runs_actions(&loose));
     }
 
     #[test]
@@ -589,7 +626,7 @@ mod tests {
     #[test]
     fn a_queued_message_has_no_menu_because_gmail_has_never_seen_it() {
         let mut thread = open(vec![meta("a", &[])]);
-        thread.queued = Some(crate::open_thread::Unsent {
+        thread.queued = Some(mailrs_client::open_thread::Unsent {
             line: "Sends in a minute".to_string(),
             stuck: false,
         });
@@ -622,6 +659,7 @@ mod tests {
                 Item::Label,
                 Item::Export,
                 Item::CopyAddress,
+                Item::CreateRule,
             ]
         );
     }

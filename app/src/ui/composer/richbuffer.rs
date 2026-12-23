@@ -12,8 +12,10 @@ use gtk::{gdk, glib, pango};
 use mailrs_domain::translate::gettext;
 
 use super::web_picture;
-use crate::compose::OutgoingAttachment;
-use crate::richtext::{Block, BlockKind, RichBody, Span, Style};
+use mailrs_client::compose::OutgoingAttachment;
+use mailrs_client::richtext::{
+    Align, Block, BlockKind, Font, RichBody, Span, Style, hex_color, parse_color,
+};
 
 /// A picture shown in the text: the anchor it sits in, where the picture
 /// comes from, and the words that describe it, which go out as its alt
@@ -52,19 +54,29 @@ pub fn describe(picture: &gtk::Picture, alt: &str) {
 pub const MARKER: &str = "marker";
 /// Link tags carry their target in the name, one tag per address.
 const LINK: &str = "link:";
+const COLOR: &str = "color:";
+const HIGHLIGHT: &str = "highlight:";
+const FONT: &str = "font:";
+const SIZE: &str = "size:";
 /// The style tags, in the order the formatting bar shows them.
-pub const STYLES: [&str; 4] = ["bold", "italic", "strike", "code"];
+pub const STYLES: [&str; 5] = ["bold", "italic", "strike", "underline", "code"];
 /// The line kinds, as tag names.
-const BLOCKS: [&str; 8] = [
+const BLOCKS: [&str; 7] = [
     "paragraph",
     "heading1",
     "heading2",
     "heading3",
     "bullet",
     "numbered",
-    "quote",
     "code-block",
 ];
+/// The deepest quote the editor indents for. A line quoted deeper still
+/// keeps its true depth, drawn at this indent.
+const MAX_INDENT: u8 = 6;
+/// A quote depth's tag name starts with this and ends with the depth. A
+/// line carries one of them beside its kind, so a quoted bullet is still a
+/// bullet.
+const QUOTE: &str = "quote";
 
 pub fn block_tag(kind: BlockKind) -> &'static str {
     match kind {
@@ -74,7 +86,6 @@ pub fn block_tag(kind: BlockKind) -> &'static str {
         BlockKind::Heading(_) => "heading3",
         BlockKind::Bullet => "bullet",
         BlockKind::Numbered => "numbered",
-        BlockKind::Quote => "quote",
         BlockKind::Code => "code-block",
     }
 }
@@ -87,14 +98,47 @@ fn block_kind(tag: &str) -> Option<BlockKind> {
         "heading3" => BlockKind::Heading(3),
         "bullet" => BlockKind::Bullet,
         "numbered" => BlockKind::Numbered,
-        "quote" => BlockKind::Quote,
         "code-block" => BlockKind::Code,
         _ => return None,
     })
 }
 
+/// The tag a line's alignment carries. Left is the absence of a tag: it
+/// is what the text does with nothing on it.
+fn align_tag(align: Align) -> Option<&'static str> {
+    match align {
+        Align::Left => None,
+        Align::Center => Some("align-center"),
+        Align::Right => Some("align-right"),
+        Align::Justify => Some("align-justify"),
+    }
+}
+
+/// The alignment a tag name stands for, beside [`align_tag`]: the tag
+/// table holds the three of them even when left has none.
+fn align_of(name: &str) -> Option<Align> {
+    Some(match name {
+        "align-center" => Align::Center,
+        "align-right" => Align::Right,
+        "align-justify" => Align::Justify,
+        _ => return None,
+    })
+}
+
+/// The tag names alignment uses, to clear them all before one goes on.
+const ALIGNS: [&str; 3] = ["align-center", "align-right", "align-justify"];
+
 /// Adds every tag the rich body needs to `buffer`.
 pub fn install(buffer: &gtk::TextBuffer) {
+    let weak = buffer.downgrade();
+    // shortcut: the handler outlives its composer as a dead weak ref, a few
+    // bytes a window; disconnect on close if composers ever number in the
+    // thousands.
+    adw::StyleManager::default().connect_dark_notify(move |style| {
+        if let Some(buffer) = weak.upgrade() {
+            reshade(&buffer, style.is_dark());
+        }
+    });
     let table = buffer.tag_table();
     let add = |tag: gtk::TextTag| table.add(&tag);
     add(gtk::TextTag::builder().name("bold").weight(700).build());
@@ -105,6 +149,10 @@ pub fn install(buffer: &gtk::TextBuffer) {
     add(gtk::TextTag::builder()
         .name("strike")
         .strikethrough(true)
+        .build());
+    add(gtk::TextTag::builder()
+        .name("underline")
+        .underline(pango::Underline::Single)
         .build());
     add(gtk::TextTag::builder()
         .name("code")
@@ -134,17 +182,27 @@ pub fn install(buffer: &gtk::TextBuffer) {
             .build());
     }
     add(gtk::TextTag::builder()
-        .name("quote")
-        .left_margin(26)
-        .foreground("#777777")
-        .style(pango::Style::Italic)
-        .build());
-    add(gtk::TextTag::builder()
         .name("code-block")
         .family("monospace")
         .scale(0.94)
         .left_margin(26)
         .build());
+    // Justification is the line's whatever the span coverage is: the tag
+    // touching any character of the line turns the whole line.
+    for (name, justification) in [
+        ("align-center", gtk::Justification::Center),
+        ("align-right", gtk::Justification::Right),
+        ("align-justify", gtk::Justification::Fill),
+    ] {
+        add(gtk::TextTag::builder()
+            .name(name)
+            .justification(justification)
+            .build());
+    }
+    // After the kinds, so a quoted bullet keeps the quote's margin.
+    for depth in 1..=MAX_INDENT {
+        quote_tag(buffer, depth);
+    }
     add(gtk::TextTag::builder().name(MARKER).editable(false).build());
 }
 
@@ -163,14 +221,225 @@ pub fn link_tag(buffer: &gtk::TextBuffer, url: &str) -> gtk::TextTag {
     tag
 }
 
+/// The tag painting text `color`, made the first time that color is used.
+pub fn color_tag(buffer: &gtk::TextBuffer, color: [u8; 3]) -> gtk::TextTag {
+    let name = format!("{COLOR}{}", hex_color(color));
+    if let Some(tag) = buffer.tag_table().lookup(&name) {
+        return tag;
+    }
+    let tag = gtk::TextTag::builder()
+        .name(&name)
+        .foreground(shown(color, adw::StyleManager::default().is_dark()))
+        .build();
+    buffer.tag_table().add(&tag);
+    tag
+}
+
+/// How the composer draws `color`: as chosen, except that a dark color on
+/// the dark theme is lightened until it reads. The mail keeps the color
+/// as chosen, so only what the writer sees changes.
+fn shown(color: [u8; 3], dark: bool) -> String {
+    // The dark theme's text background is about #242424. 0.45 gives 6.6:1
+    // against it and still 3.5:1 on a highlight's dark tint.
+    const READABLE: f64 = 0.45;
+    let luminance = |c: [f64; 3]| {
+        let [r, g, b] = c.map(|v| {
+            let v = v / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let base = color.map(f64::from);
+    let mut shown = base;
+    let mut towards_white = 0.0;
+    while dark && luminance(shown) < READABLE && towards_white < 1.0 {
+        towards_white += 0.05;
+        shown = base.map(|v| v + (255.0 - v) * towards_white);
+    }
+    hex_color(shown.map(|v| v.round() as u8))
+}
+
+/// The background a highlight is drawn on: the pastel as chosen, or on the
+/// dark theme a quarter of it over the composer's dark background, so the
+/// theme's light text and the lightened text colors stay readable on it.
+fn tinted(color: [u8; 3], dark: bool) -> String {
+    if !dark {
+        return hex_color(color);
+    }
+    hex_color(color.map(|v| (f64::from(v) * 0.25 + 36.0 * 0.75).round() as u8))
+}
+
+/// Gives every color and highlight tag the look that reads on the theme
+/// now in force, for when the writer switches between light and dark.
+fn reshade(buffer: &gtk::TextBuffer, dark: bool) {
+    buffer.tag_table().foreach(|tag| {
+        let Some(name) = tag.name() else { return };
+        if let Some(color) = name.strip_prefix(COLOR).and_then(parse_color) {
+            tag.set_foreground(Some(&shown(color, dark)));
+        } else if let Some(color) = name.strip_prefix(HIGHLIGHT).and_then(parse_color) {
+            tag.set_background(Some(&tinted(color, dark)));
+        }
+    });
+}
+
+/// The tag highlighting text on `color`, made the first time it is used.
+pub fn highlight_tag(buffer: &gtk::TextBuffer, color: [u8; 3]) -> gtk::TextTag {
+    let hex = hex_color(color);
+    let name = format!("{HIGHLIGHT}{hex}");
+    if let Some(tag) = buffer.tag_table().lookup(&name) {
+        return tag;
+    }
+    let tag = gtk::TextTag::builder()
+        .name(&name)
+        .background(tinted(color, adw::StyleManager::default().is_dark()))
+        .build();
+    buffer.tag_table().add(&tag);
+    tag
+}
+
+/// The tag setting text in `font`, made the first time it is used.
+pub fn font_tag(buffer: &gtk::TextBuffer, font: Font) -> gtk::TextTag {
+    let name = format!("{FONT}{}", font.name());
+    if let Some(tag) = buffer.tag_table().lookup(&name) {
+        return tag;
+    }
+    // Pango takes the same fallback list the mail carries, minus the quotes.
+    let tag = gtk::TextTag::builder()
+        .name(&name)
+        .family(font.css().replace('\'', ""))
+        .build();
+    buffer.tag_table().add(&tag);
+    tag
+}
+
+/// The tag setting text `points` high, made the first time it is used.
+pub fn size_tag(buffer: &gtk::TextBuffer, points: u8) -> gtk::TextTag {
+    let name = format!("{SIZE}{points}");
+    if let Some(tag) = buffer.tag_table().lookup(&name) {
+        return tag;
+    }
+    let tag = gtk::TextTag::builder()
+        .name(&name)
+        .size_points(f64::from(points))
+        .build();
+    buffer.tag_table().add(&tag);
+    tag
+}
+
+/// Sets the font on the range to `font`, or takes it off when `None`.
+pub fn set_font(
+    buffer: &gtk::TextBuffer,
+    from: &gtk::TextIter,
+    to: &gtk::TextIter,
+    font: Option<Font>,
+) {
+    replace(buffer, from, to, FONT, font.map(|f| font_tag(buffer, f)));
+}
+
+/// Sets the size on the range to `points`, or takes it off when `None`.
+pub fn set_size(
+    buffer: &gtk::TextBuffer,
+    from: &gtk::TextIter,
+    to: &gtk::TextIter,
+    points: Option<u8>,
+) {
+    replace(buffer, from, to, SIZE, points.map(|p| size_tag(buffer, p)));
+}
+
+/// Sets the color tags named by `prefix` on the range to exactly `color`:
+/// the others come off, since one color replaces another rather than
+/// mixing with it.
+fn paint(
+    buffer: &gtk::TextBuffer,
+    from: &gtk::TextIter,
+    to: &gtk::TextIter,
+    prefix: &str,
+    color: Option<[u8; 3]>,
+) {
+    let tag = color.map(|color| match prefix {
+        COLOR => color_tag(buffer, color),
+        _ => highlight_tag(buffer, color),
+    });
+    replace(buffer, from, to, prefix, tag);
+}
+
+/// Puts `tag` on the range in place of every other tag named by `prefix`.
+fn replace(
+    buffer: &gtk::TextBuffer,
+    from: &gtk::TextIter,
+    to: &gtk::TextIter,
+    prefix: &str,
+    tag: Option<gtk::TextTag>,
+) {
+    let mut stale = Vec::new();
+    buffer.tag_table().foreach(|tag| {
+        if tag.name().is_some_and(|name| name.starts_with(prefix)) {
+            stale.push(tag.clone());
+        }
+    });
+    for tag in stale {
+        buffer.remove_tag(&tag, from, to);
+    }
+    if let Some(tag) = tag {
+        buffer.apply_tag(&tag, from, to);
+    }
+}
+
+/// Paints the range `color`, or takes its text color off when `None`.
+pub fn paint_color(
+    buffer: &gtk::TextBuffer,
+    from: &gtk::TextIter,
+    to: &gtk::TextIter,
+    color: Option<[u8; 3]>,
+) {
+    paint(buffer, from, to, COLOR, color);
+}
+
+/// Highlights the range on `color`, or takes its highlight off when `None`.
+pub fn paint_highlight(
+    buffer: &gtk::TextBuffer,
+    from: &gtk::TextIter,
+    to: &gtk::TextIter,
+    color: Option<[u8; 3]>,
+) {
+    paint(buffer, from, to, HIGHLIGHT, color);
+}
+
+/// The names of the tags a span owns beyond the fixed ones: its link, color,
+/// highlight, font and size. They are made on first use.
+fn dynamic_tags(buffer: &gtk::TextBuffer, span: &Span) -> Vec<String> {
+    let style = span.style;
+    [
+        span.link.as_ref().map(|url| link_tag(buffer, url)),
+        style.color.map(|c| color_tag(buffer, c)),
+        style.highlight.map(|c| highlight_tag(buffer, c)),
+        style.font.map(|f| font_tag(buffer, f)),
+        style.size.map(|pt| size_tag(buffer, pt)),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|tag| tag.name().map(|n| n.to_string()))
+    .collect()
+}
+
 /// Whether `tag` belongs to the rich body: a style, a link, a line kind or
 /// a list marker. The spelling checker's tags do not.
 fn is_body_tag(tag: &gtk::TextTag) -> bool {
     tag.name().is_some_and(|name| {
         STYLES.contains(&name.as_str())
             || BLOCKS.contains(&name.as_str())
+            || ALIGNS.contains(&name.as_str())
+            || quote_depth(&name).is_some()
             || name == MARKER
             || name.starts_with(LINK)
+            || name.starts_with(COLOR)
+            || name.starts_with(HIGHLIGHT)
+            || name.starts_with(FONT)
+            || name.starts_with(SIZE)
     })
 }
 
@@ -216,10 +485,19 @@ pub fn style_at(iter: &gtk::TextIter) -> (Style, Option<String>) {
             "bold" => style.bold = true,
             "italic" => style.italic = true,
             "strike" => style.strike = true,
+            "underline" => style.underline = true,
             "code" => style.code = true,
             other => {
                 if let Some(url) = other.strip_prefix(LINK) {
                     link = Some(url.to_string());
+                } else if let Some(hex) = other.strip_prefix(COLOR) {
+                    style.color = parse_color(hex);
+                } else if let Some(hex) = other.strip_prefix(HIGHLIGHT) {
+                    style.highlight = parse_color(hex);
+                } else if let Some(family) = other.strip_prefix(FONT) {
+                    style.font = Font::ALL.into_iter().find(|f| f.name() == family);
+                } else if let Some(points) = other.strip_prefix(SIZE) {
+                    style.size = points.parse().ok();
                 }
             }
         }
@@ -242,20 +520,141 @@ pub fn style_before(iter: &gtk::TextIter) -> (Style, Option<String>) {
     {
         return (Style::default(), None);
     }
-    style_at(&probe)
+    let (style, link) = style_at(&probe);
+    // Typing at either edge of a link leaves it: the link goes on only
+    // where the characters on both sides carry it.
+    let link = link.filter(|url| {
+        let mut before = *iter;
+        before.backward_char()
+            && style_at(&before).1.as_deref() == Some(url.as_str())
+            && style_at(iter).1.as_deref() == Some(url.as_str())
+    });
+    (style, link)
+}
+
+/// Takes the line's kind tags off, leaving its text alone: a bullet or
+/// number whose marker an Undo took out is a plain line again.
+pub fn clear_kind(buffer: &gtk::TextBuffer, line: i32) {
+    if let Some((start, end)) = line_bounds(buffer, line) {
+        for tag in BLOCKS {
+            buffer.remove_tag_by_name(tag, &start, &end);
+        }
+    }
 }
 
 /// The kind of line `line`.
 pub fn kind_at(buffer: &gtk::TextBuffer, line: i32) -> BlockKind {
-    let Some(start) = buffer.iter_at_line(line) else {
-        return BlockKind::Paragraph;
-    };
-    for tag in start.tags() {
-        if let Some(kind) = tag.name().as_deref().and_then(block_kind) {
-            return kind;
-        }
+    buffer
+        .iter_at_line(line)
+        .map_or(BlockKind::Paragraph, |start| kind_of(&start))
+}
+
+/// The kind of line the character at `iter` carries.
+pub fn kind_of(iter: &gtk::TextIter) -> BlockKind {
+    iter.tags()
+        .iter()
+        .find_map(|tag| tag.name().as_deref().and_then(block_kind))
+        .unwrap_or(BlockKind::Paragraph)
+}
+
+/// The depth a quote tag name stands for.
+fn quote_depth(name: &str) -> Option<u8> {
+    name.strip_prefix(QUOTE)?.parse().ok()
+}
+
+/// How many quotes deep the character at `iter` is.
+pub fn quote_of(iter: &gtk::TextIter) -> u8 {
+    iter.tags()
+        .iter()
+        .filter_map(|tag| quote_depth(&tag.name()?))
+        .max()
+        .unwrap_or(0)
+}
+
+/// How many quotes deep `line` is, 0 for the writer's own words. A line
+/// with no words has no character to carry the tag and reads as 0.
+pub fn quote_at(buffer: &gtk::TextBuffer, line: i32) -> u8 {
+    buffer
+        .iter_at_line(line)
+        .map_or(0, |start| quote_of(&start))
+}
+
+/// The tag for a line `depth` quotes deep, made the first time that depth
+/// is used, if it is quoted at all.
+pub fn quote_tag(buffer: &gtk::TextBuffer, depth: u8) -> Option<gtk::TextTag> {
+    if depth == 0 {
+        return None;
     }
-    BlockKind::Paragraph
+    let name = format!("{QUOTE}{depth}");
+    let table = buffer.tag_table();
+    if let Some(tag) = table.lookup(&name) {
+        return Some(tag);
+    }
+    let tag = gtk::TextTag::builder()
+        .name(&name)
+        .left_margin(26 * i32::from(depth.min(MAX_INDENT)))
+        .foreground("#777777")
+        .style(pango::Style::Italic)
+        .build();
+    table.add(&tag);
+    // A tag made late outranks the links made before it and would grey a
+    // quoted link; it takes the place after the deepest one made at start.
+    if depth > MAX_INDENT
+        && let Some(last) = table.lookup(&format!("{QUOTE}{MAX_INDENT}"))
+    {
+        tag.set_priority(last.priority() + 1);
+    }
+    Some(tag)
+}
+
+/// Makes `line` `depth` quotes deep, replacing the depth it had.
+pub fn set_quote(buffer: &gtk::TextBuffer, line: i32, depth: u8) {
+    let Some((start, end)) = line_bounds(buffer, line) else {
+        return;
+    };
+    let new = quote_tag(buffer, depth);
+    let mut tags = Vec::new();
+    buffer.tag_table().foreach(|tag| {
+        if tag.name().is_some_and(|name| quote_depth(&name).is_some()) {
+            tags.push(tag.clone());
+        }
+    });
+    for tag in tags {
+        buffer.remove_tag(&tag, &start, &end);
+    }
+    if let Some(tag) = new {
+        buffer.apply_tag(&tag, &start, &end);
+    }
+}
+
+/// Makes `line` sit across the width as `align` says. The newline carries
+/// the tag too: an empty line then keeps its alignment, and Enter at the
+/// end of one passes it to the next, since the inserted break inherits
+/// the tags on both sides of it.
+pub fn set_align(buffer: &gtk::TextBuffer, line: i32, align: Align) {
+    let Some((start, mut end)) = line_bounds(buffer, line) else {
+        return;
+    };
+    if !end.is_end() {
+        end.forward_char();
+    }
+    for name in ALIGNS {
+        buffer.remove_tag_by_name(name, &start, &end);
+    }
+    if let Some(tag) = align_tag(align) {
+        buffer.apply_tag_by_name(tag, &start, &end);
+    }
+}
+
+/// The alignment of `line`, left when nothing says otherwise.
+pub fn align_at(buffer: &gtk::TextBuffer, line: i32) -> Align {
+    buffer.iter_at_line(line).map_or(Align::Left, |start| {
+        start
+            .tags()
+            .iter()
+            .find_map(|tag| tag.name().as_deref().and_then(align_of))
+            .unwrap_or_default()
+    })
 }
 
 /// The start and end of `line`, whole.
@@ -308,6 +707,8 @@ pub fn set_kind(buffer: &gtk::TextBuffer, line: i32, kind: BlockKind) {
     let Some((start, _)) = line_bounds(buffer, line) else {
         return;
     };
+    // The marker is new text and carries no quote of its own.
+    let quote = quote_at(buffer, line);
     // Out with the old marker, so a bullet does not keep a number.
     let text_at = text_start(buffer, line);
     if text_at.offset() > start.offset() {
@@ -327,6 +728,9 @@ pub fn set_kind(buffer: &gtk::TextBuffer, line: i32, kind: BlockKind) {
     }
     if let Some((start, end)) = line_bounds(buffer, line) {
         buffer.apply_tag_by_name(block_tag(kind), &start, &end);
+    }
+    if quote > 0 {
+        set_quote(buffer, line, quote);
     }
 }
 
@@ -349,9 +753,10 @@ pub fn renumber(buffer: &gtk::TextBuffer, first: i32, last: i32) -> usize {
     while line < count {
         looked += 1;
         if kind_at(buffer, line) != BlockKind::Numbered {
-            // Past the edit, a line out of the list ends the work: any
-            // list after it starts at one of its own accord.
-            if line >= last {
+            // Past the edit, a line out of the list ends the work. The
+            // edit's own last line does not: it may just have left the
+            // list, and the items after it now count from one.
+            if line > last {
                 break;
             }
             number = 0;
@@ -368,12 +773,16 @@ pub fn renumber(buffer: &gtk::TextBuffer, first: i32, last: i32) -> usize {
             line += 1;
             continue;
         }
+        let quote = quote_at(buffer, line);
         let (mut from, mut to) = (start, marker);
         buffer.delete(&mut from, &mut to);
         let mut at = buffer
             .iter_at_line(line)
             .unwrap_or_else(|| buffer.end_iter());
         buffer.insert_with_tags_by_name(&mut at, &wanted, &[MARKER, "numbered"]);
+        if quote > 0 {
+            set_quote(buffer, line, quote);
+        }
         line += 1;
     }
     looked
@@ -438,11 +847,10 @@ pub fn read_line(buffer: &gtk::TextBuffer, anchors: &Anchors, line: i32) -> Opti
         push_text(&mut spans, &text[from..], style, &link);
         iter = next;
     }
-    // The buffer holds a quoted paragraph as a quote and a quoted list
-    // as the list alone, which is what a line in the editor can say.
     Some(Block {
         kind,
-        quoted: kind == BlockKind::Quote,
+        quote: quote_at(buffer, line),
+        align: align_at(buffer, line),
         spans,
     })
 }
@@ -535,12 +943,8 @@ pub fn write(
                     names.push(name);
                 }
             }
-            let link = span
-                .link
-                .as_ref()
-                .and_then(|url| link_tag(buffer, url).name())
-                .map(|name| name.to_string());
-            if let Some(name) = &link {
+            let owned = dynamic_tags(buffer, span);
+            for name in &owned {
                 names.push(name);
             }
             buffer.insert_with_tags_by_name(&mut at, &span.text, &names);
@@ -552,6 +956,13 @@ pub fn write(
         {
             buffer.apply_tag_by_name(tag, &start, &end);
         }
+        set_quote(buffer, buffer.line_count() - 1, block.quote);
+    }
+    // The break ending each line is the separator of the block that
+    // follows, written only on the next pass of the loop: the alignment
+    // goes on once the whole text is there, or it never reaches it.
+    for (index, block) in body.blocks.iter().enumerate() {
+        set_align(buffer, index as i32, block.align);
     }
     buffer.place_cursor(&buffer.start_iter());
 }
@@ -567,7 +978,7 @@ pub fn insert(buffer: &gtk::TextBuffer, body: &RichBody) {
     let mut at = buffer.iter_at_mark(&buffer.get_insert());
     let empty = is_empty_line(buffer, at.line());
     let here = kind_at(buffer, at.line());
-    let mut lines: Vec<(i32, BlockKind)> = Vec::new();
+    let mut lines: Vec<(i32, BlockKind, u8)> = Vec::new();
     for (index, block) in body.blocks.iter().enumerate() {
         if index > 0 {
             buffer.insert(&mut at, "\n");
@@ -577,7 +988,7 @@ pub fn insert(buffer: &gtk::TextBuffer, body: &RichBody) {
         } else {
             block.kind
         };
-        lines.push((at.line(), kind));
+        lines.push((at.line(), kind, block.quote));
         insert_spans(buffer, &mut at, &block.spans, kind);
     }
     // The mark holds the end while the markers go in and move it along.
@@ -587,8 +998,9 @@ pub fn insert(buffer: &gtk::TextBuffer, body: &RichBody) {
         lines.last().map_or(0, |l| l.0),
     );
     let skip = if empty { 0 } else { 1 };
-    for (line, kind) in lines.into_iter().skip(skip) {
+    for (line, kind, depth) in lines.into_iter().skip(skip) {
         set_kind(buffer, line, kind);
+        set_quote(buffer, line, depth);
     }
     renumber(buffer, first, last);
     buffer.place_cursor(&buffer.iter_at_mark(&end));
@@ -659,6 +1071,8 @@ pub fn rewrite(
     let last = first + body.blocks.len().max(1) as i32 - 1;
     for (index, block) in body.blocks.iter().enumerate() {
         set_kind(buffer, first + index as i32, block.kind);
+        set_align(buffer, first + index as i32, block.align);
+        set_quote(buffer, first + index as i32, block.quote);
     }
     renumber(buffer, first, last);
     buffer.place_cursor(&buffer.iter_at_mark(&end));
@@ -709,12 +1123,10 @@ pub fn insert_spans(
                 names.push(name);
             }
         }
-        let link = span
-            .link
-            .as_ref()
-            .and_then(|url| link_tag(buffer, url).name())
-            .map(|name| name.to_string());
-        if let Some(name) = &link {
+        // Dynamic tags (the link, the colors) own their names here so the
+        // references in `names` stay valid through the insertion.
+        let owned = dynamic_tags(buffer, span);
+        for name in &owned {
             names.push(name);
         }
         buffer.insert_with_tags_by_name(at, &span.text, &names);
@@ -926,6 +1338,7 @@ pub fn has(style: Style, name: &str) -> bool {
         "bold" => style.bold,
         "italic" => style.italic,
         "strike" => style.strike,
+        "underline" => style.underline,
         "code" => style.code,
         _ => false,
     }
@@ -974,31 +1387,48 @@ mod tests {
             );
             return;
         }
-        #[cfg(target_os = "linux")]
+        // GTK's win32 backend can end up with no monitors, as under a
+        // disconnected remote session, and gdk_popup_present dereferences
+        // the empty list's missing primary monitor. Any popover crash is
+        // the app's, not the check's, so the checks stop here.
+        let has_monitors = gtk::gdk::Display::default()
+            .map(|display| display.monitors().n_items() > 0)
+            .unwrap_or(false);
+        if !has_monitors {
+            eprintln!("skipping: the display reports no monitors, so GTK checks cannot run");
+            return;
+        }
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         crate::web::check_scheme_after_last_view_closes();
         #[cfg(target_os = "linux")]
         crate::web::check_only_a_click_leaves_the_page();
         crate::ui::conversation::check_custom_theme_accent();
+        crate::ui::translation::check_height_follows_width();
         let context = gtk::glib::MainContext::default();
         context.block_on(async {
             let other = context.spawn_local(async {});
             super::super::checks::closing_releases_the_body().await;
             crate::ui::window::check_released().await;
+            crate::ui::window::checks::run().await;
             crate::web::frame::check().await;
             crate::ui::calendar::time_grid::check_clock().await;
             crate::ui::calendar::time_grid::check_motion().await;
             crate::ui::calendar::time_grid::check_ghost();
+            crate::ui::calendar::checks::run().await;
             crate::ui::calendar::check_undo_shortcut().await;
             crate::ui::window::check_runs_outlive_the_window().await;
             crate::ui::window::check_smart_folder().await;
             crate::ui::window::room::check_panes().await;
             crate::ui::conversation::checks::metadata_preserves_disclosures().await;
             crate::ui::calendar::check_meeting_pick().await;
+            crate::ui::conversation::checks::menu_button_asks_for_the_menu().await;
+            crate::ui::signature_paste::checks::a_paste_through_the_clipboard().await;
             other
                 .await
                 .expect("another GTK task finishes during the frame check");
         });
         a_body_reads_back_the_same();
+        alignment_reads_back_and_follows_the_newline();
         list_markers_stay_out_of_the_text();
         a_line_changes_kind_and_the_numbers_follow();
         typing_after_styled_words_carries_the_style_on();
@@ -1008,9 +1438,16 @@ mod tests {
         a_quoted_picture_keeps_its_words();
         a_picture_gdk_cannot_read_itself_waits_in_a_placeholder();
         super::super::editor::checks::run();
+        super::super::fixes::run();
+        crate::app::checks::run();
+        crate::ui::theme_gallery::checks::run();
+        crate::ui::contacts::checks::run();
+        crate::ui::autocomplete::checks::run();
         super::super::clipboard::checks::run();
         super::super::spell::checks::run();
+        super::super::recipients::checks::run();
         crate::ui::assistant::checks::run();
+        crate::ui::invitation::checks::run();
         crate::ui::calendar::pager::checks::run();
         crate::ui::calendar::popover::checks::run();
         crate::ui::calendar::agenda::checks::run();
@@ -1019,6 +1456,8 @@ mod tests {
         crate::ui::checks::run();
         crate::ui::thread_list::checks::run();
         crate::ui::sidebar::checks::run();
+        crate::ui::undo_lane::checks::run();
+        crate::ui::tasks::checks::run();
         crate::ui::disclosure::checks::run();
         crate::ui::preferences::space::checks::run();
         crate::ui::preferences::dialog::checks::run();
@@ -1028,8 +1467,8 @@ mod tests {
         crate::ui::route_page::checks::run();
         crate::ui::gmail_password_page::checks::run();
         crate::ui::goa_page::checks::run();
-        crate::ui::window::goa_banner::checks::run();
         crate::ui::preferences::google_route::checks::run();
+        super::super::fixes::finish();
         // The extraction script needs a real engine to run in, and this
         // is the one test binary that starts one.
         an_unsubscribe_page_reads_back_as_its_fixture();
@@ -1043,39 +1482,50 @@ mod tests {
     /// to the script that stops matching them shows up here rather than
     /// on somebody's newsletter.
     fn an_unsubscribe_page_reads_back_as_its_fixture() {
-        use crate::unsubscribe_page::{
-            Browser, Outcome, PageBrowser, PageForm, Pick, Waits, finish, pick, prepare, says_done,
+        use crate::unsubscribe_page::{PageBrowser, Waits};
+        use mailrs_client::unsubscribe_page::{
+            Browser, Outcome, PageForm, Pick, finish, pick, prepare, says_done,
         };
         use std::time::Duration;
 
-        const DIR: &str = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/unsubscribe_page/fixtures/"
-        );
+        // A file address on Windows is file:///D:/..., on Unix file:///.
+        fn page_url(name: &str) -> String {
+            let dir = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../client/src/unsubscribe_page/fixtures/"
+            )
+            .replace('\\', "/");
+            let slashes = if dir.starts_with('/') {
+                "file://"
+            } else {
+                "file:///"
+            };
+            format!("{slashes}{dir}{name}.html")
+        }
         let pages = [
             (
                 "one_button",
-                include_str!("../../unsubscribe_page/fixtures/one_button.json"),
+                include_str!("../../../../client/src/unsubscribe_page/fixtures/one_button.json"),
             ),
             (
                 "email_confirm",
-                include_str!("../../unsubscribe_page/fixtures/email_confirm.json"),
+                include_str!("../../../../client/src/unsubscribe_page/fixtures/email_confirm.json"),
             ),
             (
                 "preferences",
-                include_str!("../../unsubscribe_page/fixtures/preferences.json"),
+                include_str!("../../../../client/src/unsubscribe_page/fixtures/preferences.json"),
             ),
             (
                 "reasons",
-                include_str!("../../unsubscribe_page/fixtures/reasons.json"),
+                include_str!("../../../../client/src/unsubscribe_page/fixtures/reasons.json"),
             ),
             (
                 "icon_button",
-                include_str!("../../unsubscribe_page/fixtures/icon_button.json"),
+                include_str!("../../../../client/src/unsubscribe_page/fixtures/icon_button.json"),
             ),
             (
                 "link_only",
-                include_str!("../../unsubscribe_page/fixtures/link_only.json"),
+                include_str!("../../../../client/src/unsubscribe_page/fixtures/link_only.json"),
             ),
         ];
         // The pages come off the disk, so the run's real pauses (half a
@@ -1089,7 +1539,7 @@ mod tests {
             ..Waits::default()
         });
         for (name, written) in pages {
-            let url = format!("file://{DIR}{name}.html");
+            let url = page_url(name);
             let read = glib::MainContext::default()
                 .block_on(browser.load(&url))
                 .unwrap_or_else(|err| panic!("{name}: {err}"));
@@ -1112,7 +1562,7 @@ mod tests {
         // saying "all: no".
         const ME: &str = "david@example.com";
         let read = glib::MainContext::default()
-            .block_on(browser.load(&format!("file://{DIR}in_place.html")))
+            .block_on(browser.load(&page_url("in_place")))
             .expect("in_place loads");
         let Pick::Submit(plan) = pick(&read, ME) else {
             panic!("the rules gave up on in_place: {read:?}");
@@ -1128,7 +1578,7 @@ mod tests {
         // yes in the app's own dialog, so the run answers the page's
         // question with OK, and the page's answer reads as done.
         let read = glib::MainContext::default()
-            .block_on(browser.load(&format!("file://{DIR}asks_first.html")))
+            .block_on(browser.load(&page_url("asks_first")))
             .expect("asks_first loads");
         let Pick::Submit(plan) = pick(&read, ME) else {
             panic!("the rules gave up on asks_first: {read:?}");
@@ -1141,7 +1591,7 @@ mod tests {
         // A page with no form, only a link that reads as leaving. The
         // link is pressed once and the page it leads to is read.
         let read = glib::MainContext::default()
-            .block_on(browser.load(&format!("file://{DIR}link_only.html")))
+            .block_on(browser.load(&page_url("link_only")))
             .expect("link_only loads");
         let Pick::Submit(plan) = pick(&read, ME) else {
             panic!("the rules gave up on link_only: {read:?}");
@@ -1155,7 +1605,7 @@ mod tests {
         // A page whose answer arrives a second after the press, in the
         // same page. The run reads it again rather than calling it
         // unclear.
-        let url = format!("file://{DIR}late_answer.html");
+        let url = page_url("late_answer");
         let ended = glib::MainContext::default().block_on(async {
             let prepared = prepare(&browser, None, &url, ME).await;
             finish(&browser, &prepared).await
@@ -1169,7 +1619,8 @@ mod tests {
     /// quits, one more for each such page an Auto-Unsubscribe run meets.
     #[cfg(target_os = "linux")]
     fn a_hung_page_goes_with_its_browser() {
-        use crate::unsubscribe_page::{Browser, PageBrowser, PageError, Waits};
+        use crate::unsubscribe_page::{PageBrowser, Waits};
+        use mailrs_client::unsubscribe_page::{Browser, PageError};
         use std::time::Duration;
         use webkit::prelude::*;
 
@@ -1184,7 +1635,7 @@ mod tests {
         let url = concat!(
             "file://",
             env!("CARGO_MANIFEST_DIR"),
-            "/src/unsubscribe_page/fixtures/hangs.html"
+            "/../client/src/unsubscribe_page/fixtures/hangs.html"
         );
         let read = glib::MainContext::default().block_on(browser.load(url));
         assert_eq!(read, Err(PageError::Timeout));
@@ -1214,7 +1665,7 @@ mod tests {
 
     fn body() -> RichBody {
         RichBody::from_markdown(
-            "Hi **Ann**, see [the menu](https://e.com).\nFriday works.\n\n- soup\n- salad\n\n1. first\n2. second\n\n> quoted\n\n# Title",
+            "Hi **Ann**, see [the menu](https://e.com).\nFriday <u>works</u>, <span style=\"color:#ff0000;background-color:#ffff00\">hot</span> it is.\n\n- soup\n- salad\n\n1. first\n2. second\n\n> quoted\n\n# Title",
         )
     }
 
@@ -1228,7 +1679,7 @@ mod tests {
         // Lines with text or pictures must retain their quote marks.
         for block in &mut expected.blocks {
             if block.kind == BlockKind::Paragraph && block.spans.is_empty() {
-                block.quoted = false;
+                block.quote = 0;
             }
         }
         assert_eq!(read_back, expected, "{}", read_back.to_markdown());
@@ -1238,6 +1689,48 @@ mod tests {
             "{}",
             read_back.to_html()
         );
+    }
+
+    fn alignment_reads_back_and_follows_the_newline() {
+        let (view, buffer, mut anchors) = buffer();
+        let mut doc = RichBody::default();
+        for (text, align) in [
+            ("centered", Align::Center),
+            ("plain", Align::Left),
+            ("right", Align::Right),
+        ] {
+            doc.blocks.push(
+                Block::new(
+                    BlockKind::Paragraph,
+                    vec![mailrs_client::richtext::Span::plain(text)],
+                )
+                .aligned(align),
+            );
+        }
+        write(&view, &doc, &[], &mut anchors);
+        assert_eq!(align_at(&buffer, 0), Align::Center);
+        assert_eq!(align_at(&buffer, 1), Align::Left);
+        assert_eq!(align_at(&buffer, 2), Align::Right);
+        // A newline at the end of a centered line centers the empty line
+        // it opens: the break inherits the tag the old newline carries.
+        let mut at = buffer.iter_at_line(1).unwrap();
+        at.backward_char();
+        buffer.insert(
+            &mut at, "
+",
+        );
+        assert_eq!(align_at(&buffer, 1), Align::Center);
+        // Typing on the new line keeps the alignment, and another line
+        // kind reads beside it.
+        let mut start = buffer.iter_at_line(1).unwrap();
+        buffer.insert(&mut start, "more");
+        assert_eq!(align_at(&buffer, 1), Align::Center);
+        // Left is the absence of a tag, so it clears again.
+        set_align(&buffer, 1, Align::Left);
+        assert_eq!(align_at(&buffer, 1), Align::Left);
+        let read_back = read(&buffer, &anchors);
+        assert_eq!(read_back.blocks[0].align, Align::Center);
+        assert_eq!(read_back.blocks[1].align, Align::Left);
     }
 
     fn list_markers_stay_out_of_the_text() {
@@ -1255,7 +1748,7 @@ mod tests {
         for text in ["one", "two", "three"] {
             body.blocks.push(Block::new(
                 BlockKind::Numbered,
-                vec![crate::richtext::Span::plain(text)],
+                vec![mailrs_client::richtext::Span::plain(text)],
             ));
         }
         write(&view, &body, &[], &mut anchors);
@@ -1263,13 +1756,16 @@ mod tests {
             read(&buffer, &anchors).to_plain(),
             "1. one\n2. two\n3. three"
         );
-        set_kind(&buffer, 0, BlockKind::Quote);
-        renumber(&buffer, 0, 0);
+        // The quoted item and the writer's own are two lists, each from 1.
+        set_quote(&buffer, 0, 1);
         assert_eq!(
             read(&buffer, &anchors).to_plain(),
-            "> one\n1. two\n2. three"
+            "> 1. one\n1. two\n2. three"
         );
-        assert_eq!(kind_at(&buffer, 0), BlockKind::Quote);
+        assert_eq!(kind_at(&buffer, 0), BlockKind::Numbered);
+        assert_eq!(quote_at(&buffer, 0), 1);
+        set_quote(&buffer, 0, 2);
+        assert_eq!(read(&buffer, &anchors).blocks[0].quote, 2);
     }
 
     fn an_inserted_body_lands_at_the_cursor() {
@@ -1302,7 +1798,7 @@ mod tests {
         let attachment = OutgoingAttachment {
             filename: "dot.png".into(),
             mime_type: "image/png".into(),
-            data: pixel.save_to_png_bytes().into(),
+            data: mailrs_client::compose::FileBytes::holding(pixel.save_to_png_bytes()),
             content_id: Some("dot@mailrs".into()),
         };
         let mut body = RichBody::from_markdown("Look **here** and there");
@@ -1356,10 +1852,15 @@ mod tests {
     fn a_quoted_picture_keeps_its_words() {
         const LOGO: &str = "https://example.invalid/Logo.jpg";
         let (view, buffer, mut anchors) = buffer();
-        let body =
-            RichBody::from_markdown(&format!("> ![Logo]({LOGO})\n> - ![List]({LOGO})\n> # ![Big]({LOGO})"));
+        let body = RichBody::from_markdown(&format!(
+            "> ![Logo]({LOGO})\n> - ![List]({LOGO})\n> # ![Big]({LOGO})"
+        ));
         assert!(
-            body.blocks.iter().all(|block| block.is_quote()),
+            // Blank lines stay unquoted in the model; the writers quote them.
+            body.blocks
+                .iter()
+                .filter(|b| !b.is_blank())
+                .all(|block| block.is_quote()),
             "the quote holds the list and the heading too: {}",
             body.to_markdown()
         );
@@ -1422,5 +1923,17 @@ mod tests {
             (Style::default(), None)
         );
         assert_eq!(style_before(&buffer.start_iter()), (Style::default(), None));
+        // A colored word passes its colors on the same way.
+        write(
+            &view,
+            &RichBody::from_markdown(
+                "<span style=\"color:#ff0000;background-color:#00ff00\">hot</span>",
+            ),
+            &[],
+            &mut anchors,
+        );
+        let (style, _) = style_before(&buffer.end_iter());
+        assert_eq!(style.color, Some([0xff, 0x00, 0x00]));
+        assert_eq!(style.highlight, Some([0x00, 0xff, 0x00]));
     }
 }

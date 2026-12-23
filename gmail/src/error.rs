@@ -47,6 +47,9 @@ pub enum GmailError {
     TooLarge { limit: usize },
     #[error("could not decode Gmail response: {0}")]
     Decode(String),
+    /// A change the app refused before sending, in the reader's language.
+    #[error("{0}")]
+    Invalid(String),
     #[error("OAuth flow failed: {0}")]
     OAuth(String),
     #[error("keyring error: {0}")]
@@ -131,7 +134,13 @@ impl GmailError {
 
 impl From<reqwest::Error> for GmailError {
     fn from(err: reqwest::Error) -> Self {
-        if err.is_decode() {
+        // Without the address, which can hold a search or a mail address.
+        let err = err.without_url();
+        // reqwest also calls a body cut short a decode error. Only an answer
+        // that came whole and would not parse is one; a send whose answer
+        // was cut may have gone out.
+        let whole = std::error::Error::source(&err).is_some_and(|s| s.is::<serde_json::Error>());
+        if err.is_decode() && whole {
             GmailError::Decode(err.to_string())
         } else {
             GmailError::Network(err.to_string())
@@ -142,6 +151,17 @@ impl From<reqwest::Error> for GmailError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_request_does_not_keep_its_address() {
+        let err = reqwest::Client::new()
+            .get("http://127.0.0.1:1/messages?q=secret")
+            .send()
+            .await
+            .unwrap_err();
+        let shown = GmailError::from(err).to_string();
+        assert!(!shown.contains("secret"), "{shown}");
+    }
 
     #[test]
     fn a_refusal_in_googles_json_says_googles_message() {

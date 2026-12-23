@@ -51,14 +51,18 @@ impl AccountSync {
                 self.words_unsupported.store(true, Ordering::Relaxed);
                 return Ok(false);
             }
-            // The sign-in, the network or a request to slow down: the
-            // engine waits and this page is asked for again.
-            Err(
-                err @ (BackendError::NeedsReauth
-                | BackendError::Offline(_)
-                | BackendError::RateLimited(_)
-                | BackendError::NeedsPermission),
-            ) => return Err(err.into()),
+            // The sign-in, the network, the server's own trouble or a
+            // request to slow down: the engine waits and this page is asked
+            // for again.
+            Err(err)
+                if err.is_transient()
+                    || matches!(
+                        err,
+                        BackendError::NeedsReauth | BackendError::NeedsPermission
+                    ) =>
+            {
+                return Err(err.into());
+            }
             // Anything else would refuse this page again each time; its
             // messages keep their previews this run and the next page goes.
             Err(err) => {

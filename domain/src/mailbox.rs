@@ -28,19 +28,28 @@ pub enum Provider {
     /// A server that speaks JMAP (RFC 8620, RFC 8621) for mail. Who runs it,
     /// such as Fastmail or Stalwart, is the account's provider name.
     Jmap,
+    /// An on-premises Exchange server, over Exchange Web Services with
+    /// NTLM, Negotiate or Basic sign-in. Microsoft 365 uses Graph instead.
+    Ews,
     /// A CalDAV server on its own: calendars and no mail. The account is
     /// named for its user on its host rather than by a mail address.
     CalDav,
+    /// The holder of calendars subscribed to by link. It is no account
+    /// the person signs in to: one row keeps the subscriptions' calendars
+    /// and events in the store, and the app never lists it as an account.
+    Feeds,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 6] = [
+    pub const ALL: [Provider; 8] = [
         Provider::Gmail,
         Provider::Imap,
         Provider::Microsoft,
         Provider::Pop3,
         Provider::Jmap,
+        Provider::Ews,
         Provider::CalDav,
+        Provider::Feeds,
     ];
 
     /// The stored form, in `accounts.provider`.
@@ -51,7 +60,9 @@ impl Provider {
             Provider::Microsoft => "microsoft",
             Provider::Pop3 => "pop3",
             Provider::Jmap => "jmap",
+            Provider::Ews => "ews",
             Provider::CalDav => "caldav",
+            Provider::Feeds => "feeds",
         }
     }
 
@@ -65,7 +76,9 @@ impl Provider {
             Provider::Microsoft => "Microsoft",
             Provider::Pop3 => "POP3",
             Provider::Jmap => "JMAP",
+            Provider::Ews => "Exchange",
             Provider::CalDav => "CalDAV",
+            Provider::Feeds => "Calendar links",
         }
     }
 
@@ -73,7 +86,14 @@ impl Provider {
     /// has none, so it is listed with the calendars and nowhere mail
     /// is: not in the mail sidebar, the From list or a search.
     pub fn serves_mail(self) -> bool {
-        self != Provider::CalDav
+        !matches!(self, Provider::CalDav | Provider::Feeds)
+    }
+
+    /// Whether the person signed in to an account of this provider. The
+    /// subscriptions' holder is no account: Preferences, the account
+    /// pickers and the assistant leave it out.
+    pub fn is_account(self) -> bool {
+        self != Provider::Feeds
     }
 }
 
@@ -360,6 +380,15 @@ mod tests {
     }
 
     #[test]
+    fn an_exchange_provider_is_stored_and_read_back() {
+        assert_eq!(Provider::Ews.as_str(), "ews");
+        assert_eq!("ews".parse::<Provider>().unwrap(), Provider::Ews);
+        assert_eq!(Provider::Ews.name(), "Exchange");
+        assert!(Provider::ALL.contains(&Provider::Ews));
+        assert!(Provider::Ews.serves_mail());
+    }
+
+    #[test]
     fn a_jmap_provider_is_stored_and_read_back() {
         assert_eq!(Provider::Jmap.as_str(), "jmap");
         assert_eq!("jmap".parse::<Provider>().unwrap(), Provider::Jmap);
@@ -368,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn caldav_is_stored_and_read_back_and_is_the_one_provider_with_no_mail() {
+    fn caldav_is_stored_and_read_back_and_only_it_and_the_feeds_holder_have_no_mail() {
         assert_eq!(Provider::CalDav.as_str(), "caldav");
         assert_eq!("caldav".parse::<Provider>().unwrap(), Provider::CalDav);
         assert_eq!(Provider::CalDav.name(), "CalDAV");
@@ -376,7 +405,7 @@ mod tests {
             .into_iter()
             .filter(|p| !p.serves_mail())
             .collect();
-        assert_eq!(without_mail, [Provider::CalDav]);
+        assert_eq!(without_mail, [Provider::CalDav, Provider::Feeds]);
     }
 
     #[test]

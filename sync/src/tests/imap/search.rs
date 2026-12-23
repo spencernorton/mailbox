@@ -151,6 +151,34 @@ async fn a_search_past_the_window_asks_the_server() {
     assert_eq!(ids(&searched.refs), ["Archive/1006/1"]);
 }
 
+/// One folder the account may see and not read must not make every search
+/// of the account local only.
+#[tokio::test]
+async fn a_search_past_a_folder_the_server_will_not_open_finds_the_rest() {
+    let h = imap_harness().await;
+    h.imap.add_mailbox("Shared", None);
+    h.imap.deliver_flagged(
+        "Archive",
+        &message("old", "Kites of 2025", ""),
+        &["\\Seen"],
+        days_ago(400),
+    );
+    h.bootstrap().await;
+    h.imap.fail_on(
+        "select Shared",
+        mailrs_imap::ImapError::Refused("NO [NOPERM] no read right".into()),
+    );
+
+    let searched = h
+        .sync
+        .search_tree(&Query::Term(Term::Subject("kites".into())), 10)
+        .await
+        .unwrap();
+
+    assert!(!searched.store_only);
+    assert_eq!(ids(&searched.refs), ["Archive/1006/1"]);
+}
+
 #[tokio::test]
 async fn a_name_beyond_ascii_reaches_the_server_in_one_mailbox() {
     let h = imap_harness().await;
@@ -355,6 +383,45 @@ async fn a_folder_the_server_cannot_search_ends_its_listing() {
     .expect("the listing ends");
 
     assert!(listing.is_ok());
+}
+
+/// A folder account has an Archive folder, so Archive lists that folder
+/// alone. Mail in a folder the person made is not archived mail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_lists_the_archive_folder_and_not_the_persons_own_folders() {
+    let h = imap_harness().await;
+    h.imap.add_mailbox("Check later", None);
+    h.imap.deliver_flagged(
+        "Archive",
+        &message("kept", "Archived mail", ""),
+        &["\\Seen"],
+        days_ago(1),
+    );
+    h.imap.deliver_flagged(
+        "Check later",
+        &message("later", "Check later mail", ""),
+        &["\\Seen"],
+        days_ago(1),
+    );
+    h.bootstrap().await;
+    h.sync.follow_mailbox("Check later").await.unwrap();
+    let (lists, scope) = listings(&h).await;
+    let archive = Mailbox::Folder {
+        account_id: Some(h.account_id),
+        folder: Folder::Archive,
+    };
+    let view = View {
+        now: crate::now_millis(),
+        ..View::default()
+    };
+
+    let listing = lists
+        .list(&archive, &scope, &view, Loaded::nothing())
+        .await
+        .unwrap();
+
+    let subjects: Vec<_> = listing.rows.iter().map(|r| r.subject.as_str()).collect();
+    assert_eq!(subjects, ["Archived mail"]);
 }
 
 /// An account whose search fails is listed once, with a notice, and not

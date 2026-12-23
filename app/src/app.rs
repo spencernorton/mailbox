@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -10,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use adw::prelude::*;
 use gtk::{gio, glib};
+#[cfg(not(windows))]
 use ksni::TrayMethods;
 use mailrs_domain::translate::{fill, gettext};
 use mailrs_domain::{Account, AccountId, Address, ChangeEvent, Label, Provider};
@@ -17,16 +19,16 @@ use mailrs_store::{accounts, labels, messages};
 use mailrs_sync::{History, MovedFrom};
 
 use crate::app::announce::announced;
-use crate::compose::Identity;
-use crate::core::Core;
-use crate::notify;
-use crate::permission::{Occasion, Permission};
-use crate::settings::{Change, ColorScheme, Effect, Effects, Settings};
 use crate::tray::{AccountUnread, MailTray, TrayCommand};
 use crate::ui::autocomplete::{Contacts, Lookup};
 use crate::ui::composer::spell;
 use crate::ui::window::{MainWindow, Notice, Reveal};
-use crate::unread::{Ask, Counted, Counter, Unread};
+use mailrs_client::compose::Identity;
+use mailrs_client::core::Core;
+use mailrs_client::notify;
+use mailrs_client::permission::{Occasion, Permission};
+use mailrs_client::settings::{Change, ColorScheme, Effect, Effects, Settings, TopBarIcon};
+use mailrs_client::unread::{Ask, Counted, Counter, Unread};
 use mailrs_sync::mailbox::Counts;
 
 const BLOCK_REMOTE_RULES: &str = r#"[
@@ -45,13 +47,24 @@ mod mail_file;
 mod notifications;
 mod reminders;
 mod sending;
+pub(crate) use sending::Storing;
 mod storage;
+mod task_reminders;
 mod tray_feed;
 
 pub use composing::Signature;
+#[cfg(windows)]
+pub(crate) use notifications::post_action_notice;
 mod updates;
+mod wake;
 
 type AppAction = Box<dyn Fn(&Rc<App>)>;
+
+type CalendarFile = (
+    PathBuf,
+    Option<(Option<std::time::SystemTime>, u64)>,
+    glib::WeakRef<adw::Window>,
+);
 
 pub struct App {
     pub gio: gio::Application,
@@ -89,7 +102,7 @@ pub struct App {
     through_browser: RefCell<HashSet<AccountId>>,
     microsoft_owners: RefCell<HashMap<AccountId, AccountId>>,
     names: RefCell<HashMap<AccountId, String>>,
-    tray: Arc<Mutex<Option<ksni::Handle<MailTray>>>>,
+    tray: Arc<Mutex<Option<crate::tray::Handle>>>,
     /// The newest count for the tray, All Inboxes and each account's
     /// inbox, which the tray takes in order once it is up.
     tray_unread: tokio::sync::watch::Sender<(i64, Vec<AccountUnread>)>,
@@ -113,7 +126,16 @@ pub struct App {
     /// A calendar file requested on the command line, opened on first
     /// activation.
     pending_file: RefCell<Option<crate::NamedFile>>,
+    /// The Calendar File windows: each file's canonical path, its modified
+    /// time and size when loaded, and its window.
+    calendar_files: RefCell<Vec<CalendarFile>>,
+    /// Set once the Linux tray host appeared and the icon registered;
+    /// Windows starts the icon unconditionally instead.
+    #[cfg(not(windows))]
     tray_started: Cell<bool>,
+    /// A tray host is on the session bus.
+    #[cfg(not(windows))]
+    tray_host: Cell<bool>,
     /// The unread counts the sidebar, the tray and the Dock badge share.
     unread: Rc<Unread<CoreCounts>>,
     dock_badge: dock_badge::Badge,
@@ -122,7 +144,7 @@ pub struct App {
     asked_to_replace: RefCell<std::collections::HashSet<AccountId>>,
     settings: RefCell<Settings>,
     /// Writes each saved change off the main thread.
-    settings_saver: crate::settings::Saver,
+    settings_saver: mailrs_client::settings::Saver,
     /// Where an unreadable settings file went, until the first window says
     /// so.
     settings_broken: RefCell<Option<PathBuf>>,
@@ -131,6 +153,15 @@ pub struct App {
     /// list reloads only after new mail arrives.
     contacts: Contacts,
     pub(crate) contacts_stale: Cell<bool>,
+    /// The People API is off in the person's Google project: the service
+    /// and the address that turns it on, until a read works again.
+    pub contacts_api_off: RefCell<Option<(String, String)>>,
+    /// Whether the Contacts space shows, which answers that with its own
+    /// banner in place of a dialog.
+    pub contacts_visible: Cell<bool>,
+    /// Whether the Tasks space shows, which the window's room follows as it
+    /// does Contacts'.
+    pub tasks_visible: Cell<bool>,
     /// The person heard this run that the Calendar API is off in their
     /// own project. A read that works clears it, so a later switch-off
     /// is told again.
@@ -138,10 +169,20 @@ pub struct App {
     /// Contact photos, read from disk as rows and conversations ask. The
     /// files on disk are known whenever the suggestions load.
     photos: Rc<crate::photos::ContactPhotos>,
-    /// Automatic company logos resolved by sender domain and cached on disk.
-    logos: Rc<crate::sender_logos::SenderLogos>,
+    /// Sender logos, by domain, shown where a contact has no photo.
+    logos: Rc<crate::logos::Logos>,
+    /// Automatic company logos resolved by sender domain and cached on
+    /// disk, shown where there is neither.
+    company_logos: Rc<crate::sender_logos::SenderLogos>,
     /// Messages waiting out the Undo Send delay.
     pending_sends: Cell<usize>,
+    /// Messages whose bytes are being built or written to the outbox, which
+    /// a quit waits for.
+    storing: Cell<usize>,
+    /// Quit has begun: the windows are hidden and what waits is going out.
+    quitting: Cell<bool>,
+    /// A quit is waiting on the question about an open message or form.
+    asking_to_quit: Cell<bool>,
     /// Hunspell dictionaries already read, by the languages they cover.
     /// Every open composer shares them, because reading one is slow; they
     /// go when the last composer using them closes.
@@ -159,9 +200,17 @@ pub struct App {
     /// Finds and installs newer releases. None in the demo and in a cargo
     /// build, which never update.
     updater: Option<Rc<crate::update::Updater>>,
-    plugins: RefCell<crate::plugins::PluginRegistry>,
+    plugins: RefCell<mailrs_client::plugins::PluginRegistry>,
+    /// The socket outside MCP clients call the tools through, while the
+    /// setting is on.
+    mcp_socket: RefCell<Option<mailrs_ai::bridge::Bridge>>,
+    /// Where those calls arrive, to run on the main window.
+    mcp_requests: async_channel::Sender<mailrs_client::assistant::ToolRequest>,
     _hold: gio::ApplicationHoldGuard,
 }
+
+/// The longest a quit waits for the messages it sends on the way out.
+const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 impl App {
     pub fn new(
@@ -172,6 +221,7 @@ impl App {
         file: Option<crate::NamedFile>,
     ) -> Rc<App> {
         let (chosen, picked) = async_channel::unbounded();
+        let (mcp_requests, mcp_calls) = async_channel::unbounded();
         let core_demo = core.demo;
         // Demo mode must not change the real preferences.
         let demo_settings = core
@@ -184,15 +234,22 @@ impl App {
         };
         let opened = Settings::open(&settings_path);
         let counted_by = Rc::clone(&core);
+        let logos = Rc::new(crate::logos::Logos::new(
+            mailrs_client::core::logo_dir(core.demo_folder()),
+            Rc::clone(&core),
+            opened.settings.show_logos,
+        ));
         let storage = storage::ServerSpace::new(storage::CoreStorage(Rc::clone(&core)));
         let app_id = gio_app
             .application_id()
             .map_or_else(|| crate::APP_ID.to_string(), |id| id.to_string());
-        let logo_cache = glib::user_cache_dir()
-            .join(mailrs_sync::config::DIR_NAME)
-            .join("sender-logos");
-        let logos_enabled = !core_demo && opened.settings.company_logos;
-        let logos = crate::sender_logos::SenderLogos::new(logo_cache, Rc::clone(&core), logos_enabled);
+        let company_logos = crate::sender_logos::SenderLogos::new(
+            glib::user_cache_dir()
+                .join(mailrs_sync::config::DIR_NAME)
+                .join("sender-logos"),
+            Rc::clone(&core),
+            !core_demo && opened.settings.company_logos,
+        );
         let app = Rc::new(App {
             gio: gio_app.clone(),
             core,
@@ -222,7 +279,11 @@ impl App {
             shed_generation: Cell::new(0),
             pending_compose: RefCell::new(compose),
             pending_file: RefCell::new(file),
+            calendar_files: RefCell::new(Vec::new()),
+            #[cfg(not(windows))]
             tray_started: Cell::new(false),
+            #[cfg(not(windows))]
+            tray_host: Cell::new(false),
             unread: Unread::new(CoreCounts(counted_by)),
             dock_badge: dock_badge::Badge::new(&app_id),
             asked_to_replace: RefCell::default(),
@@ -232,14 +293,21 @@ impl App {
                 contacts: core_demo,
                 ..opened.settings
             }),
-            settings_saver: crate::settings::Saver::new(settings_path),
+            settings_saver: mailrs_client::settings::Saver::new(settings_path),
             settings_broken: RefCell::new(opened.broken),
             contacts: Rc::new(RefCell::new(Rc::new(Vec::new()))),
             contacts_stale: Cell::new(true),
+            contacts_api_off: RefCell::new(None),
+            contacts_visible: Cell::new(false),
+            tasks_visible: Cell::new(false),
             calendar_api_off_told: Cell::new(false),
             photos: Rc::new(crate::photos::ContactPhotos::new()),
             logos,
+            company_logos,
             pending_sends: Cell::new(0),
+            storing: Cell::new(0),
+            quitting: Cell::new(false),
+            asking_to_quit: Cell::new(false),
             dictionaries: dictionaries::Shared::default(),
             installed_dictionaries: RefCell::new(None),
             scheduler_running: Cell::new(false),
@@ -247,15 +315,22 @@ impl App {
             reminder_wake: RefCell::new(None),
             reminders_running: Cell::new(false),
             updater: crate::update::Updater::for_this_copy(core_demo).map(Rc::new),
-            plugins: RefCell::new(crate::plugins::PluginRegistry::new()),
+            plugins: RefCell::new(mailrs_client::plugins::PluginRegistry::new()),
+            mcp_socket: RefCell::new(None),
+            mcp_requests,
             _hold: gio_app.hold(),
         });
-        crate::locale_time::set_week_start_setting(app.settings.borrow().week_start);
+        mailrs_client::locale_time::set_week_start_setting(app.settings.borrow().week_start);
         crate::clock_format::set_preference(app.settings.borrow().calendar_clock);
         if app.settings.borrow().semantic_search {
             app.core.set_semantic_search(true);
         }
         app.install_actions();
+        // The demo shares the cache folder with the real app, which may
+        // have a program at work on a file in it.
+        if !app.core.demo {
+            mailrs_client::message_actions::sweep(&mailrs_client::message_actions::folder());
+        }
         app.listen();
         app.count_unread();
         app.listen_for_notifications(picked);
@@ -276,21 +351,29 @@ impl App {
         });
         // The tray is a D-Bus service of Linux desktops. macOS has no
         // session bus, and GIO answers a watch on it with a vanished
-        // callback that holds no connection.
+        // callback that holds no connection. Windows always has a
+        // notification area, so the icon goes up at once there.
+        // cfg! over #[cfg] keeps the tray code referenced on macOS,
+        // where nothing else calls it.
+        #[cfg(not(windows))]
         if !app.core.demo && cfg!(target_os = "linux") {
             app.watch_for_tray_host();
+        }
+        #[cfg(windows)]
+        if !app.core.demo {
+            app.start_tray();
         }
         let weak = Rc::downgrade(&app);
         let monitor = gio::NetworkMonitor::default();
         let available = monitor.is_network_available();
         app.core.set_network(available);
-        app.logos.set_online(available);
+        app.company_logos.set_online(available);
         monitor.connect_network_available_notify(move |monitor| {
             let Some(app) = weak.upgrade() else { return };
             let available = monitor.is_network_available();
             // The engine pauses or wakes each account's loop itself.
             app.core.set_network(available);
-            app.logos.set_online(available);
+            app.company_logos.set_online(available);
             if let Some(window) = app.window() {
                 window.calendar.network_changed();
                 if available {
@@ -308,10 +391,12 @@ impl App {
                 app.refresh_calendars();
             }
         });
+        app.watch_for_wake(&monitor);
         app.load_accounts();
         app.start_scheduler();
         app.start_storage_checks();
         app.start_event_reminders();
+        app.start_task_reminders();
         app.watch_contacts();
         app.watch_calendars();
         app.watch_rules();
@@ -320,7 +405,7 @@ impl App {
         let (core, stopped) = (Rc::clone(&app.core), gettext("Stopped before it finished"));
         let weak = Rc::downgrade(&app);
         glib::spawn_future_local(async move {
-            let id = crate::plugins::auto_unsubscribe::ID;
+            let id = mailrs_client::plugins::auto_unsubscribe::ID;
             let failed =
                 core.write(move |c| mailrs_store::plugins::fail_unfinished(c, id, &stopped));
             match failed.await {
@@ -336,21 +421,86 @@ impl App {
                 }
             }
         });
+        app.listen_for_outside_tools(mcp_calls);
+        app.sync_mcp_socket();
         if !app.core.demo {
-            crate::assistant::preload_keys();
-            crate::assistant::sources::skills::shell::clear_leftovers();
+            mailrs_client::assistant::preload_keys();
+            mailrs_client::assistant::sources::skills::shell::clear_leftovers();
         }
         app
+    }
+
+    /// Opens or closes the socket outside MCP clients use, to match the
+    /// setting.
+    pub(crate) fn sync_mcp_socket(self: &Rc<Self>) {
+        if !self.settings().mcp_server {
+            self.mcp_socket.take();
+            return;
+        }
+        let Some(socket) = mailrs_ai::bridge::mcp_socket() else {
+            tracing::warn!("no runtime folder of this user, so the MCP server stays off");
+            return;
+        };
+        let host = mailrs_client::assistant::external::host(self.mcp_requests.clone());
+        let this = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let served = this
+                .core
+                .call(async move { mailrs_ai::bridge::serve_standing(&socket, host).await })
+                .await;
+            match served {
+                // The setting may have gone off while the socket opened.
+                Ok(bridge) if this.settings().mcp_server => {
+                    *this.mcp_socket.borrow_mut() = Some(bridge)
+                }
+                Ok(_) => {}
+                Err(err) => tracing::warn!("the MCP server did not start: {err}"),
+            }
+        });
+    }
+
+    /// Runs the calls outside clients make, one at a time, on the main
+    /// window, which the tools read and act through.
+    fn listen_for_outside_tools(
+        self: &Rc<Self>,
+        calls: async_channel::Receiver<mailrs_client::assistant::ToolRequest>,
+    ) {
+        let weak = Rc::downgrade(self);
+        let on = weak.clone();
+        glib::spawn_future_local(mailrs_client::assistant::external::run_queued(
+            calls,
+            move || on.upgrade().is_some_and(|app| app.settings().mcp_server),
+            move |name, input| {
+                let weak = weak.clone();
+                async move {
+                    let window = weak.upgrade().and_then(|app| app.window());
+                    match window {
+                        Some(window) => {
+                            window
+                                .run_tool(&name, input, std::sync::Arc::default(), true, None)
+                                .await
+                        }
+                        None => mailrs_ai::ToolOutcome::Err(mailrs_domain::brand::renamed(
+                            "Penguin Mail has no window open. Open its window and try again."
+                                .into(),
+                        )),
+                    }
+                }
+            },
+        ));
     }
 
     /// GApplication's activate: the first one is skipped with `--background`.
     pub fn activate(self: &Rc<Self>) {
         if let Some(to) = self.pending_compose.borrow_mut().take() {
             self.skip_first_window.set(false);
-            // Accounts load asynchronously; give them a moment first.
-            let this = Rc::clone(self);
-            glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || {
-                this.compose_to(&to)
+            // The link needs an account to write from, and accounts load
+            // asynchronously, so it waits for the load, not for a timer.
+            let (this, hold) = (Rc::clone(self), self.gio.hold());
+            glib::spawn_future_local(async move {
+                this.accounts_loaded().await;
+                this.compose_to(&to);
+                drop(hold);
             });
             return;
         }
@@ -386,7 +536,10 @@ impl App {
     }
 
     /// Reads the live plugin registry without cloning it.
-    pub fn plugins_with<R>(&self, read: impl FnOnce(&crate::plugins::PluginRegistry) -> R) -> R {
+    pub fn plugins_with<R>(
+        &self,
+        read: impl FnOnce(&mailrs_client::plugins::PluginRegistry) -> R,
+    ) -> R {
         read(&self.plugins.borrow())
     }
 
@@ -428,9 +581,18 @@ impl App {
         let semantic_changed = semantic != before.semantic_search;
         let company_logos = after.company_logos && !self.core.demo;
         let logos_changed = after.company_logos != before.company_logos;
+        let mcp_changed = after.mcp_server != before.mcp_server;
         *self.settings.borrow_mut() = after;
         if logos_changed {
-            self.logos.set_enabled(company_logos);
+            self.company_logos.set_enabled(company_logos);
+        }
+        if mcp_changed {
+            self.sync_mcp_socket();
+        }
+        #[cfg(not(windows))]
+        if self.settings.borrow().top_bar_icon != before.top_bar_icon {
+            self.sync_tray();
+            self.show_tray_count(self.settings.borrow().top_bar_icon == TopBarIcon::WithCount);
         }
         self.apply_effects(&effects);
         if semantic_changed {
@@ -445,8 +607,14 @@ impl App {
         if effects.has(Effect::Theme) {
             self.apply_style();
         }
+        if effects.has(Effect::IconStyle) {
+            crate::icon_theme::apply(&self.settings.borrow().icon_style);
+        }
+        if effects.has(Effect::Seasonal) {
+            self.dress_tray();
+        }
         if effects.has(Effect::Calendar) {
-            crate::locale_time::set_week_start_setting(self.settings.borrow().week_start);
+            mailrs_client::locale_time::set_week_start_setting(self.settings.borrow().week_start);
             crate::clock_format::set_preference(self.settings.borrow().calendar_clock);
         }
         if !effects.is_empty() {
@@ -473,6 +641,7 @@ impl App {
             ColorScheme::Light => adw::ColorScheme::ForceLight,
             ColorScheme::Dark => adw::ColorScheme::ForceDark,
         });
+        crate::ui::themes::apply(&self.settings.borrow().themes);
     }
 
     /// Marks the unread mail in every account's inbox read, the tray's
@@ -547,18 +716,62 @@ impl App {
     }
 
     /// What has to happen before this process ends or turns into another
-    /// one: the MCP servers it started stop, since nothing else would stop
-    /// a stdio server, and the last saved preferences reach the disk.
+    /// one: the MCP servers and the message actions it started stop, since
+    /// nothing else would stop them, and the last saved preferences reach
+    /// the disk.
     pub(crate) fn before_leaving(&self) {
-        crate::assistant::sources::mcp::registry().stop_all();
+        mailrs_client::assistant::sources::mcp::registry().stop_all();
+        mailrs_client::message_actions::stop_all();
         self.settings_saver.flush();
+        #[cfg(windows)]
+        crate::tray::remove();
     }
 
     /// Replaces this process with `command`, as the idle restart and an
     /// update do, and says why when that fails.
     pub(crate) fn exec_into(&self, mut command: std::process::Command) -> std::io::Error {
         self.before_leaving();
-        command.exec()
+        #[cfg(unix)]
+        return command.exec();
+        // Windows has no exec(): start the copy, hand the bus name over,
+        // and end this one. The daemon takes a while to notice a dead
+        // client, so a child that registered while the name still looked
+        // taken would hand its activation to the corpse and give up on a
+        // timeout — "Failed to register: Timeout was reached" on restart.
+        #[cfg(windows)]
+        match command.spawn() {
+            Ok(_) => {
+                self.release_bus_name();
+                std::process::exit(0)
+            }
+            Err(err) => err,
+        }
+    }
+
+    /// Hands over the D-Bus name before a spawned copy replaces us. The
+    /// bus daemon takes a moment to notice a dead client, and a child
+    /// that asked to register while this name still looked owned would
+    /// forward its activation to the corpse and give up on a timeout —
+    /// "Failed to register: Timeout was reached" on an idle restart.
+    #[cfg(windows)]
+    fn release_bus_name(&self) {
+        let (Ok(bus), Some(name)) = (
+            gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE),
+            self.gio.application_id(),
+        ) else {
+            return;
+        };
+        let _ = bus.call_sync(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "ReleaseName",
+            Some(&(name.as_str(),).to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            5000,
+            gio::Cancellable::NONE,
+        );
     }
 
     pub fn forget_window(self: &Rc<Self>, window: &Rc<MainWindow>) {
@@ -661,7 +874,7 @@ impl App {
                 app.shed_after(generation, 10);
                 return;
             }
-            let Ok(exe) = crate::exe::launcher() else {
+            let Ok(exe) = mailrs_client::exe::launcher() else {
                 return;
             };
             tracing::info!("no window for a while; restarting in the background to return memory");
@@ -751,6 +964,13 @@ impl App {
         identities
     }
 
+    /// Every address one account sends as, to tell its own messages apart.
+    pub fn own_addresses(&self, account_id: AccountId) -> Vec<String> {
+        let account = self.account_email(account_id);
+        let senders = self.settings.borrow().senders(&account);
+        senders.into_iter().map(|s| s.email).collect()
+    }
+
     /// The addresses one account sends as, for picking a reply's sender.
     pub fn my_addresses(
         &self,
@@ -773,7 +993,7 @@ impl App {
             mail.as_ref()
                 .is_some_and(|mail| mail.is_masked(email) == Some(true))
         };
-        crate::compose::reply_addresses(&senders, original, delivered_to, masked)
+        mailrs_client::compose::reply_addresses(&senders, original, delivered_to, masked)
     }
 
     /// The dictionaries a composer for `account_id` should check against.
@@ -833,7 +1053,7 @@ impl App {
     fn refresh_send_as(self: &Rc<Self>, accounts: &[Account]) {
         let now = mailrs_sync::now_millis();
         for account in accounts {
-            if !crate::offered::reads_send_as(account) {
+            if !mailrs_client::offered::reads_send_as(account) {
                 continue;
             }
             if !self.settings_with(|s| s.send_as_due(&account.email, now)) {
@@ -852,9 +1072,9 @@ impl App {
                 else {
                     return;
                 };
-                let addresses: Vec<crate::compose::SendAsAddress> = addresses
+                let addresses: Vec<mailrs_client::compose::SendAsAddress> = addresses
                     .into_iter()
-                    .map(|a| crate::compose::SendAsAddress {
+                    .map(|a| mailrs_client::compose::SendAsAddress {
                         email: a.email,
                         name: a.name,
                         signature: a.signature,
@@ -1130,7 +1350,14 @@ impl App {
                 // The fold reads every address book as an effect of the
                 // change, asking for the permission where it is missing.
                 if this.settings.borrow().contacts {
-                    let emails = loaded.iter().map(|(a, _)| a.email.clone()).collect();
+                    // The demo leaves one account's contacts off, so Contacts
+                    // shows an account that waits for Turn On.
+                    let demo = this.core.demo;
+                    let emails = loaded
+                        .iter()
+                        .map(|(a, _)| a.email.clone())
+                        .filter(|e| !(demo && e == "dana@reyes-home.example"))
+                        .collect();
                     this.change_settings(Change::AllContacts(emails));
                 } else {
                     this.refresh_contacts(false);
@@ -1209,32 +1436,48 @@ impl App {
         Rc::clone(&self.photos)
     }
 
-    /// Automatic company logos for sender domains without a contact photo.
-    pub(crate) fn logos(&self) -> Rc<crate::sender_logos::SenderLogos> {
+    /// The sender logos rows and conversations show.
+    pub fn logos(&self) -> Rc<crate::logos::Logos> {
         Rc::clone(&self.logos)
+    }
+
+    /// Automatic company logos for sender domains with neither a contact
+    /// photo nor a logo of their own.
+    pub(crate) fn company_logos(&self) -> Rc<crate::sender_logos::SenderLogos> {
+        Rc::clone(&self.company_logos)
     }
 
     /// The photo of `email`, when a contact photo or cached company logo exists
     /// on this computer.
     pub fn photo(&self, email: &str) -> Option<PathBuf> {
-        self.photos.path(email).or_else(|| self.logos.path(email))
+        self.photos
+            .path(email)
+            .or_else(|| self.company_logos.path(email))
     }
 
     /// The sender pictures of `addresses` already in memory, as `data:` URIs
-    /// by lower-case address: saved contact photos first, then bundled or
-    /// cached company logos. The conversation page loads nothing from disk or
-    /// the network, so a picture travels inline or arrives on a redraw.
+    /// by lower-case address: saved contact photos first, then the logo of
+    /// the sender's domain, then a bundled or cached company logo. The
+    /// conversation page loads nothing from disk or the network, so a
+    /// picture travels inline or arrives on a redraw: the rest are read off
+    /// the main thread, and the window hears when they arrive.
+    ///
+    /// The domain's own logo needs every message from the sender in the
+    /// thread to have passed DMARC (`checked`).
     pub fn sender_photos(
         &self,
         addresses: impl Iterator<Item = String>,
+        checked: &HashSet<String>,
     ) -> HashMap<String, Rc<str>> {
         addresses
             .filter_map(|address| {
+                let key = address.trim().to_lowercase();
                 let uri = self
                     .photos
                     .uri(&address)
-                    .or_else(|| self.logos.uri(&address))?;
-                Some((address.trim().to_lowercase(), uri))
+                    .or_else(|| self.logos.uri(&key, checked.contains(&key)))
+                    .or_else(|| self.company_logos.uri(&address))?;
+                Some((key, uri))
             })
             .collect()
     }
@@ -1307,6 +1550,10 @@ impl App {
                             );
                         }
                     }
+                    if this.contacts_api_off.borrow_mut().take().is_some() {
+                        this.tell_window(Notice::ContactsLoaded);
+                    }
+                    this.contacts_added();
                     if refreshed.contacts == 0 && refreshed.photos == 0 {
                         return;
                     }
@@ -1315,18 +1562,21 @@ impl App {
                         photos = refreshed.photos,
                         "read the address book"
                     );
-                    this.contacts_stale.set(true);
-                    this.reload_contacts();
                 }
                 Err(err) => {
                     // A People API switched off in the Google Cloud project
                     // refuses before Google can ask for the permission, so
                     // the person has to hear what to turn on.
-                    if let (true, Some((service, url))) = (ask, api_off(&err)) {
-                        this.tell_window(Notice::ApiOff {
-                            service: &service,
-                            enable_url: &url,
-                        });
+                    if let Some((service, url)) = api_off(&err) {
+                        // Contacts says so in a banner of its own.
+                        if ask && !this.contacts_visible.get() {
+                            this.tell_window(Notice::ApiOff {
+                                service: &service,
+                                enable_url: &url,
+                            });
+                        }
+                        *this.contacts_api_off.borrow_mut() = Some((service, url));
+                        this.tell_window(Notice::ContactsLoaded);
                     }
                     tracing::warn!(error = %err, "could not read the address book");
                 }
@@ -1540,6 +1790,26 @@ impl App {
             }
         });
         self.gio.add_action(&open_file);
+        // `account:thread`, what a Windows toast opens when clicked. It only
+        // shows a thread, so it needs none of the tokens the buttons check,
+        // and a click after a restart still finds its mail.
+        let show_thread = gio::SimpleAction::new("show-thread", Some(glib::VariantTy::STRING));
+        let weak = Rc::downgrade(self);
+        show_thread.connect_activate(move |_, parameter| {
+            let Some(app) = weak.upgrade() else { return };
+            let shown = parameter.and_then(|p| p.get::<String>());
+            match shown
+                .as_deref()
+                .and_then(mailrs_client::notify::thread_shown)
+            {
+                Some((account_id, thread_id)) => {
+                    app.show_window()
+                        .reveal(account_id, thread_id, Reveal::Read);
+                }
+                None => app.gio.activate(),
+            }
+        });
+        self.gio.add_action(&show_thread);
         let open_mail =
             gio::SimpleAction::new("open-mail-file", Some(glib::VariantTy::BYTE_STRING));
         let weak = Rc::downgrade(self);
@@ -1554,30 +1824,194 @@ impl App {
         add("quit", Box::new(|app| app.quit()));
     }
 
-    /// Quits the whole process, tray included.
-    pub fn quit(&self) {
-        self.gio.quit();
+    /// Quits the whole process, tray included. See [`App::quit_with`].
+    pub fn quit(self: &Rc<Self>) {
+        self.quit_with(|_| true);
+    }
+
+    /// Quits, after `next` runs. The windows go at once. A message being
+    /// built or stored is waited for, and what waits out its Undo delay or
+    /// is on its way goes now. The app leaves when that is done or after
+    /// [`QUIT_WAIT`], except that it still waits for a message to be stored,
+    /// since that is local and losing the message is worse than a slow quit.
+    /// What is not out by then keeps its row and goes at the next start,
+    /// which looks in Sent before it sends. `next` starts the copy that
+    /// replaces this one, so it runs only once this one has let go of the
+    /// work, and answers whether to leave; the windows come back when it
+    /// says no. A second call leaves at once, unless a message is still
+    /// being stored.
+    pub fn quit_with(self: &Rc<Self>, next: impl FnOnce(&Rc<Self>) -> bool + 'static) {
+        // An open message, event or contact form is asked about first, as
+        // its window would when closed. A second request while the question
+        // is up changes nothing.
+        if !self.quitting.get() && self.has_open_work() {
+            if self.asking_to_quit.replace(true) {
+                return;
+            }
+            let this = Rc::clone(self);
+            glib::spawn_future_local(async move {
+                let may = this.settle_open_work().await;
+                this.asking_to_quit.set(false);
+                if may {
+                    this.quit_with(next);
+                }
+            });
+            return;
+        }
+        if self.quitting.replace(true) {
+            if self.storing.get() == 0 && next(self) {
+                self.gio.quit();
+            }
+            return;
+        }
+        // A deleted contact whose Undo is still up goes now, and the quit
+        // waits for it as it does for a message being stored.
+        if let Some(window) = self.window() {
+            window.contacts.send_held_deletes();
+            window.tasks.commit_pane();
+            window.tasks.commit_step();
+        }
+        // A copy that restarted into the tray has no window and has not
+        // started GTK, which panics when asked for its windows.
+        let hidden: Vec<gtk::Widget> = match gtk::is_initialized_main_thread() {
+            true => gtk::Window::list_toplevels()
+                .into_iter()
+                .filter(|window| window.is_visible())
+                .collect(),
+            false => Vec::new(),
+        };
+        for window in &hidden {
+            window.set_visible(false);
+        }
+        let this = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let sending = async {
+                this.stored().await;
+                let outbox = this.core.outbox();
+                this.core
+                    .call(async move { outbox.send_all_now(mailrs_sync::now_millis()).await })
+                    .await
+            };
+            match glib::future_with_timeout(QUIT_WAIT, sending).await {
+                Ok(Ok(drained)) => this.tasks_answered(sending::answered_by(&drained)).await,
+                Ok(Err(_)) => {}
+                Err(_) => {
+                    tracing::info!("a message is still on its way; it goes at the next start");
+                    this.stored().await;
+                }
+            }
+            match next(&this) {
+                true => this.gio.quit(),
+                false => {
+                    this.quitting.set(false);
+                    for window in &hidden {
+                        window.set_visible(true);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Whether a message, an event or a contact form is open that would ask
+    /// before its window closed. Reads no GTK state, so a copy running in
+    /// the tray, which never started GTK, answers no.
+    fn has_open_work(&self) -> bool {
+        self.composers.borrow().iter().any(|c| c.would_ask())
+            || !crate::ui::calendar::editor::unsaved().is_empty()
+            || self
+                .window
+                .borrow()
+                .as_ref()
+                .is_some_and(|window| window.contacts.has_unsaved_form())
+    }
+
+    /// Whether the person has anything unfinished open: what quitting asks
+    /// about, and in the main window a dialog or a task's text. An update
+    /// restarts the app with no one to ask, so it waits for all of them. A
+    /// quit does not ask about the window's, which it never has.
+    pub(crate) fn unfinished_work(&self) -> bool {
+        self.has_open_work()
+            || self
+                .window
+                .borrow()
+                .as_ref()
+                .is_some_and(|window| window.unfinished())
+    }
+
+    /// Asks about each open message, each open event and the open contact
+    /// form, one at a time. False when the person kept one of them open.
+    async fn settle_open_work(self: &Rc<Self>) -> bool {
+        let asking: Vec<_> = self
+            .composers
+            .borrow()
+            .iter()
+            .filter(|c| c.would_ask())
+            .cloned()
+            .collect();
+        for composer in asking {
+            // A message on its way out, or a save about to land, settles by
+            // itself; only what is still open after that is asked about.
+            let end = std::time::Instant::now() + QUIT_WAIT;
+            while composer.is_busy() && std::time::Instant::now() < end {
+                glib::timeout_future(std::time::Duration::from_millis(50)).await;
+            }
+            if !composer.would_ask() {
+                continue;
+            }
+            let stays = composer.stays();
+            composer.window().present();
+            composer.window().close();
+            // Closing asks "Save as Draft?"; the window is on its way out
+            // once the writer chose Discard or the save landed.
+            while !composer.is_closing() && composer.stays() == stays && composer.would_ask() {
+                glib::timeout_future(std::time::Duration::from_millis(50)).await;
+            }
+            if composer.stays() != stays {
+                return false;
+            }
+        }
+        if !crate::ui::window::may_leave_events().await {
+            return false;
+        }
+        let form = self
+            .window
+            .borrow()
+            .as_ref()
+            .map(|w| Rc::clone(&w.contacts));
+        match form {
+            Some(contacts) if contacts.has_unsaved_form() => {
+                self.show_window();
+                contacts.may_leave_form().await
+            }
+            _ => true,
+        }
+    }
+
+    /// Resolves once no message is being built or written to the outbox.
+    async fn stored(&self) {
+        while self.storing.get() > 0 {
+            glib::timeout_future(std::time::Duration::from_millis(50)).await;
+        }
     }
 
     /// Starts Penguin Mail again the way it was started, and quits this
     /// copy. The Language preference needs it: GTK and gettext both read
     /// the locale as the process starts.
-    pub fn restart(&self) {
-        let Ok(exe) = crate::exe::launcher() else {
+    pub fn restart(self: &Rc<Self>) {
+        let Ok(exe) = mailrs_client::exe::launcher() else {
             return;
         };
-        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-        let mut command = std::process::Command::new(exe);
-        command.args(args);
-        if crate::exe::restarts_in_place() {
-            let err = self.exec_into(command);
-            tracing::warn!(error = %err, "could not restart in place");
-            return;
-        }
-        match command.spawn() {
-            Ok(_) => self.quit(),
-            Err(err) => tracing::warn!(error = %err, "could not start the new copy"),
-        }
+        // No arguments: the first start's `--background`, or the file or
+        // link it was opened with, belong to that start. The window is
+        // open now, which is where the person pressed Restart.
+        let command = std::process::Command::new(exe);
+        // exec keeps the process, as the updater's restart does, so the new
+        // copy takes over the app's D-Bus name without racing this one.
+        self.quit_with(move |app| {
+            let err = app.exec_into(command);
+            tracing::warn!(error = %err, "could not restart");
+            false
+        });
     }
 
     fn compile_filter(self: &Rc<Self>) {
@@ -1610,9 +2044,9 @@ impl App {
                 } = &event
                 {
                     let id = *account_id;
+                    // `Core::read`, not the store's own: this loop has no tokio context.
                     match this
                         .core
-                        .db
                         .read(move |c| mailrs_store::accounts::account(c, id))
                         .await
                     {
@@ -1656,8 +2090,14 @@ impl App {
             let request = parameter
                 .and_then(|p| p.get::<String>())
                 .and_then(|p| app.issued.borrow().request(&p));
-            if let Some(request) = request {
-                let _ = app.chosen.try_send(request);
+            match request {
+                Some(request) => {
+                    let _ = app.chosen.try_send(request);
+                }
+                // A notification from before a restart, clicked in the
+                // notification centre: its token is gone with the old
+                // process, so the click opens the app rather than nothing.
+                None => app.gio.activate(),
             }
         });
         self.gio.add_action(&action);
@@ -1676,9 +2116,10 @@ impl App {
         &self,
         messages: Vec<mailrs_domain::MessageMeta>,
         settings: &Settings,
+        with_code: &HashSet<String>,
     ) {
         use rand::distr::{Alphanumeric, SampleString};
-        for notice in notify::notices(
+        for mut notice in notify::notices(
             messages,
             settings.notification_previews,
             settings.notification_message_preview,
@@ -1686,6 +2127,14 @@ impl App {
             settings.notification_preview_length,
             settings.notification_buttons.clone(),
         ) {
+            if notice
+                .target
+                .as_ref()
+                .and_then(|t| t.message_id.as_ref())
+                .is_some_and(|id| with_code.contains(id))
+            {
+                notice.offer_code();
+            }
             let token = Alphanumeric.sample_string(&mut rand::rng(), 24);
             let evicted = if let Some(target) = &notice.target {
                 self.issued.borrow_mut().issue(
@@ -1771,6 +2220,20 @@ impl App {
         if !notify::still_applies(button, &message) {
             return;
         }
+        if button == notify::Button::CopyCode {
+            // A copy that started in the tray has not started GTK, and
+            // without it there is no display to hold the clipboard.
+            let code = self.notice_code(account_id, message.id.clone()).await;
+            if code.is_some() {
+                crate::ensure_gtk();
+            }
+            if let Some(code) = code
+                && let Some(display) = gtk::gdk::Display::default()
+            {
+                display.clipboard().set_text(&code);
+            }
+            return;
+        }
         let Some(action) = button.action() else {
             self.show_window()
                 .reveal(account_id, thread_id, Reveal::Reply);
@@ -1854,7 +2317,12 @@ impl App {
             .accounts
             .borrow()
             .iter()
-            .filter(|a| matches!(a.provider, Provider::Imap | Provider::Pop3 | Provider::Jmap))
+            .filter(|a| {
+                matches!(
+                    a.provider,
+                    Provider::Imap | Provider::Pop3 | Provider::Jmap | Provider::Ews
+                )
+            })
             .map(|a| a.id)
             .collect();
         let this = Rc::clone(self);
@@ -2033,13 +2501,41 @@ impl App {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        self.announce_mail(found, &settings);
-        self.settle_notifications(account_id, &threads);
+        // A code is offered only when the booking scan accepted it, which
+        // needs the body, so those messages are looked at first.
+        let coded: Vec<String> = found
+            .iter()
+            .filter(|m| mailrs_domain::booking::account::find_code(&m.snippet).is_some())
+            .map(|m| m.id.clone())
+            .collect();
+        let this = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let mut accepted = HashSet::new();
+            for id in coded {
+                if this.notice_code(account_id, id.clone()).await.is_some() {
+                    accepted.insert(id);
+                }
+            }
+            this.announce_mail(found, &settings, &accepted);
+            this.settle_notifications(account_id, &threads);
+        });
+    }
+
+    /// The code of `message_id` the booking scan accepted, for a
+    /// notification to offer or copy.
+    async fn notice_code(&self, account_id: AccountId, message_id: String) -> Option<String> {
+        let sync = self.core.account(account_id)?;
+        self.core
+            .call(async move { Ok::<_, anyhow::Error>(sync.notice_code(&message_id).await) })
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Registers the tray icon whenever a tray host appears on the session
     /// bus. On Ubuntu that host is the AppIndicators extension, so enabling
     /// it later shows the icon without restarting Penguin Mail.
+    #[cfg(not(windows))]
     fn watch_for_tray_host(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         // The watch lasts for the life of the process; the id is not needed.
@@ -2048,56 +2544,79 @@ impl App {
             "org.kde.StatusNotifierWatcher",
             gio::BusNameWatcherFlags::NONE,
             move |_, _, _| {
-                if let Some(app) = weak.upgrade()
-                    && !app.tray_started.replace(true)
-                {
-                    app.start_tray();
+                if let Some(app) = weak.upgrade() {
+                    app.tray_host.set(true);
+                    app.sync_tray();
                 }
             },
-            |_, _| tracing::info!("the tray host went away; the icon returns when it does"),
+            {
+                let weak = Rc::downgrade(self);
+                move |_, _| {
+                    if let Some(app) = weak.upgrade() {
+                        app.tray_host.set(false);
+                    }
+                    tracing::info!("the tray host went away; the icon returns when it does");
+                }
+            },
         );
     }
 
+    /// Brings the icon in line with Top Bar Icon: up when a host is there
+    /// and the setting is not Hidden, gone when it is Hidden. A host that
+    /// leaves does not stop it, since the icon returns by itself with the host.
+    #[cfg(not(windows))]
+    fn sync_tray(self: &Rc<Self>) {
+        if self.settings().top_bar_icon == TopBarIcon::Hidden {
+            if self.tray_started.replace(false)
+                && let Some(handle) = self.tray.lock().expect("tray slot poisoned").take()
+            {
+                self.core.spawn(async move {
+                    handle.shutdown().await;
+                });
+            }
+        } else if self.tray_host.get() && !self.tray_started.replace(true) {
+            self.start_tray();
+        }
+    }
+
+    /// Draws the count beside the icon, or leaves it off.
+    #[cfg(not(windows))]
+    fn show_tray_count(&self, show: bool) {
+        let handle = self.tray.lock().expect("tray slot poisoned").clone();
+        if let Some(handle) = handle {
+            self.core.spawn(async move {
+                handle
+                    .update(move |tray: &mut MailTray| tray.show_count = show)
+                    .await;
+            });
+        }
+    }
+
     fn start_tray(self: &Rc<Self>) {
+        // The icon's window gets its clicks through Windows messages, and
+        // GLib's loop dispatches those only once GDK is up. A copy started
+        // with --background (at sign-in, after the idle restart) has no
+        // window yet, so its tray would ignore every click.
+        #[cfg(windows)]
+        crate::ensure_gtk();
+        crate::tray::load_pixmaps();
         let (commands, received) = async_channel::unbounded();
         let tray = MailTray {
             unread: 0,
+            show_count: self.settings().top_bar_icon == TopBarIcon::WithCount,
             accounts: Vec::new(),
             commands,
             can_update: self.updater.is_some(),
             update: None,
             icon_theme_path: crate::tray::installed_icons(),
+            season: Vec::new(),
         };
         let slot = Arc::clone(&self.tray);
         // The icon comes up on the runtime, then takes the newest count and
         // each one after it, in order.
         let counts = self.tray_unread.subscribe();
-        // The restart that returns memory execs in place and keeps the pid,
-        // so the default name, StatusNotifierItem-<pid>-1, comes back while
-        // the AppIndicators extension is still timing out the old owner. When
-        // the new process registers inside that 500 ms window, the extension
-        // sometimes destroys the indicator after accepting the registration,
-        // and the icon stays gone. A unique connection name never repeats.
-        self.core.spawn(async move {
-            match tray.disable_dbus_name(true).spawn().await {
-                Ok(handle) => {
-                    *slot.lock().expect("tray slot poisoned") = Some(handle.clone());
-                    tray_feed::follow(counts, move |(total, accounts)| {
-                        let handle = handle.clone();
-                        async move {
-                            handle
-                                .update(move |tray: &mut MailTray| {
-                                    tray.unread = total;
-                                    tray.accounts = accounts;
-                                })
-                                .await;
-                        }
-                    })
-                    .await;
-                }
-                Err(err) => tracing::warn!(error = %err, "could not add the tray icon"),
-            }
-        });
+        self.start_tray_icon(tray, slot, counts);
+        self.dress_tray();
         let this = Rc::clone(self);
         glib::spawn_future_local(async move {
             while let Ok(command) = received.recv().await {
@@ -2122,6 +2641,113 @@ impl App {
                 }
             }
         });
+    }
+
+    /// Puts the holiday's hat on the tray icon, or takes it off. The hat is
+    /// the app's hatted mark drawn at the sizes a host picks from.
+    pub(crate) fn dress_tray(self: &Rc<Self>) {
+        #[cfg(not(windows))]
+        {
+            let holiday = crate::ui::seasonal::current(&self.settings().seasonal);
+            let slot = Arc::clone(&self.tray);
+            let core = Rc::clone(&self.core);
+            glib::spawn_future_local(async move {
+                let mut icons = Vec::new();
+                if let Some(holiday) = holiday {
+                    for size in [16, 22, 24, 32, 48] {
+                        if let Some(texture) =
+                            crate::ui::seasonal::icon_texture(holiday, size).await
+                        {
+                            icons.push(crate::tray::pixmap(&texture));
+                        }
+                    }
+                }
+                // The icon registers on the runtime a moment after the app
+                // starts, so wait for it a few seconds.
+                let mut handle = None;
+                for _ in 0..20 {
+                    handle = slot.lock().expect("tray slot poisoned").clone();
+                    if handle.is_some() {
+                        break;
+                    }
+                    glib::timeout_future(std::time::Duration::from_millis(500)).await;
+                }
+                if let Some(handle) = handle {
+                    core.spawn(async move {
+                        handle
+                            .update(move |tray: &mut MailTray| tray.season = icons)
+                            .await;
+                    });
+                }
+            });
+        }
+    }
+
+    /// Registers the StatusNotifierItem on the runtime, then feeds it the
+    /// unread counts in order. The restart that returns memory execs in
+    /// place and keeps the pid, so the default name,
+    /// StatusNotifierItem-<pid>-1, comes back while the AppIndicators
+    /// extension is still timing out the old owner. When the new process
+    /// registers inside that 500 ms window, the extension sometimes
+    /// destroys the indicator after accepting the registration, and the
+    /// icon stays gone. A unique connection name never repeats.
+    #[cfg(not(windows))]
+    fn start_tray_icon(
+        &self,
+        tray: MailTray,
+        slot: Arc<Mutex<Option<crate::tray::Handle>>>,
+        counts: tokio::sync::watch::Receiver<(i64, Vec<AccountUnread>)>,
+    ) {
+        self.core.spawn(async move {
+            match tray.disable_dbus_name(true).spawn().await {
+                Ok(handle) => {
+                    *slot.lock().expect("tray slot poisoned") = Some(handle.clone());
+                    tray_feed::follow(counts, move |(total, accounts)| {
+                        let handle = handle.clone();
+                        async move {
+                            // None once Top Bar Icon Hidden has shut the icon down.
+                            handle
+                                .update(move |tray: &mut MailTray| {
+                                    tray.unread = total;
+                                    tray.accounts = accounts;
+                                })
+                                .await
+                                .is_some()
+                        }
+                    })
+                    .await;
+                }
+                Err(err) => tracing::warn!(error = %err, "could not add the tray icon"),
+            }
+        });
+    }
+
+    /// Puts the icon in the notification area on the GTK thread, then
+    /// feeds it the unread counts through the same `update` shape.
+    #[cfg(windows)]
+    fn start_tray_icon(
+        &self,
+        tray: MailTray,
+        slot: Arc<Mutex<Option<crate::tray::Handle>>>,
+        counts: tokio::sync::watch::Receiver<(i64, Vec<AccountUnread>)>,
+    ) {
+        let Some(handle) = crate::tray::spawn(tray) else {
+            return;
+        };
+        *slot.lock().expect("tray slot poisoned") = Some(handle.clone());
+        self.core
+            .spawn(tray_feed::follow(counts, move |(total, accounts)| {
+                let handle = handle.clone();
+                async move {
+                    handle
+                        .update(move |tray: &mut MailTray| {
+                            tray.unread = total;
+                            tray.accounts = accounts;
+                        })
+                        .await;
+                    true
+                }
+            }));
     }
 
     /// Starts the unread counts, wakes them on each server answer and on
@@ -2183,7 +2809,7 @@ impl Counter for CoreCounts {
     async fn count(&self, ask: Ask) -> Result<Counts, String> {
         let lists = self.0.lists();
         self.0
-            .call(async move { crate::unread::read(&lists, ask).await })
+            .call(async move { mailrs_client::unread::read(&lists, ask).await })
             .await
             .map_err(|err| err.to_string())
     }
@@ -2230,6 +2856,134 @@ fn after_last_window(demo: bool, accounts: Option<usize>) -> AfterLastWindow {
         (true, _) => AfterLastWindow::Stay,
         (false, Some(0)) => AfterLastWindow::Quit,
         (false, _) => AfterLastWindow::Shed,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod checks {
+    use super::*;
+    use crate::ui::composer::fixes;
+
+    /// An app over a throwaway demo core, never run, for checks that need
+    /// one to quit.
+    pub(crate) fn app() -> Rc<App> {
+        app_for(None)
+    }
+
+    /// The same, started with a `mailto:` link to open.
+    fn app_for(link: Option<String>) -> Rc<App> {
+        thread_local! {
+            static GIO: gio::Application = {
+                let app = gio::Application::new(
+                    Some("io.github.c9dev.PenguinMail.Checks"),
+                    gio::ApplicationFlags::NON_UNIQUE,
+                );
+                app.register(gio::Cancellable::NONE).expect("a local registration");
+                app
+            };
+        }
+        let gio_app = GIO.with(Clone::clone);
+        let core = Core::open(true).expect("isolated demo core");
+        App::new(&gio_app, core, true, link, None)
+    }
+
+    pub fn run() {
+        fixes::each(&[
+            (
+                "a mailto link waits for the accounts to load",
+                a_mailto_link_waits_for_the_accounts_to_load,
+            ),
+            (
+                "quitting asks about an open message first",
+                quitting_asks_about_an_open_message_first,
+            ),
+            (
+                "a new message starts from the address last sent from",
+                a_new_message_starts_from_the_address_last_sent_from,
+            ),
+        ]);
+    }
+
+    fn a_mailto_link_waits_for_the_accounts_to_load() {
+        let app = app_for(Some("ana@example.com".into()));
+        app.activate();
+        // The accounts load a moment after the app starts, the demo's well
+        // within a second; a link that gave up before they did found no
+        // account to write from and was lost.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.composers.borrow().is_empty() && std::time::Instant::now() < end {
+            fixes::spin(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(app.composers.borrow().len(), 1, "the link was lost");
+        assert!(app.accounts_read.get(), "it opened before the accounts");
+        // The message window must not outlive the app that holds it.
+        for composer in app.composers.take() {
+            composer.window().destroy();
+        }
+        fixes::spin(std::time::Duration::from_millis(100));
+    }
+
+    fn a_new_message_starts_from_the_address_last_sent_from() {
+        use mailrs_client::compose::SendAsAddress;
+        let app = app();
+        app.accounts.replace(vec![mailrs_domain::Account {
+            mail_off: false,
+            id: 1,
+            email: "ana@example.com".into(),
+            state: mailrs_domain::AccountState::Ok,
+            provider: mailrs_domain::Provider::Gmail,
+            provider_name: None,
+        }]);
+        {
+            let mut settings = app.settings.borrow_mut();
+            settings.send_as.insert(
+                "ana@example.com".into(),
+                vec![
+                    SendAsAddress {
+                        email: "ana@example.com".into(),
+                        default: true,
+                        ..Default::default()
+                    },
+                    SendAsAddress {
+                        email: "sales@example.com".into(),
+                        ..Default::default()
+                    },
+                ],
+            );
+            settings
+                .last_sender
+                .insert("ana@example.com".into(), "sales@example.com".into());
+        }
+        assert_eq!(app.blank_draft(1).from.email, "sales@example.com");
+        app.settings.borrow_mut().last_sender.clear();
+        assert_eq!(app.blank_draft(1).from.email, "ana@example.com");
+    }
+
+    fn quitting_asks_about_an_open_message_first() {
+        let app = app();
+        let c = fixes::composer(fixes::a_draft_to_someone(), Rc::default());
+        fixes::write(&c, "hello");
+        app.composers.borrow_mut().push(Rc::clone(&c));
+        app.quit();
+        fixes::spin(std::time::Duration::from_millis(300));
+        assert!(
+            !app.quitting.get(),
+            "the quit went on with an unsaved message open"
+        );
+        assert!(c.window().is_visible(), "the message window went");
+        let question = c.window().visible_dialog().expect("the question is up");
+        // Cancel keeps the message and the app.
+        question.close();
+        fixes::spin(std::time::Duration::from_millis(300));
+        assert!(!app.quitting.get(), "Cancel did not stop the quit");
+        assert!(c.window().is_visible());
+        // Discard lets the quit go on.
+        app.quit();
+        fixes::spin(std::time::Duration::from_millis(300));
+        let question = c.window().visible_dialog().expect("the question again");
+        fixes::press(question.upcast_ref(), "Discard");
+        fixes::spin_until("the quit starts", || app.quitting.get());
+        assert!(app.quitting.get());
     }
 }
 

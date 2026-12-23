@@ -37,6 +37,7 @@ use crate::settings::Permitted;
 use crate::{AccountServices, Accounts, AnyCalendar, BackendError, CalendarService, SyncError};
 
 mod attach;
+pub mod birthdays;
 pub mod event_change;
 mod list;
 mod read;
@@ -97,6 +98,9 @@ pub struct TurnedDown {
     /// while this change waited, where the provider kept its version. The
     /// rest of the change went out; `reason` is then `None`.
     pub kept_theirs: Vec<String>,
+    /// The provider refused the Teams meeting asked for with a new
+    /// invitation, which was saved without one. `reason` is then `None`.
+    pub without_teams: bool,
 }
 
 /// Whether the server answered a read with a refusal it will repeat: a
@@ -120,6 +124,20 @@ pub fn new_event_id() -> String {
         id.push(DIGITS[rand::random_range(0..DIGITS.len())] as char);
     }
     id
+}
+
+/// How many server faults one queued change may meet before it counts as
+/// refused. The app sends the queue every 15 seconds, so this is about four
+/// hours of tries. A server that is down answers 502 to 504, which does not
+/// count, so this is a change the server can never take, and the ones
+/// behind it get to go.
+pub(crate) const MOST_FAULTS: u32 = 960;
+
+/// The two queues a calendar account has, each with row numbers of its own.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Queue {
+    Events,
+    List,
 }
 
 pub struct CalendarCopy<A: Accounts> {
@@ -166,6 +184,10 @@ pub struct CalendarCopy<A: Accounts> {
     /// against the answer's etag, and a revert puts the answer back in
     /// place of the row as it was before the hold.
     landed: Arc<Mutex<Vec<Landed>>>,
+    /// How many times each queued change met a server fault, by its queue
+    /// and its row. A restart starts the count again, which only gives the
+    /// change more tries.
+    faults: Mutex<HashMap<(Queue, i64), u32>>,
     /// The one held change whose Undo toast is up. Holding another commits
     /// it first. Locked for the whole of `hold`, `commit` and `revert`, so
     /// two of them never interleave their writes.
@@ -294,6 +316,7 @@ impl<A: Accounts> CalendarCopy<A> {
             reaching: tokio::sync::Mutex::new(()),
             held: Arc::new(Mutex::new(Vec::new())),
             landed: Arc::new(Mutex::new(Vec::new())),
+            faults: Mutex::new(HashMap::new()),
             waiting: tokio::sync::Mutex::new(None),
             serial: AtomicU64::new(0),
             unreported: Mutex::new(Vec::new()),
@@ -475,6 +498,13 @@ impl<A: Accounts> CalendarCopy<A> {
                 self.report(account_id, AccountState::NeedsReauth).await
             }
             Some(_) if read.is_ok() => self.report(account_id, AccountState::Ok).await,
+            Some(_) => {
+                if let Err(SyncError::Backend(BackendError::Certificate(issue))) = &read {
+                    crate::certificate::note(account_id, Arc::clone(issue));
+                    self.report(account_id, AccountState::NeedsCertificate)
+                        .await;
+                }
+            }
             _ => {}
         }
         read
@@ -1203,6 +1233,7 @@ impl<A: Accounts> CalendarCopy<A> {
                         reason: Some(gettext("this account's calendars moved to another server, which does not have this event")),
                         left_out: None,
                         kept_theirs: Vec::new(),
+                        without_teams: false,
                     }),
                 }
                 continue;
@@ -1276,17 +1307,20 @@ impl<A: Accounts> CalendarCopy<A> {
                     }
                 }
             };
+            let answer = self.count_fault(Queue::Events, seq, answer);
             let turned_before = turned_down.len();
             match (change.kind, answer) {
                 (_, Ok(Some(mut sent))) => {
                     sent.pending = false;
                     let kept_theirs = std::mem::take(&mut sent.kept_theirs);
+                    let teams_refused = sent.teams_refused;
                     let mut attempted = attempted
                         .clone()
                         .expect("a create or save always has a body");
                     let new_etag = sent.etag.clone();
-                    // A provider may name a new event itself, as Graph does.
-                    let renamed = (create && sent.id != attempted.id).then(|| attempted.id.clone());
+                    // A provider may name a new event or a changed occurrence
+                    // itself, as Graph does.
+                    let renamed = (sent.id != attempted.id).then(|| attempted.id.clone());
                     if renamed.is_some() {
                         attempted.id = sent.id.clone();
                     }
@@ -1375,7 +1409,20 @@ impl<A: Accounts> CalendarCopy<A> {
                         reason: None,
                         left_out: Some(file),
                         kept_theirs: Vec::new(),
+                        without_teams: false,
                     }));
+                    if teams_refused {
+                        turned_down.push(TurnedDown {
+                            account_id,
+                            calendar: change.calendar.clone(),
+                            event: change.event.clone(),
+                            title: title_of(&change),
+                            reason: None,
+                            left_out: None,
+                            kept_theirs: Vec::new(),
+                            without_teams: true,
+                        });
+                    }
                     if !kept_theirs.is_empty() {
                         turned_down.push(TurnedDown {
                             account_id,
@@ -1385,6 +1432,7 @@ impl<A: Accounts> CalendarCopy<A> {
                             reason: None,
                             left_out: None,
                             kept_theirs,
+                            without_teams: false,
                         });
                     }
                 }
@@ -1442,6 +1490,42 @@ impl<A: Accounts> CalendarCopy<A> {
             }
         }
         Ok(())
+    }
+
+    /// What sending the row `seq` came to. A server fault holds the queue,
+    /// so one the server meets every time would hold it for good: the
+    /// [`MOST_FAULTS`]th answers as a refusal instead.
+    fn count_fault<T>(
+        &self,
+        queue: Queue,
+        seq: i64,
+        sent: Result<T, BackendError>,
+    ) -> Result<T, BackendError> {
+        let mut faults = self.faults.lock().expect("copy poisoned");
+        match &sent {
+            Err(
+                BackendError::ServerFault(_)
+                | BackendError::Gmail(mailrs_gmail::GmailError::Http {
+                    status: 500 | 501 | 505..,
+                    ..
+                }),
+            ) => {
+                let count = faults.entry((queue, seq)).or_default();
+                *count += 1;
+                if *count < MOST_FAULTS {
+                    return sent;
+                }
+                faults.remove(&(queue, seq));
+                Err(BackendError::Refused(gettext(
+                    "The server could not take this request.",
+                )))
+            }
+            Err(err) if holds_the_queue(err) => sent,
+            _ => {
+                faults.remove(&(queue, seq));
+                sent
+            }
+        }
     }
 
     /// Whether the account's list was last read from the kind of server
@@ -1525,10 +1609,10 @@ impl<A: Accounts> CalendarCopy<A> {
             calendar: change.calendar.clone(),
             ..body.clone()
         };
-        match calendar
+        let sent = calendar
             .move_event(&moving, &body.calendar, change.notify)
-            .await
-        {
+            .await;
+        match self.count_fault(Queue::Events, seq, sent) {
             Ok(mut sent) => {
                 sent.pending = false;
                 let (id, etag) = (change.event.clone(), sent.etag.clone());
@@ -1591,7 +1675,7 @@ impl<A: Accounts> CalendarCopy<A> {
                 reply.note.as_deref(),
             )
             .await;
-        match sent {
+        match self.count_fault(Queue::Events, seq, sent) {
             Ok(written) => {
                 let (cal, id) = (change.calendar.clone(), change.event.clone());
                 self.db
@@ -1639,6 +1723,7 @@ impl<A: Accounts> CalendarCopy<A> {
             reason: Some(reason),
             left_out: None,
             kept_theirs: Vec::new(),
+            without_teams: false,
         })
     }
 
@@ -1705,6 +1790,7 @@ impl<A: Accounts> CalendarCopy<A> {
             reason,
             left_out: None,
             kept_theirs: Vec::new(),
+            without_teams: false,
         })
     }
 
@@ -2490,5 +2576,6 @@ fn primary_fallback(address: &str) -> Calendar {
         hidden: false,
         reminders: Vec::new(),
         all_day_reminders: None,
+        ..Default::default()
     }
 }

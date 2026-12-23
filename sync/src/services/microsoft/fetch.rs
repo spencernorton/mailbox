@@ -2,6 +2,7 @@
 //! messages, and the structure and files of a large one.
 
 use mailrs_domain::mailbox::keyword::{DRAFT, FLAGGED, SEEN};
+use mailrs_domain::translate::gettext;
 use mailrs_domain::{Address, Memberships, MessageMeta, Role, category};
 use mailrs_graph::{Fields, GraphError, Listing, Message, Recipient};
 use mailrs_mime::{Part, Parts};
@@ -27,6 +28,24 @@ const MOST_IN_THREAD: usize = 500;
 
 /// The most ids a window or inbox listing returns.
 const MOST_IDS: usize = 20_000;
+
+/// Microsoft answers 403 for one message it quarantined, while the rest of
+/// the account stays readable. The sync leaves that message out; failing
+/// would show the account-wide "needs more access" banner.
+pub(super) fn skipped(code: &str) {
+    tracing::warn!(code, "Microsoft refused one message; leaving it out");
+}
+
+/// A fetch of one message's own content: a 403 there is that message's, not
+/// the account's, so it says so instead of asking for more access.
+fn for_message(err: GraphError) -> BackendError {
+    match err {
+        GraphError::AccessDenied { .. } => BackendError::Refused(gettext(
+            "Microsoft is holding this message back, so it cannot be opened here.",
+        )),
+        other => backend(other),
+    }
+}
 
 fn address(recipient: &Recipient) -> Option<Address> {
     let email = recipient.email_address.address.clone()?;
@@ -122,6 +141,7 @@ impl<G: GraphApi> Microsoft<G> {
             match answer {
                 Ok(message) => found.metas.push(self.meta_of(&message)),
                 Err(GraphError::NotFound) => found.gone.push(id),
+                Err(GraphError::AccessDenied { code }) => skipped(&code),
                 Err(err) => return Err(backend(err)),
             }
         }
@@ -232,7 +252,11 @@ impl<G: GraphApi> Microsoft<G> {
                     .is_none_or(|folder| !skipped.contains(folder))
             })
             .map(|m| {
-                let words = m.body.as_ref().map(|b| b.content.clone()).unwrap_or_default();
+                let words = m
+                    .body
+                    .as_ref()
+                    .map(|b| b.content.clone())
+                    .unwrap_or_default();
                 (self.meta_of(m), words)
             })
             .collect();
@@ -247,23 +271,20 @@ impl<G: GraphApi> Microsoft<G> {
     /// refuses on its own, is left out, so one bad message never holds up
     /// the rest. An answer that will change (the sign-in, the network,
     /// slowing down, a server error) fails the call, to be tried again
-    /// later ([`passing`]).
+    /// later.
     pub(super) async fn plain_texts(
         &self,
         ids: &[String],
     ) -> Result<Vec<(String, String)>, BackendError> {
-        let answers = self.graph().texts(ids).await.map_err(passing)?;
+        let answers = self.graph().texts(ids).await.map_err(backend)?;
         let mut out = Vec::with_capacity(ids.len());
         for (id, answer) in ids.iter().zip(answers) {
             match answer {
                 Ok(text) => out.push((id.clone(), text)),
-                Err(
-                    err @ (GraphError::NeedsReauth
-                    | GraphError::Network(_)
-                    | GraphError::Throttled { .. }
-                    | GraphError::AccessDenied { .. }
-                    | GraphError::Http { status: 500.., .. }),
-                ) => return Err(passing(err)),
+                Err(GraphError::AccessDenied { code }) => skipped(&code),
+                Err(err) if err.is_transient() || matches!(err, GraphError::NeedsReauth) => {
+                    return Err(backend(err));
+                }
                 Err(err) => {
                     tracing::debug!(%err, "Graph gave no text for one message");
                 }
@@ -404,7 +425,7 @@ impl<G: GraphApi> Microsoft<G> {
                 .graph()
                 .raw(id, RAW_FETCH_LIMIT)
                 .await
-                .map_err(backend)?;
+                .map_err(for_message)?;
             raws.push(RawMessage {
                 id: id.clone(),
                 bytes,
@@ -417,7 +438,7 @@ impl<G: GraphApi> Microsoft<G> {
     /// numbers a multipart message: the body "1", each file after it "2",
     /// "3" and on, in Graph's order. The files' bytes come one at a time.
     pub(super) async fn structure(&self, id: &str) -> Result<Parts, BackendError> {
-        let got = self.graph().body(id).await.map_err(backend)?;
+        let got = self.graph().body(id).await.map_err(for_message)?;
         let text_type = match got.body.content_type.as_str() {
             "html" => "text/html",
             _ => "text/plain",
@@ -485,18 +506,6 @@ impl<G: GraphApi> Microsoft<G> {
         self.graph()
             .attachment(id, &attachment, PART_LIMIT)
             .await
-            .map_err(backend)
-    }
-}
-
-/// `err` as the backend says it, with a server error (status 500 and up)
-/// read as offline, as a calendar server's is (`dav_read`), so the caller
-/// waits and asks again instead of giving up on the messages.
-fn passing(err: GraphError) -> BackendError {
-    match err {
-        GraphError::Http {
-            status, message, ..
-        } if status >= 500 => BackendError::Offline(format!("HTTP {status}: {message}")),
-        other => backend(other),
+            .map_err(for_message)
     }
 }

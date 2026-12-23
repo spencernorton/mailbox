@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use mailrs_domain::translate::{fill, gettext};
 use mailrs_domain::{Account, AccountId, Provider};
 use mailrs_gmail::{KeyringTokenStore, MemoryTokenStore, TokenStore};
+use mailrs_store::services::ServiceKind;
 
 /// The keyring would not read, keep or delete a password.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -38,6 +39,19 @@ pub trait PasswordStore: Send + Sync {
     fn save_outgoing(&self, account_id: AccountId, password: &str) -> Result<(), PasswordError>;
     /// Succeeds when there is nothing to delete.
     fn delete_outgoing(&self, account_id: AccountId) -> Result<(), PasswordError>;
+    /// The password of a CalDAV or CardDAV server the person typed with a
+    /// login of its own; `None` means the account's password. A store that
+    /// keeps none (a test double) answers the defaults.
+    fn load_dav(&self, _: AccountId, _: ServiceKind) -> Result<Option<String>, PasswordError> {
+        Ok(None)
+    }
+    fn save_dav(&self, _: AccountId, _: ServiceKind, _: &str) -> Result<(), PasswordError> {
+        Ok(())
+    }
+    /// Succeeds when there is nothing to delete.
+    fn delete_dav(&self, _: AccountId, _: ServiceKind) -> Result<(), PasswordError> {
+        Ok(())
+    }
 }
 
 /// Passwords under one service name: the desktop keyring through Secret
@@ -102,7 +116,7 @@ impl KeyringPasswords {
         }
     }
 
-    #[cfg(not(feature = "packaging-flatpak"))]
+    #[cfg(all(not(windows), not(feature = "packaging-flatpak")))]
     fn entry(&self, user: &str) -> Result<keyring::Entry, PasswordError> {
         keyring::Entry::new(&self.service, user).map_err(keyring_error)
     }
@@ -126,7 +140,37 @@ fn outgoing_user(account_id: AccountId) -> String {
     format!("{account_id}/smtp")
 }
 
-#[cfg(not(feature = "packaging-flatpak"))]
+/// The keyring's user name for the password of an account's CalDAV or
+/// CardDAV server that has a login of its own, beside the incoming one.
+fn dav_user(account_id: AccountId, kind: ServiceKind) -> String {
+    format!("{account_id}/{}", kind.as_str())
+}
+
+/// Windows keeps at most 1280 characters per credential, so a long token
+/// goes in parts (see `mailrs_gmail::chunked`).
+#[cfg(all(windows, not(feature = "packaging-flatpak")))]
+impl KeyringPasswords {
+    fn load_as(&self, user: &str) -> Result<Option<String>, PasswordError> {
+        mailrs_gmail::chunked::load(&mailrs_gmail::chunked::Native(&self.service), user)
+            .map_err(PasswordError::Keyring)
+    }
+
+    fn save_as(&self, user: &str, password: &str) -> Result<(), PasswordError> {
+        mailrs_gmail::chunked::save(
+            &mailrs_gmail::chunked::Native(&self.service),
+            user,
+            password,
+        )
+        .map_err(PasswordError::Keyring)
+    }
+
+    fn delete_as(&self, user: &str) -> Result<(), PasswordError> {
+        mailrs_gmail::chunked::delete(&mailrs_gmail::chunked::Native(&self.service), user)
+            .map_err(PasswordError::Keyring)
+    }
+}
+
+#[cfg(all(not(windows), not(feature = "packaging-flatpak")))]
 impl KeyringPasswords {
     fn load_as(&self, user: &str) -> Result<Option<String>, PasswordError> {
         match self.entry(user)?.get_password() {
@@ -190,9 +234,30 @@ impl PasswordStore for KeyringPasswords {
     fn delete_outgoing(&self, account_id: AccountId) -> Result<(), PasswordError> {
         self.delete_as(&outgoing_user(account_id))
     }
+
+    fn load_dav(
+        &self,
+        account_id: AccountId,
+        kind: ServiceKind,
+    ) -> Result<Option<String>, PasswordError> {
+        self.load_as(&dav_user(account_id, kind))
+    }
+
+    fn save_dav(
+        &self,
+        account_id: AccountId,
+        kind: ServiceKind,
+        password: &str,
+    ) -> Result<(), PasswordError> {
+        self.save_as(&dav_user(account_id, kind), password)
+    }
+
+    fn delete_dav(&self, account_id: AccountId, kind: ServiceKind) -> Result<(), PasswordError> {
+        self.delete_as(&dav_user(account_id, kind))
+    }
 }
 
-#[cfg(not(feature = "packaging-flatpak"))]
+#[cfg(all(not(windows), not(feature = "packaging-flatpak")))]
 fn keyring_error(err: keyring::Error) -> PasswordError {
     PasswordError::Keyring(err.to_string())
 }
@@ -288,6 +353,27 @@ impl PasswordStore for MemoryPasswords {
     fn delete_outgoing(&self, account_id: AccountId) -> Result<(), PasswordError> {
         self.delete_as(outgoing_user(account_id))
     }
+
+    fn load_dav(
+        &self,
+        account_id: AccountId,
+        kind: ServiceKind,
+    ) -> Result<Option<String>, PasswordError> {
+        self.load_as(dav_user(account_id, kind))
+    }
+
+    fn save_dav(
+        &self,
+        account_id: AccountId,
+        kind: ServiceKind,
+        password: &str,
+    ) -> Result<(), PasswordError> {
+        self.save_as(dav_user(account_id, kind), password)
+    }
+
+    fn delete_dav(&self, account_id: AccountId, kind: ServiceKind) -> Result<(), PasswordError> {
+        self.delete_as(dav_user(account_id, kind))
+    }
 }
 
 /// The app's password store: the keyring, or memory in the demo. One
@@ -337,6 +423,36 @@ impl PasswordStore for Passwords {
         match self {
             Passwords::Keyring(store) => store.delete_outgoing(account_id),
             Passwords::Memory(store) => store.delete_outgoing(account_id),
+        }
+    }
+
+    fn load_dav(
+        &self,
+        account_id: AccountId,
+        kind: ServiceKind,
+    ) -> Result<Option<String>, PasswordError> {
+        match self {
+            Passwords::Keyring(store) => store.load_dav(account_id, kind),
+            Passwords::Memory(store) => store.load_dav(account_id, kind),
+        }
+    }
+
+    fn save_dav(
+        &self,
+        account_id: AccountId,
+        kind: ServiceKind,
+        password: &str,
+    ) -> Result<(), PasswordError> {
+        match self {
+            Passwords::Keyring(store) => store.save_dav(account_id, kind, password),
+            Passwords::Memory(store) => store.save_dav(account_id, kind, password),
+        }
+    }
+
+    fn delete_dav(&self, account_id: AccountId, kind: ServiceKind) -> Result<(), PasswordError> {
+        match self {
+            Passwords::Keyring(store) => store.delete_dav(account_id, kind),
+            Passwords::Memory(store) => store.delete_dav(account_id, kind),
         }
     }
 }
@@ -416,9 +532,14 @@ impl Secrets {
             }
             Provider::CalDav => {
                 let passwords = Arc::clone(&self.passwords);
-                Box::new(move || passwords.delete(id))
+                Box::new(move || {
+                    first_error([
+                        passwords.delete(id),
+                        passwords.delete_dav(id, ServiceKind::CardDav),
+                    ])
+                })
             }
-            Provider::Imap | Provider::Pop3 => {
+            Provider::Imap | Provider::Pop3 | Provider::Ews => {
                 // A switch to JMAP that stopped between saving its secret
                 // and the swap leaves that secret under this id.
                 let (passwords, jmap) = (Arc::clone(&self.passwords), Arc::clone(&self.jmap));
@@ -426,10 +547,14 @@ impl Secrets {
                     first_error([
                         passwords.delete_outgoing(id),
                         passwords.delete(id),
+                        passwords.delete_dav(id, ServiceKind::CalDav),
+                        passwords.delete_dav(id, ServiceKind::CardDav),
                         jmap.delete(id),
                     ])
                 })
             }
+            // The holder of subscriptions signs in nowhere and keeps no secret.
+            Provider::Feeds => Box::new(|| Ok(())),
             Provider::Microsoft => {
                 let tokens = Arc::clone(&self.microsoft);
                 Box::new(move || tokens.delete(id))
@@ -445,6 +570,8 @@ impl Secrets {
                         jmap.delete(id),
                         passwords.delete(id),
                         passwords.delete_outgoing(id),
+                        passwords.delete_dav(id, ServiceKind::CalDav),
+                        passwords.delete_dav(id, ServiceKind::CardDav),
                     ])
                 })
             }
@@ -512,6 +639,7 @@ mod tests {
     async fn forgetting_an_imap_account_deletes_both_its_passwords() {
         let secrets = Secrets::memory();
         let account = mailrs_domain::Account {
+            mail_off: false,
             id: 3,
             email: "dana@fastmail.com".into(),
             state: mailrs_domain::AccountState::Ok,
@@ -529,6 +657,7 @@ mod tests {
     async fn forgetting_a_gmail_account_deletes_its_app_password() {
         let secrets = Secrets::memory();
         let account = mailrs_domain::Account {
+            mail_off: false,
             id: 6,
             email: "dana@gmail.com".into(),
             state: mailrs_domain::AccountState::Ok,
@@ -552,6 +681,7 @@ mod tests {
     async fn forgetting_a_google_account_keeps_the_project() {
         let secrets = Secrets::memory();
         let account = mailrs_domain::Account {
+            mail_off: false,
             id: 5,
             email: "dana@gmail.com".into(),
             state: mailrs_domain::AccountState::Ok,
@@ -583,6 +713,7 @@ mod tests {
     async fn forgetting_a_jmap_account_deletes_its_secret_and_its_password() {
         let secrets = Secrets::memory();
         let account = mailrs_domain::Account {
+            mail_off: false,
             id: 4,
             email: "me@fastmail.com".into(),
             state: mailrs_domain::AccountState::Ok,

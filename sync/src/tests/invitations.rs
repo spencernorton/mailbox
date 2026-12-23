@@ -17,7 +17,7 @@ use crate::fake::meta;
 use crate::invitations::{Change, Invitations, Told};
 use crate::settings::Permitted;
 
-const UID: &str = "demo-event@google.com";
+pub(super) const UID: &str = "demo-event@google.com";
 
 fn me() -> Address {
     Address {
@@ -317,6 +317,7 @@ async fn an_answer_from_the_calendar_marks_the_copy_and_the_card_and_waits_to_go
                 hidden: false,
                 reminders: Vec::new(),
                 all_day_reminders: None,
+                ..Default::default()
             };
             calendar_store::save_calendars(c, account_id, std::slice::from_ref(&calendar))?;
             calendar_store::save_events(c, account_id, std::slice::from_ref(&event), 1_000)
@@ -523,6 +524,104 @@ async fn an_event_on_no_calendar_is_answered_by_mail_to_the_organizer() {
     assert_eq!(reopened.answer, Some(Answer::Yes), "the answer stands");
 }
 
+/// The organizer's own copy of a meeting, read through a calendar they
+/// share with the account, lists the account among its guests without
+/// marking it as the account: the provider refuses an answer to that
+/// copy. The card does not queue one there but mails the organizer, as
+/// for a meeting the calendar lacks.
+#[tokio::test]
+async fn an_invitation_on_the_organizers_shared_copy_is_answered_by_mail() {
+    let h = harness().await;
+    let organizer = Guest {
+        email: "priya@example.com".into(),
+        organizer: true,
+        ..Guest::default()
+    };
+    let me_on_their_copy = Guest {
+        me: false,
+        ..me_guest()
+    };
+    let event = Ev {
+        guests: vec![me_on_their_copy, organizer],
+        organizer: Some("priya@example.com".into()),
+        ..on_copy("design-review", OCCURRENCE)
+    };
+    read_copy_at(&h, vec![event], MARCH_2026).await;
+    let invitations = invitations(&h);
+    let invitation = read(&invite(0, "20260310T090000Z"));
+    invitations
+        .open(h.account_id, "m1", &invite(0, "20260310T090000Z"), 1_000)
+        .await
+        .unwrap();
+
+    let sent = invitations
+        .answer(
+            h.account_id,
+            &invitation,
+            &me(),
+            Answer::Yes,
+            Scope::Series,
+            None,
+            MARCH_2026,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent.told, Told::Organizer);
+    send_queue(&h).await;
+    assert!(
+        h.fake.with(|s| s.answered_events.is_empty()),
+        "nothing is answered on the organizer's copy"
+    );
+    let message = sent_message(&h);
+    assert!(
+        message.contains("Subject: Accepted: Design review"),
+        "{message}"
+    );
+}
+
+/// An invitation sent to a mailing list lists no guest as the account,
+/// yet the copy is on the account's own calendar: the answer goes
+/// through the calendar, not by mail.
+#[tokio::test]
+async fn an_invitation_to_a_mailing_list_is_answered_through_the_calendar() {
+    let h = harness().await;
+    let list = Guest {
+        email: "team@example.com".into(),
+        ..Guest::default()
+    };
+    let organizer = Guest {
+        email: "priya@example.com".into(),
+        organizer: true,
+        ..Guest::default()
+    };
+    let event = Ev {
+        guests: vec![list, organizer],
+        organizer: Some("priya@example.com".into()),
+        ..on_copy("design-review", OCCURRENCE)
+    };
+    read_copy_at(&h, vec![event], MARCH_2026).await;
+    let invitations = invitations(&h);
+    let invitation = read(&invite(0, "20260310T090000Z"));
+    invitations
+        .open(h.account_id, "m1", &invite(0, "20260310T090000Z"), 1_000)
+        .await
+        .unwrap();
+
+    let sent = invitations
+        .answer(
+            h.account_id,
+            &invitation,
+            &me(),
+            Answer::Yes,
+            Scope::Series,
+            None,
+            MARCH_2026,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent.told, Told::Calendar);
+}
+
 #[tokio::test]
 async fn an_invitation_with_no_organizer_has_nobody_to_answer() {
     let h = harness().await;
@@ -701,6 +800,7 @@ async fn the_copy_answers_a_clash_with_no_call_to_google() {
             hidden: false,
             reminders: Vec::new(),
             all_day_reminders: None,
+            ..Default::default()
         }]
     });
     h.fake.put_calendar_event(mailrs_domain::calendar::Event {
@@ -806,6 +906,150 @@ async fn the_calendar_hears_which_occurrence_an_answer_is_for() {
             Some(named.to_string())
         );
     }
+}
+
+/// A change to one date of the weekly series `invite` starts on the 3rd,
+/// moved to `start`, from `organizer`.
+fn one_date(sequence: i64, start: &str, organizer: &str) -> String {
+    one_of_a_series()
+        .replace("SEQUENCE:2", &format!("SEQUENCE:{sequence}"))
+        .replace("DTSTART:20260310T090000Z", &format!("DTSTART:{start}"))
+        .replace("priya@example.com", organizer)
+}
+
+#[tokio::test]
+async fn an_answer_for_one_date_leaves_the_card_of_the_series_alone() {
+    let h = harness().await;
+    let invitations = invitations(&h);
+    let series = read(&invite(0, "20260303T090000Z"));
+    invitations
+        .open(h.account_id, "m1", &invite(0, "20260303T090000Z"), 1_000)
+        .await
+        .unwrap();
+    invitations
+        .answer(
+            h.account_id,
+            &series,
+            &me(),
+            Answer::Yes,
+            Scope::Series,
+            None,
+            1_000,
+        )
+        .await
+        .unwrap();
+    h.fake.with(|s| s.sent.clear());
+
+    let date = read(&one_of_a_series());
+    invitations
+        .open(h.account_id, "m2", &one_of_a_series(), 2_000)
+        .await
+        .unwrap();
+    invitations
+        .answer(
+            h.account_id,
+            &date,
+            &me(),
+            Answer::No,
+            Scope::Occurrence,
+            None,
+            2_000,
+        )
+        .await
+        .unwrap();
+
+    let reopened = invitations
+        .open(h.account_id, "m1", &invite(0, "20260303T090000Z"), 3_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reopened.answer, Some(Answer::Yes));
+    let that_date = invitations
+        .open(h.account_id, "m2", &one_of_a_series(), 3_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(that_date.answer, Some(Answer::No));
+}
+
+#[tokio::test]
+async fn an_update_for_one_date_does_not_say_the_series_moved() {
+    let h = harness().await;
+    let invitations = invitations(&h);
+    invitations
+        .open(h.account_id, "m1", &invite(0, "20260303T090000Z"), 1_000)
+        .await
+        .unwrap();
+    let update = one_date(1, "20260310T100000Z", "priya@example.com");
+    let opened = invitations
+        .open(h.account_id, "m2", &update, 2_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened.change, None, "the first word on that date");
+    let series = invitations
+        .open(h.account_id, "m1", &invite(0, "20260303T090000Z"), 3_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(series.change, None);
+}
+
+#[tokio::test]
+async fn a_mail_from_another_sender_with_a_high_sequence_does_not_hide_the_real_update() {
+    let h = harness().await;
+    let invitations = invitations(&h);
+    invitations
+        .open(h.account_id, "m1", &invite(0, "20260310T090000Z"), 1_000)
+        .await
+        .unwrap();
+    let stranger =
+        invite(9, "20260312T090000Z").replace("priya@example.com", "mallory@evil.example");
+    invitations
+        .open(h.account_id, "m2", &stranger, 2_000)
+        .await
+        .unwrap();
+    let was = read(&invite(0, "20260310T090000Z"))
+        .when
+        .unwrap()
+        .starts_at()
+        .unwrap();
+    let real = invitations
+        .open(h.account_id, "m3", &invite(2, "20260311T140000Z"), 3_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        real.change,
+        Some(Change::Moved {
+            was,
+            all_day: false
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_proposal_of_another_time_changes_nothing_the_card_remembers() {
+    let h = harness().await;
+    let invitations = invitations(&h);
+    invitations
+        .open(h.account_id, "m1", &invite(0, "20260310T090000Z"), 1_000)
+        .await
+        .unwrap();
+    let counter = invite(0, "20260312T100000Z").replace("METHOD:REQUEST", "METHOD:COUNTER");
+    let proposal = invitations
+        .open(h.account_id, "m2", &counter, 2_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(proposal.change, None);
+    let account = h.account_id;
+    let saved =
+        h.db.read(move |c| mailrs_store::invitations::saved(c, account, UID))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(saved.message_id, "m1", "the proposal is not the meeting");
 }
 
 #[tokio::test]
@@ -1105,6 +1349,7 @@ fn primary() -> Cal {
         hidden: false,
         reminders: Vec::new(),
         all_day_reminders: None,
+        ..Default::default()
     }
 }
 
@@ -1842,4 +2087,167 @@ async fn a_failed_first_read_is_not_tried_again_for_a_minute() {
         Some("Every week, no end date"),
         "a minute on, the read is tried again"
     );
+}
+
+#[tokio::test]
+async fn a_yes_puts_an_invitation_the_copy_lacks_on_a_jmap_calendar() {
+    let h = super::jmap::over(crate::fake::FakeJmap::new().with_calendars()).await;
+    h.db.write(|c| Ok(c.execute("UPDATE accounts SET provider = 'jmap'", [])?))
+        .await
+        .unwrap();
+    let connected = Arc::new(Connected(HashMap::from([(
+        h.account_id,
+        Arc::clone(&h.sync),
+    )])));
+    let copy = Arc::new(CalendarCopy::new(Arc::clone(&connected), h.db.clone()));
+    let invitations = Invitations::new(connected, h.db.clone(), copy);
+    let invitation = read(&invite(0, "20300310T090000Z"));
+    let me = me();
+    let yes = |answer| {
+        invitations.answer(
+            h.account_id,
+            &invitation,
+            &me,
+            answer,
+            Scope::Series,
+            None,
+            1_000,
+        )
+    };
+
+    assert_eq!(yes(Answer::No).await.unwrap().told, Told::Organizer);
+    assert!(
+        h.fake.with(|s| s.events.is_empty()),
+        "a No leaves the calendar alone"
+    );
+    assert_eq!(yes(Answer::Yes).await.unwrap().told, Told::Organizer);
+    let uids = h.fake.with(|s| {
+        s.events
+            .values()
+            .filter_map(|e| e["uid"].as_str().map(str::to_string))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(uids, [UID]);
+}
+
+#[tokio::test]
+async fn a_yes_on_gmail_leaves_the_calendar_to_google() {
+    let h = harness().await;
+    let invitations = invitations(&h);
+    let invitation = read(&invite(0, "20300310T090000Z"));
+    let events = h.fake.with(|s| s.calendar_events.len());
+    invitations
+        .answer(
+            h.account_id,
+            &invitation,
+            &me(),
+            Answer::Yes,
+            Scope::Series,
+            None,
+            1_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.fake.with(|s| s.calendar_events.len()), events);
+}
+
+/// A card nobody opened has no saved row, but the mail it came in sits in
+/// the store with its calendar part.
+#[tokio::test]
+async fn an_unopened_invitation_still_finds_its_mail() {
+    let h = harness().await;
+    store_message(&h, "m1", "t1").await;
+    let ics = invite(0, "20300310T090000Z");
+    h.db.write(move |c| {
+        mailrs_store::bodies::put_prefetched_body(
+            c,
+            1,
+            "m1",
+            &mailrs_domain::MessageBody {
+                calendar: Some(ics),
+                ..Default::default()
+            },
+            1_000,
+        )
+    })
+    .await
+    .unwrap();
+    let thread = invitations(&h)
+        .mail_thread(h.account_id, UID)
+        .await
+        .unwrap();
+    assert_eq!(thread.as_deref(), Some("t1"));
+}
+
+/// The copy can be a minute behind the server: an event the server holds
+/// under the UID is left as it is, not replaced by the file's.
+#[tokio::test]
+async fn a_yes_leaves_an_event_the_server_already_holds() {
+    let h = super::jmap::over(crate::fake::FakeJmap::new().with_calendars()).await;
+    h.db.write(|c| Ok(c.execute("UPDATE accounts SET provider = 'jmap'", [])?))
+        .await
+        .unwrap();
+    let connected = Arc::new(Connected(HashMap::from([(
+        h.account_id,
+        Arc::clone(&h.sync),
+    )])));
+    let copy = Arc::new(CalendarCopy::new(Arc::clone(&connected), h.db.clone()));
+    let invitations = Invitations::new(connected, h.db.clone(), copy);
+    let invitation = read(&invite(0, "20300310T090000Z"));
+    let me = me();
+    let answer = |answer| {
+        invitations.answer(
+            h.account_id,
+            &invitation,
+            &me,
+            answer,
+            Scope::Series,
+            None,
+            1_000,
+        )
+    };
+    answer(Answer::No).await.unwrap();
+    h.fake.add_event(serde_json::json!({
+        "@type": "Event", "uid": UID, "title": "Theirs", "calendarIds": {"cal-1": true},
+        "start": "2030-03-10T09:00:00", "timeZone": "Europe/Lisbon", "duration": "PT1H"
+    }));
+    answer(Answer::Yes).await.unwrap();
+    let titles = h.fake.with(|s| {
+        s.events
+            .values()
+            .filter_map(|e| e["title"].as_str().map(str::to_string))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(titles, ["Theirs"]);
+}
+
+/// Exchange's UIDs are over 75 octets, so the calendar file folds them.
+#[tokio::test]
+async fn an_unopened_invitation_with_a_folded_uid_still_finds_its_mail() {
+    let h = harness().await;
+    store_message(&h, "m1", "t1").await;
+    let long = format!("{}{}", "040000008200E00074C5B7101A82E008", "0".repeat(60));
+    let ics = invite(0, "20300310T090000Z").replace(
+        &format!("UID:{UID}"),
+        &format!("UID:{}\r\n {}", &long[..40], &long[40..]),
+    );
+    h.db.write(move |c| {
+        mailrs_store::bodies::put_prefetched_body(
+            c,
+            1,
+            "m1",
+            &mailrs_domain::MessageBody {
+                calendar: Some(ics),
+                ..Default::default()
+            },
+            1_000,
+        )
+    })
+    .await
+    .unwrap();
+    let thread = invitations(&h)
+        .mail_thread(h.account_id, &long)
+        .await
+        .unwrap();
+    assert_eq!(thread.as_deref(), Some("t1"));
 }

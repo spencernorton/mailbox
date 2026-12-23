@@ -13,17 +13,16 @@ use mailrs_sync::{History, MailAction, MovedFrom, PluginMailbox, TriageAction};
 use super::MainWindow;
 use super::press::Press;
 use super::senders::Left;
-use crate::plugins::{
+use crate::ui::Mailbox;
+use crate::ui::conversation::ConversationView;
+use crate::unsubscribe_page::{PageBrowser, on_this_network};
+use mailrs_client::plugins::{
     Contributions, ExternalCommand, LocalAfterAction, PluginActionContribution, PluginHostAction,
     auto_unsubscribe, external, find_user_folder, move_by_name, named_from, without_hidden,
 };
-use crate::ui::Mailbox;
-use crate::ui::conversation::ConversationView;
-use crate::ui::unsubscribe::{self, summary};
-use crate::unsubscribe::{Unsubscribe, choose_with_body, only_a_code};
-use crate::unsubscribe_page::{
-    Adviser, Outcome, PageBrowser, finish, model_adviser, on_this_network, prepare,
-};
+use mailrs_client::unsubscribe::{sent_to, summary};
+use mailrs_client::unsubscribe_page::{Adviser, Outcome, finish, model_adviser, prepare};
+use mailrs_sync::unsubscribe::{Unsubscribe, choose_with_body, only_a_code};
 
 impl MainWindow {
     /// What the enabled plugins add, read from the registry once.
@@ -110,9 +109,8 @@ impl MainWindow {
         true
     }
 
-    /// Handles a plugin menu item in `view`: the main window acts on the list
-    /// selection, or else its open conversation, and a separate window on its
-    /// own conversation.
+    /// Handles a plugin menu item in `view`, on what the menu's other items
+    /// reach there (see [`Self::reach`]).
     pub(super) fn invoke_plugin_action(
         self: &Rc<Self>,
         view: &Rc<ConversationView>,
@@ -122,14 +120,7 @@ impl MainWindow {
         let Some(app) = self.app.upgrade() else {
             return;
         };
-        let selected = match Rc::ptr_eq(view, &self.conversation) {
-            true => self.list.selected_rows(),
-            false => Vec::new(),
-        };
-        let targets: Vec<Target> = match selected.is_empty() {
-            false => selected.iter().map(|row| Target::from_row(row)).collect(),
-            true => view.read(|open| open.target()).into_iter().collect(),
-        };
+        let targets = self.reach(view).targets;
         if targets.is_empty() {
             return;
         }
@@ -348,7 +339,7 @@ impl MainWindow {
                     .as_ref()
                     .map(|a| a.email.clone())
                     .unwrap_or_default();
-                let sent_to: Vec<String> = meta
+                let received_at: Vec<String> = meta
                     .to
                     .iter()
                     .chain(meta.cc.iter())
@@ -403,7 +394,7 @@ impl MainWindow {
                     .into_iter()
                     .map(|a| a.email)
                     .collect();
-                let address = unsubscribe::sent_to(&sent_to, &mine, &account_email);
+                let address = sent_to(&received_at, &mine, &account_email);
 
                 let (how, method_label) = match &method {
                     Unsubscribe::OneClick(_) => (How::OneClick, gettext("One-Click")),
@@ -734,14 +725,16 @@ impl MainWindow {
             .write(move |c| {
                 for target in &targets {
                     // One message of a longer conversation leaves the
-                    // conversation, and its item, where they are.
-                    if target.message_id.is_some()
-                        && mailrs_store::threads::get_thread(
+                    // conversation, and its item, where they are. One
+                    // carried to another account is no longer in it.
+                    if let Some(message) = &target.message_id
+                        && mailrs_store::messages::thread_messages(
                             c,
                             target.account_id,
                             &target.thread_id,
                         )?
-                        .is_some_and(|thread| thread.message_count > 1)
+                        .iter()
+                        .any(|held| held.id != *message)
                     {
                         continue;
                     }
@@ -778,7 +771,7 @@ impl MainWindow {
 /// Writes one item per target in one write. It needs only the core, so a
 /// run can record what it did after its window has gone.
 async fn write_plugin_items(
-    core: &crate::core::Core,
+    core: &mailrs_client::core::Core,
     plugin_id: &str,
     folder_id: &str,
     targets: &[Target],
@@ -825,7 +818,7 @@ pub(crate) async fn check_runs_outlive_the_window() {
 
     use gtk::prelude::*;
 
-    let core = crate::core::Core::open(true).expect("isolated demo core");
+    let core = mailrs_client::core::Core::open(true).expect("isolated demo core");
     // A target the last process left mid-run, as a quit or a crash does.
     let first = core
         .read(mailrs_store::accounts::list_accounts)
@@ -1203,7 +1196,11 @@ pub(crate) async fn check_runs_outlive_the_window() {
         assert_eq!(item(thread_id).await.as_deref(), kept, "{why}");
     }
 
-    if crate::assistant::sources::skills::sandbox::for_tests().is_none() {
+    if let Err(reason) = mailrs_client::assistant::sources::skills::sandbox::check() {
+        assert!(
+            std::env::var_os("PENGUIN_MAIL_REQUIRE_SANDBOX").is_none(),
+            "PENGUIN_MAIL_REQUIRE_SANDBOX is set: {reason}"
+        );
         return;
     }
     let root = tempfile::tempdir().unwrap();

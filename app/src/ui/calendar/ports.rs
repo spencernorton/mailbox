@@ -28,7 +28,8 @@ use super::run::{
 };
 use super::shown::{self, Showing};
 use super::{CalendarView, PageView, SEARCH_LIMIT, scope, sidebar};
-use crate::permission::Permission;
+use mailrs_client::core::Core;
+use mailrs_client::permission::Permission;
 
 /// The view, as the run sees it.
 pub(super) struct Ports(pub(super) Weak<CalendarView>);
@@ -39,8 +40,11 @@ fn closed<T>() -> Result<T, String> {
 }
 
 /// Whether a scrolled window's content has a height to scroll in.
-fn has_height(adjustment: &gtk::Adjustment) -> bool {
-    adjustment.page_size() > 0.0 && adjustment.upper() > adjustment.page_size()
+///
+/// A window tall enough for all 24 hours leaves the page as tall as the
+/// grid, so `upper` is no more than `page`; the grid's own height counts.
+fn has_height(page: f64, upper: f64) -> bool {
+    page > 0.0 && (upper > page || upper >= f64::from(super::time_grid::HOUR) * 24.0)
 }
 
 impl Ports {
@@ -145,6 +149,36 @@ impl Desk for Ports {
     }
 }
 
+/// The open tasks due on the local days from `from` to `to`, as the
+/// occurrences the views draw. A task that cannot be read leaves the
+/// calendar as it was.
+async fn task_items(core: &Core, from: EpochMillis, to: EpochMillis) -> Vec<Occurrence> {
+    let day = |at: EpochMillis| {
+        chrono::DateTime::from_timestamp_millis(at)
+            .map(|d| d.with_timezone(&chrono::Local).date_naive())
+    };
+    let (Some(first), Some(last)) = (day(from), day(to - 1)) else {
+        return Vec::new();
+    };
+    let read = core
+        .read(move |c| {
+            Ok((
+                mailrs_store::tasks::between(c, first, last)?,
+                mailrs_store::tasks::lists(c)?,
+            ))
+        })
+        .await;
+    match read {
+        Ok((tasks, lists)) => {
+            mailrs_client::tasks::calendar::occurrences(&tasks, &lists, first, last)
+        }
+        Err(err) => {
+            tracing::warn!(%err, "could not read the tasks for the calendar");
+            Vec::new()
+        }
+    }
+}
+
 impl Effects for Ports {
     fn occurrences(
         &self,
@@ -155,14 +189,41 @@ impl Effects for Ports {
         let Some(view) = self.view() else {
             return Box::pin(async { closed() });
         };
+        let birthdays = view.birthday_accounts();
+        // Cancelled events show beside declined ones, under the same switch.
+        let cancelled = view.settings_with(|s| s.show_declined_events);
+        let show_tasks = view.settings_with(|s| s.show_tasks_in_calendar);
         let (core, copy) = (Rc::clone(&view.core), view.core.calendar_copy());
         Box::pin(async move {
-            core.call(async move {
-                copy.occurrences(&accounts, from, to, CalendarScope::Shown)
-                    .await
-            })
-            .await
-            .map_err(|err| err.to_string())
+            let tasks = Rc::clone(&core);
+            let mut found = core
+                .call(async move {
+                    let mut found = match cancelled {
+                        true => {
+                            copy.occurrences_with_cancelled(
+                                &accounts,
+                                from,
+                                to,
+                                CalendarScope::Shown,
+                            )
+                            .await?
+                        }
+                        false => {
+                            copy.occurrences(&accounts, from, to, CalendarScope::Shown)
+                                .await?
+                        }
+                    };
+                    found.extend(copy.birthdays(&birthdays, from, to).await?);
+                    found.sort_by_key(|o| o.start);
+                    Ok::<_, mailrs_sync::SyncError>(found)
+                })
+                .await
+                .map_err(|err| err.to_string())?;
+            if show_tasks {
+                found.extend(task_items(&tasks, from, to).await);
+                found.sort_by_key(|o| o.start);
+            }
+            Ok(found)
         })
     }
 
@@ -175,13 +236,15 @@ impl Effects for Ports {
         let Some(view) = self.view() else {
             return Box::pin(async { closed() });
         };
+        let birthdays = view.birthday_accounts();
         let (core, copy) = (Rc::clone(&view.core), view.core.calendar_copy());
         Box::pin(async move {
             core.call(async move {
                 let listed = copy.listed(&accounts).await?;
-                let busy = copy
+                let mut busy = copy
                     .occurrences(&accounts, from, to, CalendarScope::Shown)
                     .await?;
+                busy.extend(copy.birthdays(&birthdays, from, to).await?);
                 Ok::<_, mailrs_sync::SyncError>((listed, busy))
             })
             .await
@@ -216,11 +279,27 @@ impl Effects for Ports {
         let Some(view) = self.view() else {
             return Box::pin(async { closed() });
         };
+        let birthdays = view.birthday_accounts();
         let (core, copy) = (Rc::clone(&view.core), view.core.calendar_copy());
         Box::pin(async move {
             core.call(async move {
-                copy.search(&accounts, &text, now, CalendarScope::Shown, SEARCH_LIMIT)
-                    .await
+                let mut found = copy
+                    .search(&accounts, &text, now, CalendarScope::Shown, SEARCH_LIMIT)
+                    .await?;
+                let words = text.to_lowercase();
+                found.extend(
+                    copy.birthdays(&birthdays, now, now.saturating_add(366 * 86_400_000))
+                        .await?
+                        .into_iter()
+                        .filter(|o| {
+                            words
+                                .split_whitespace()
+                                .all(|word| o.event.title.to_lowercase().contains(word))
+                        }),
+                );
+                found.sort_by_key(|o| o.start);
+                found.truncate(SEARCH_LIMIT);
+                Ok::<_, mailrs_sync::SyncError>(found)
             })
             .await
             .map_err(|err| err.to_string())
@@ -231,12 +310,23 @@ impl Effects for Ports {
         let Some(view) = self.view() else {
             return Box::pin(async { closed() });
         };
+        let birthdays = view.birthday_accounts();
         let (core, copy) = (Rc::clone(&view.core), view.core.calendar_copy());
         let (account_id, calendar, id) = key;
         Box::pin(async move {
-            core.call(async move { copy.event(account_id, &calendar, &id).await })
-                .await
-                .map_err(|err| err.to_string())
+            core.call(async move {
+                if calendar == mailrs_sync::calendar_copy::birthdays::ID {
+                    if birthdays.contains(&account_id) {
+                        copy.birthday(account_id, &id).await
+                    } else {
+                        Ok(None)
+                    }
+                } else {
+                    copy.event(account_id, &calendar, &id).await
+                }
+            })
+            .await
+            .map_err(|err| err.to_string())
         })
     }
 
@@ -289,7 +379,7 @@ impl Effects for Ports {
             return Box::pin(async {});
         };
         let adjustment = scroller.vadjustment();
-        if has_height(&adjustment) {
+        if has_height(adjustment.page_size(), adjustment.upper()) {
             return Box::pin(async {});
         }
         let (send, receive) = oneshot::channel::<()>();
@@ -297,7 +387,7 @@ impl Effects for Ports {
         let handler: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::new(RefCell::new(None));
         let slot = Rc::clone(&handler);
         let id = adjustment.connect_changed(move |adjustment| {
-            if !has_height(adjustment) {
+            if !has_height(adjustment.page_size(), adjustment.upper()) {
                 return;
             }
             if let Some(id) = slot.borrow_mut().take() {
@@ -450,8 +540,13 @@ impl Effects for Ports {
     fn append_list(&self, found: Vec<Occurrence>, first: NaiveDate, last: NaiveDate) {
         let Some(view) = self.view() else { return };
         let found = view.agenda_events(found, first, last);
-        view.list
-            .append(&found, first, &view.calendars.borrow(), &chrono::Local);
+        view.list.append(
+            &found,
+            first,
+            last,
+            &view.calendars.borrow(),
+            &chrono::Local,
+        );
     }
 
     fn no_earlier(&self) {
@@ -541,7 +636,7 @@ impl Effects for Ports {
 
     fn offer_undo(&self, said: String, held: u64) {
         if let Some(view) = self.view() {
-            view.offer_undo(said, held);
+            view.offer_undo(said, vec![held]);
         }
     }
 
@@ -561,5 +656,19 @@ impl Effects for Ports {
         if let Some(view) = self.view() {
             (view.hooks.push)(account_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_tall_enough_for_all_24_hours_counts_as_laid_out() {
+        // 24 hours of 62 pixels is 1488, and the page is taller.
+        assert!(has_height(1500.0, 1488.0));
+        assert!(has_height(600.0, 1488.0));
+        assert!(!has_height(0.0, 1488.0));
+        assert!(!has_height(600.0, 0.0));
     }
 }

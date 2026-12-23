@@ -39,13 +39,42 @@ impl AccountSync {
         thread_id: Option<String>,
         draft_id: Option<String>,
     ) -> Result<String, SyncError> {
-        let sent = self.mail.send(&raw, thread_id.as_deref()).await?;
-        let message_id = self.file_sent(&raw).await.unwrap_or_else(|| sent.clone());
+        let sent = self.hand_to_server(&raw, thread_id.as_deref()).await?;
+        Ok(self.sent(&raw, sent, draft_id).await)
+    }
+
+    /// The first half of [`AccountSync::send`]: the message leaves.
+    pub(crate) async fn hand_to_server(
+        &self,
+        raw: &[u8],
+        thread_id: Option<&str>,
+    ) -> Result<String, SyncError> {
+        let sent = self.mail.send(raw, thread_id).await;
+        sent.map_err(|err| self.sure_by_sent(err))
+    }
+
+    /// A lost answer is worth another try where the server files what it
+    /// sends, since that try looks in Sent first.
+    fn sure_by_sent(&self, err: SyncError) -> SyncError {
+        match err {
+            SyncError::Backend(BackendError::Unconfirmed(detail))
+                if self.mail.capabilities().files_sent_mail =>
+            {
+                BackendError::Offline(detail).into()
+            }
+            err => err,
+        }
+    }
+
+    /// The second half: the copy in Sent, and the draft it came from.
+    /// The message has gone out, so nothing here may fail the send: the
+    /// outbox would send it again.
+    pub(crate) async fn sent(&self, raw: &[u8], sent: String, draft_id: Option<String>) -> String {
+        let message_id = self.file_sent(raw).await.unwrap_or_else(|| sent.clone());
         if let Some(draft_id) = draft_id {
-            // The message has gone out, so nothing after this may fail the
-            // send: the outbox would send it again. A server that keeps one
-            // copy of the same bytes sent the draft itself and filed it in
-            // Sent: deleting it would delete the sent message.
+            // A server that keeps one copy of the same bytes sent the draft
+            // itself and filed it in Sent: deleting it would delete the
+            // sent message.
             if draft_id != sent
                 && let Err(err) = self.mail.delete_draft(&draft_id).await
                 && !matches!(err, SyncError::Backend(BackendError::NotFound))
@@ -55,7 +84,7 @@ impl AccountSync {
             self.forget_draft(&draft_id).await;
         }
         self.tell_local(&message_id).await;
-        Ok(message_id)
+        message_id
     }
 
     /// On an account whose mailboxes are local the adapter wrote the
@@ -239,7 +268,10 @@ impl AccountSync {
     /// Whether the server deletes a draft the moment it sends it, which
     /// makes a draft missing on a retry a draft that went out.
     pub(crate) fn drops_sent_drafts(&self) -> bool {
-        matches!(self.services().mail, crate::services::AnyMail::Google(_))
+        matches!(
+            self.services().mail,
+            crate::services::AnyMail::Google(_) | crate::services::AnyMail::Ews(_)
+        )
     }
 
     /// Sends a draft as the server holds it, as a scheduled send does, and
@@ -262,7 +294,7 @@ impl AccountSync {
             },
             Err(SyncError::Backend(BackendError::NotFound)) => DraftSent::Gone,
             Err(SyncError::Backend(BackendError::AlreadySent)) => DraftSent::AlreadySent,
-            Err(err) => return Err(err),
+            Err(err) => return Err(self.sure_by_sent(err)),
         };
         self.forget_draft(draft_id).await;
         if let DraftSent::Sent(id) = &sent {
@@ -521,7 +553,7 @@ pub(crate) fn message_id_header(raw: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RAW_BATCH_BYTES, raw_batches, message_id_header};
+    use super::{RAW_BATCH_BYTES, message_id_header, raw_batches};
 
     #[test]
     fn an_export_asks_for_small_messages_together_and_large_ones_alone() {

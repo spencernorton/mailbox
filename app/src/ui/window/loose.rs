@@ -13,8 +13,8 @@ use mailrs_domain::translate::{fill, gettext};
 
 use super::MainWindow;
 use super::detached::Detached;
-use crate::open_thread::{Loose, OpenThread, Origin};
 use crate::ui::conversation::ConversationView;
+use mailrs_client::open_thread::{Loose, OpenThread, Origin};
 
 /// The `win.*` actions a loose window installs: everything in
 /// [`VIEW_ACTIONS`](super::shortcuts::VIEW_ACTIONS) and
@@ -37,6 +37,9 @@ const LOOSE_ACTIONS: &[&str] = &[
     "message-export",
     "message-copy-address",
     "message-colors",
+    "link-copy",
+    "link-copy-clean",
+    "link-copy-address",
 ];
 
 /// The actions among [`LOOSE_ACTIONS`] that send something out, turned
@@ -71,6 +74,7 @@ impl MainWindow {
         }
         view.set_zoom(self.settings_with(|s| s.text_size.zoom()));
         view.set_mail_colors(self.settings_with(|s| s.mail_colors));
+        view.set_hidden_lists(self.settings_with(|s| s.hidden_list_notices.clone()));
         view.set_toolbar(self.settings_with(|s| s.toolbar.clone()).as_deref());
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&view.page));
@@ -194,8 +198,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::open_thread::loose::{fixture_raw, parse};
-    use crate::open_thread::{Loose, OpenThread, Origin};
+    use mailrs_client::open_thread::loose::{fixture_raw, parse};
+    use mailrs_client::open_thread::{Loose, OpenThread, Origin};
 
     #[test]
     fn the_title_is_the_subject_over_where_the_message_came_from() {

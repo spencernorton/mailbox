@@ -10,7 +10,8 @@ use mailrs_domain::translate::{fill, gettext};
 use super::autocomplete::{
     Contacts, Lookup, PendingLookup, address_key, address_menu, menu_has_focus,
 };
-use crate::search::{Suggestion, suggestions};
+use crate::ui::safe_popover::safe_popup_at;
+use mailrs_client::search::{Suggestion, suggestions};
 
 struct Suggest {
     entry: gtk::SearchEntry,
@@ -184,9 +185,8 @@ impl Suggest {
         *self.shown.borrow_mut() = found;
         self.list
             .set_size_request(self.entry.width().clamp(260, 480), -1);
-        self.popover
-            .set_pointing_to(Some(&gdk::Rectangle::new(0, 0, 1, self.entry.height())));
-        self.popover.popup();
+        let rect = gdk::Rectangle::new(0, 0, 1, self.entry.height());
+        let _ = safe_popup_at(&self.popover, &rect);
     }
 
     fn step(&self, delta: i32) {

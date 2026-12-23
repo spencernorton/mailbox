@@ -451,6 +451,17 @@ fn only_google_and_microsoft_accounts_sign_in_in_the_browser() {
     assert_eq!(Browser::of(Provider::Jmap), None);
 }
 
+async fn kept_jmap(
+    db: &Db,
+    secrets: &Secrets,
+    new: crate::sign_in::NewJmap,
+    now: i64,
+) -> Result<mailrs_domain::Account, crate::sign_in::JmapSignInError> {
+    crate::sign_in::jmap_signed_in(db, secrets, new, now)
+        .await
+        .map(|(account, _)| account)
+}
+
 fn new_jmap(address: &str, token: &str) -> crate::sign_in::NewJmap {
     use mailrs_store::jmap::{JmapAuth, JmapSaved};
 
@@ -477,9 +488,7 @@ async fn a_jmap_account_connects_from_its_session_row_and_its_secret() {
     let (db, _dir) = store().await;
     let secrets = Secrets::memory();
     let new = new_jmap("me@fastmail.com", "fmu1-token");
-    let account = crate::sign_in::jmap_signed_in(&db, &secrets, new, 0)
-        .await
-        .unwrap();
+    let account = kept_jmap(&db, &secrets, new, 0).await.unwrap();
     assert_eq!(account.provider, Provider::Jmap);
     let services = crate::connect_jmap(&db, &secrets, &account, 30)
         .await
@@ -502,18 +511,16 @@ async fn a_jmap_account_connects_from_its_session_row_and_its_secret() {
 async fn signing_a_jmap_account_in_again_keeps_the_new_token_and_ends_needs_sign_in() {
     let (db, _dir) = store().await;
     let secrets = Secrets::memory();
-    let first =
-        crate::sign_in::jmap_signed_in(&db, &secrets, new_jmap("me@fastmail.com", "old"), 0)
-            .await
-            .unwrap();
+    let first = kept_jmap(&db, &secrets, new_jmap("me@fastmail.com", "old"), 0)
+        .await
+        .unwrap();
     let id = first.id;
     db.write(move |c| accounts::set_state(c, id, AccountState::NeedsReauth))
         .await
         .unwrap();
-    let again =
-        crate::sign_in::jmap_signed_in(&db, &secrets, new_jmap("me@fastmail.com", "new"), 1)
-            .await
-            .unwrap();
+    let again = kept_jmap(&db, &secrets, new_jmap("me@fastmail.com", "new"), 1)
+        .await
+        .unwrap();
     assert_eq!(again.id, first.id);
     assert_eq!(again.state, AccountState::Ok);
     assert_eq!(secrets.jmap.load(id).unwrap().as_deref(), Some("new"));
@@ -535,13 +542,12 @@ fn reached(username: &str, account: &str) -> crate::sign_in::SignedAs {
 async fn a_token_sign_in_again_that_reaches_another_account_keeps_the_old_one() {
     let (db, _dir) = store().await;
     let secrets = Secrets::memory();
-    let first =
-        crate::sign_in::jmap_signed_in(&db, &secrets, new_jmap("me@fastmail.com", "old"), 0)
-            .await
-            .unwrap();
+    let first = kept_jmap(&db, &secrets, new_jmap("me@fastmail.com", "old"), 0)
+        .await
+        .unwrap();
     let mut other = new_jmap("me@fastmail.com", "theirs");
     other.signed_as = reached("other@fastmail.com", "B2");
-    let refused = crate::sign_in::jmap_signed_in(&db, &secrets, other, 1).await;
+    let refused = kept_jmap(&db, &secrets, other, 1).await;
     let Err(err) = refused else {
         panic!("another account's token was kept")
     };
@@ -560,16 +566,13 @@ async fn a_token_sign_in_again_that_reaches_another_account_keeps_the_old_one() 
 async fn a_sign_in_again_that_reaches_the_same_mail_account_is_kept() {
     let (db, _dir) = store().await;
     let secrets = Secrets::memory();
-    let first =
-        crate::sign_in::jmap_signed_in(&db, &secrets, new_jmap("me@fastmail.com", "old"), 0)
-            .await
-            .unwrap();
+    let first = kept_jmap(&db, &secrets, new_jmap("me@fastmail.com", "old"), 0)
+        .await
+        .unwrap();
     // The server renamed the login; the mail account is the same.
     let mut renamed = new_jmap("me@fastmail.com", "new");
     renamed.signed_as = reached("me@newname.example", "A1");
-    crate::sign_in::jmap_signed_in(&db, &secrets, renamed, 1)
-        .await
-        .unwrap();
+    kept_jmap(&db, &secrets, renamed, 1).await.unwrap();
     assert_eq!(secrets.jmap.load(first.id).unwrap().as_deref(), Some("new"));
     let id = first.id;
     let owner = db
@@ -586,15 +589,14 @@ async fn a_sign_in_again_that_reaches_the_same_mail_account_is_kept() {
 async fn a_session_url_for_another_server_cannot_take_an_account_already_here() {
     let (db, _dir) = store().await;
     let secrets = Secrets::memory();
-    let first =
-        crate::sign_in::jmap_signed_in(&db, &secrets, new_jmap("me@fastmail.com", "old"), 0)
-            .await
-            .unwrap();
+    let first = kept_jmap(&db, &secrets, new_jmap("me@fastmail.com", "old"), 0)
+        .await
+        .unwrap();
     // A session URL typed by hand for another server, whose session even
     // names the same user.
     let mut elsewhere = new_jmap("me@fastmail.com", "theirs");
     elsewhere.saved.session_url = "https://jmap.example.net/jmap/session".into();
-    let refused = crate::sign_in::jmap_signed_in(&db, &secrets, elsewhere, 1).await;
+    let refused = kept_jmap(&db, &secrets, elsewhere, 1).await;
     assert!(matches!(
         refused,
         Err(crate::sign_in::JmapSignInError::DifferentAccount { .. })
@@ -613,10 +615,9 @@ async fn a_session_url_for_another_server_cannot_take_an_account_already_here() 
 async fn an_account_kept_before_its_owner_was_recorded_signs_in_again_by_its_address() {
     let (db, _dir) = store().await;
     let secrets = Secrets::memory();
-    let first =
-        crate::sign_in::jmap_signed_in(&db, &secrets, new_jmap("me@fastmail.com", "old"), 0)
-            .await
-            .unwrap();
+    let first = kept_jmap(&db, &secrets, new_jmap("me@fastmail.com", "old"), 0)
+        .await
+        .unwrap();
     let id = first.id;
     db.write(move |c| {
         let mut saved = mailrs_store::jmap::load(c, id)?.unwrap();
@@ -627,7 +628,7 @@ async fn an_account_kept_before_its_owner_was_recorded_signs_in_again_by_its_add
     .unwrap();
     let mut other = new_jmap("me@fastmail.com", "theirs");
     other.signed_as = reached("other@fastmail.com", "A1");
-    let refused = crate::sign_in::jmap_signed_in(&db, &secrets, other, 1).await;
+    let refused = kept_jmap(&db, &secrets, other, 1).await;
     assert!(
         matches!(
             refused,
@@ -635,7 +636,7 @@ async fn an_account_kept_before_its_owner_was_recorded_signs_in_again_by_its_add
         ),
         "nothing to compare, so the address decides"
     );
-    crate::sign_in::jmap_signed_in(&db, &secrets, new_jmap("me@fastmail.com", "new"), 2)
+    kept_jmap(&db, &secrets, new_jmap("me@fastmail.com", "new"), 2)
         .await
         .unwrap();
     let owner = db
@@ -661,11 +662,7 @@ async fn a_login_name_that_is_the_address_s_local_part_may_add_the_account() {
         sends_as: Vec::new(),
         ..reached("user1", "user1")
     };
-    assert!(
-        crate::sign_in::jmap_signed_in(&db, &secrets, cyrus, 0)
-            .await
-            .is_ok()
-    );
+    assert!(kept_jmap(&db, &secrets, cyrus, 0).await.is_ok());
 }
 
 #[tokio::test]
@@ -676,10 +673,9 @@ async fn a_new_jmap_account_never_inherits_a_password_left_under_its_id() {
     // ids are reused once the highest row goes.
     secrets.passwords.save(1, "stale").unwrap();
     secrets.passwords.save_outgoing(1, "stale smtp").unwrap();
-    let account =
-        crate::sign_in::jmap_signed_in(&db, &secrets, new_jmap("me@fastmail.com", "token"), 0)
-            .await
-            .unwrap();
+    let account = kept_jmap(&db, &secrets, new_jmap("me@fastmail.com", "token"), 0)
+        .await
+        .unwrap();
     assert_eq!(account.id, 1);
     assert_eq!(secrets.passwords.load(1).unwrap(), None);
     assert_eq!(secrets.passwords.load_outgoing(1).unwrap(), None);
@@ -691,8 +687,7 @@ async fn a_jmap_sign_in_for_an_address_an_imap_account_holds_is_refused() {
     let (db, _dir) = store().await;
     let secrets = Secrets::memory();
     let dana = imap_account(&db).await;
-    let refused =
-        crate::sign_in::jmap_signed_in(&db, &secrets, new_jmap(&dana.email, "token"), 0).await;
+    let refused = kept_jmap(&db, &secrets, new_jmap(&dana.email, "token"), 0).await;
     assert!(matches!(
         refused,
         Err(crate::sign_in::JmapSignInError::Taken { .. })
@@ -733,9 +728,7 @@ async fn jmap_signed_in_with(
         dav_password: dav.map(str::to_string),
         signed_as: crate::sign_in::SignedAs::address("me@example.org"),
     };
-    crate::sign_in::jmap_signed_in(db, secrets, new, 0)
-        .await
-        .unwrap()
+    kept_jmap(db, secrets, new, 0).await.unwrap()
 }
 
 #[tokio::test]
@@ -981,6 +974,7 @@ async fn page_opened_by(reach: &Connector, browser: Browser, wanted: Wanted) -> 
 #[tokio::test]
 async fn signing_a_google_account_in_again_opens_googles_page() {
     let me = Account {
+        mail_off: false,
         id: 1,
         email: "me@gmail.com".into(),
         state: AccountState::NeedsReauth,
@@ -995,6 +989,7 @@ async fn signing_a_google_account_in_again_opens_googles_page() {
 #[tokio::test]
 async fn signing_a_microsoft_account_in_again_opens_microsofts_page_for_its_address() {
     let dana = Account {
+        mail_off: false,
         id: 1,
         email: "dana@outlook.com".into(),
         state: AccountState::NeedsReauth,
@@ -1287,9 +1282,7 @@ async fn an_oauth_jmap_account_connects_from_its_refresh_token() {
         "https://api.fastmail.com/jmap/session",
         &[mailrs_jmap::MAIL],
     );
-    let account = crate::sign_in::jmap_signed_in(&db, &secrets, new_oauth(saved), 0)
-        .await
-        .unwrap();
+    let account = kept_jmap(&db, &secrets, new_oauth(saved), 0).await.unwrap();
     let services = crate::connect_jmap(&db, &secrets, &account, 30)
         .await
         .unwrap();
@@ -1305,9 +1298,7 @@ async fn an_oauth_row_without_its_client_asks_for_a_sign_in() {
         &[mailrs_jmap::MAIL],
     );
     saved.oauth = None;
-    let account = crate::sign_in::jmap_signed_in(&db, &secrets, new_oauth(saved), 0)
-        .await
-        .unwrap();
+    let account = kept_jmap(&db, &secrets, new_oauth(saved), 0).await.unwrap();
     let refused = crate::connect_jmap(&db, &secrets, &account, 30).await;
     assert!(matches!(
         refused,
@@ -1328,7 +1319,7 @@ async fn an_oauth_sign_in_the_keyring_refuses_keeps_nothing() {
         "https://api.fastmail.com/jmap/session",
         &[mailrs_jmap::MAIL],
     );
-    let refused = crate::sign_in::jmap_signed_in(&db, &secrets, new_oauth(saved), 0).await;
+    let refused = kept_jmap(&db, &secrets, new_oauth(saved), 0).await;
     assert!(matches!(
         refused,
         Err(crate::sign_in::JmapSignInError::Password(_))
@@ -1381,7 +1372,7 @@ async fn one_oauth_session_signs_in_mail_and_the_calendar() {
     let secrets = Secrets::memory();
     let session_url = format!("{}/jmap/session", server.uri());
     let saved = oauth_row(&session_url, &[mailrs_jmap::MAIL, mailrs_jmap::CONTACTS]);
-    let account = crate::sign_in::jmap_signed_in(&db, &secrets, new_oauth(saved.clone()), 0)
+    let account = kept_jmap(&db, &secrets, new_oauth(saved.clone()), 0)
         .await
         .unwrap();
     let id = account.id;
@@ -1542,9 +1533,7 @@ async fn a_dav_server_on_another_site_never_sees_the_oauth_token() {
         "https://api.fastmail.com/jmap/session",
         &[mailrs_jmap::MAIL],
     );
-    let account = crate::sign_in::jmap_signed_in(&db, &secrets, new_oauth(saved), 0)
-        .await
-        .unwrap();
+    let account = kept_jmap(&db, &secrets, new_oauth(saved), 0).await.unwrap();
     let id = account.id;
     db.write(move |c| {
         for (kind, url) in [
@@ -1578,8 +1567,8 @@ async fn a_dav_server_on_another_site_never_sees_the_oauth_token() {
         "a calendar server on another site is left out"
     );
     assert!(
-        services.contacts.is_none(),
-        "a contacts server on another site is left out"
+        matches!(services.contacts, Some(crate::AnyContacts::Local(_))),
+        "a contacts server on another site is left out, and the book stays on this computer"
     );
     db.write(move |c| {
         mailrs_store::services::save(
@@ -1634,9 +1623,7 @@ async fn a_restart_reuses_the_accounts_oauth_session() {
         "https://api.fastmail.com/jmap/session",
         &[mailrs_jmap::MAIL],
     );
-    let account = crate::sign_in::jmap_signed_in(&db, &secrets, new_oauth(saved), 0)
-        .await
-        .unwrap();
+    let account = kept_jmap(&db, &secrets, new_oauth(saved), 0).await.unwrap();
     crate::connect_jmap(&db, &secrets, &account, 30)
         .await
         .unwrap();
@@ -1671,9 +1658,7 @@ async fn removing_a_browser_account_hands_its_newest_refresh_token_to_revoke() {
         "https://api.fastmail.com/jmap/session",
         &[mailrs_jmap::MAIL],
     );
-    let account = crate::sign_in::jmap_signed_in(&db, &secrets, new_oauth(saved), 0)
-        .await
-        .unwrap();
+    let account = kept_jmap(&db, &secrets, new_oauth(saved), 0).await.unwrap();
     crate::connect_jmap(&db, &secrets, &account, 30)
         .await
         .unwrap();
@@ -1706,10 +1691,9 @@ async fn removing_a_browser_account_hands_its_newest_refresh_token_to_revoke() {
 async fn a_token_account_has_no_grant_to_revoke() {
     let (db, _dir) = store().await;
     let secrets = Secrets::memory();
-    let account =
-        crate::sign_in::jmap_signed_in(&db, &secrets, new_jmap("me@fastmail.com", "fmu1-token"), 0)
-            .await
-            .unwrap();
+    let account = kept_jmap(&db, &secrets, new_jmap("me@fastmail.com", "fmu1-token"), 0)
+        .await
+        .unwrap();
     assert!(crate::jmap_grant(&db, &account).await.is_none());
 }
 
@@ -1721,7 +1705,7 @@ async fn signing_in_again_retires_the_session_it_replaces() {
         "https://api.fastmail.com/jmap/session",
         &[mailrs_jmap::MAIL],
     );
-    let account = crate::sign_in::jmap_signed_in(&db, &secrets, new_oauth(saved.clone()), 0)
+    let account = kept_jmap(&db, &secrets, new_oauth(saved.clone()), 0)
         .await
         .unwrap();
     crate::connect_jmap(&db, &secrets, &account, 30)
@@ -1730,9 +1714,7 @@ async fn signing_in_again_retires_the_session_it_replaces() {
     let old = secrets.jmap_sessions.held(account.id).unwrap();
     let mut again = new_oauth(saved);
     again.secret = "refresh-2".into();
-    crate::sign_in::jmap_signed_in(&db, &secrets, again, 1)
-        .await
-        .unwrap();
+    kept_jmap(&db, &secrets, again, 1).await.unwrap();
     assert!(
         old.retired(),
         "the old session could write its token over the new grant's"
@@ -1751,7 +1733,7 @@ async fn a_sign_in_again_the_keyring_refuses_leaves_the_old_session_saving() {
         "https://api.fastmail.com/jmap/session",
         &[mailrs_jmap::MAIL],
     );
-    let account = crate::sign_in::jmap_signed_in(&db, &secrets, new_oauth(saved.clone()), 0)
+    let account = kept_jmap(&db, &secrets, new_oauth(saved.clone()), 0)
         .await
         .unwrap();
     crate::connect_jmap(&db, &secrets, &account, 30)
@@ -1764,7 +1746,7 @@ async fn a_sign_in_again_the_keyring_refuses_leaves_the_old_session_saving() {
     kept.refuse_saves();
     let mut again = new_oauth(saved);
     again.secret = "refresh-2".into();
-    let refused = crate::sign_in::jmap_signed_in(&db, &secrets, again, 1).await;
+    let refused = kept_jmap(&db, &secrets, again, 1).await;
     assert!(matches!(
         refused,
         Err(crate::sign_in::JmapSignInError::Password(_))
@@ -1777,6 +1759,56 @@ async fn a_sign_in_again_the_keyring_refuses_leaves_the_old_session_saving() {
         &old,
         &secrets.jmap_sessions.held(account.id).unwrap()
     ));
+}
+
+#[tokio::test]
+async fn signing_in_again_hands_back_the_grant_it_replaced_to_revoke() {
+    let (db, _dir) = store().await;
+    let secrets = Secrets::memory();
+    let saved = oauth_row(
+        "https://api.fastmail.com/jmap/session",
+        &[mailrs_jmap::MAIL],
+    );
+    let (account, none) =
+        crate::sign_in::jmap_signed_in(&db, &secrets, new_oauth(saved.clone()), 0)
+            .await
+            .unwrap();
+    assert!(none.is_none(), "a first sign-in replaces nothing");
+    let mut same = new_oauth(saved.clone());
+    same.secret = "refresh-1".into();
+    let (_, none) = crate::sign_in::jmap_signed_in(&db, &secrets, same, 1)
+        .await
+        .unwrap();
+    assert!(none.is_none(), "the same token is still the grant");
+    let mut again = new_oauth(saved);
+    again.secret = "refresh-2".into();
+    let (again_account, grant) = crate::sign_in::jmap_signed_in(&db, &secrets, again, 2)
+        .await
+        .unwrap();
+    assert_eq!(again_account.id, account.id);
+    let grant = grant.expect("the first grant is no longer kept");
+    assert_eq!(
+        (
+            grant.session_url.as_str(),
+            grant.client_id.as_str(),
+            grant.refresh_token.as_str()
+        ),
+        ("https://api.fastmail.com/jmap/session", "c1", "refresh-1")
+    );
+}
+
+#[tokio::test]
+async fn signing_in_again_with_a_token_revokes_nothing() {
+    let (db, _dir) = store().await;
+    let secrets = Secrets::memory();
+    crate::sign_in::jmap_signed_in(&db, &secrets, new_jmap("me@fastmail.com", "old"), 0)
+        .await
+        .unwrap();
+    let (_, grant) =
+        crate::sign_in::jmap_signed_in(&db, &secrets, new_jmap("me@fastmail.com", "new"), 1)
+            .await
+            .unwrap();
+    assert!(grant.is_none());
 }
 
 /// What the account keeps for `kind`, if anything.
@@ -1803,7 +1835,7 @@ async fn an_oauth_fastmail_account_reaches_the_tables_calendar_and_contacts_with
         "https://api.fastmail.com/jmap/session",
         &[mailrs_jmap::MAIL],
     );
-    let account = crate::sign_in::jmap_signed_in(&db, &secrets, new_oauth(saved.clone()), 0)
+    let account = kept_jmap(&db, &secrets, new_oauth(saved.clone()), 0)
         .await
         .unwrap();
     let (found, changed) =
@@ -1858,9 +1890,7 @@ async fn a_dav_host_off_the_table_waits_for_a_yes_on_an_oauth_account() {
     new.provider_name = "jmap.example.org".into();
     new.address = "me@example.org".into();
     new.signed_as = crate::sign_in::SignedAs::address("me@example.org");
-    let account = crate::sign_in::jmap_signed_in(&db, &secrets, new, 0)
-        .await
-        .unwrap();
+    let account = kept_jmap(&db, &secrets, new, 0).await.unwrap();
     let id = account.id;
     db.write(move |c| {
         mailrs_store::services::save(
@@ -1910,7 +1940,7 @@ async fn the_tables_hosts_on_another_site_than_the_session_are_not_kept() {
         "https://jmap.example.org/jmap/session",
         &[mailrs_jmap::MAIL],
     );
-    let account = crate::sign_in::jmap_signed_in(&db, &secrets, new_oauth(saved.clone()), 0)
+    let account = kept_jmap(&db, &secrets, new_oauth(saved.clone()), 0)
         .await
         .unwrap();
     let (found, changed) =
@@ -1958,7 +1988,7 @@ async fn a_calendar_server_that_refuses_the_fresh_token_asks_for_an_app_password
         "https://api.fastmail.com/jmap/session",
         &[mailrs_jmap::MAIL],
     );
-    let account = crate::sign_in::jmap_signed_in(&db, &secrets, new_oauth(saved.clone()), 0)
+    let account = kept_jmap(&db, &secrets, new_oauth(saved.clone()), 0)
         .await
         .unwrap();
     crate::services::finding::keep_oauth_table(&db, &account, &saved.session_url)
@@ -2054,7 +2084,7 @@ async fn a_calendar_that_refuses_a_new_grant_too_asks_for_the_app_password_again
         "https://api.fastmail.com/jmap/session",
         &[mailrs_jmap::MAIL],
     );
-    let account = crate::sign_in::jmap_signed_in(&db, &secrets, new_oauth(saved.clone()), 0)
+    let account = kept_jmap(&db, &secrets, new_oauth(saved.clone()), 0)
         .await
         .unwrap();
     crate::services::finding::keep_oauth_table(&db, &account, &saved.session_url)
@@ -2233,20 +2263,47 @@ async fn the_built_in_client_adds_no_new_gmail_account() {
 }
 
 #[tokio::test]
-async fn the_built_in_client_refuses_an_address_with_no_gmail_account() {
+async fn the_built_in_client_refuses_an_address_nothing_holds() {
+    let (db, _dir) = store().await;
+    let reach = connector(&db, built_in_clients());
+    let refused = in_browser(
+        &reach,
+        Browser::Google,
+        Wanted::Only("nobody@gmail.com".into()),
+        |url: &str| panic!("opened {url}"),
+    )
+    .await;
+    assert!(matches!(refused, Err(BrowserSignInError::NeedsRoute)));
+}
+
+/// The built-in client asks for calendar, contacts and Drive and no mail,
+/// so beside a mail account of another provider it makes a calendar account.
+#[tokio::test]
+async fn the_built_in_client_adds_a_calendar_account_beside_an_imap_account() {
     let (db, _dir) = store().await;
     let imap = imap_account(&db).await;
-    let reach = connector(&db, built_in_clients());
-    for wanted in [
-        Wanted::Only("nobody@gmail.com".into()),
-        Wanted::Only(imap.email),
-    ] {
-        let refused = in_browser(&reach, Browser::Google, wanted, |url: &str| {
-            panic!("opened {url}")
-        })
-        .await;
-        assert!(matches!(refused, Err(BrowserSignInError::NeedsRoute)));
-    }
+    let server = wiremock::MockServer::start().await;
+    let reach = connector(&db, built_in_clients_answering(&server, &imap.email).await);
+    let signed = in_browser(
+        &reach,
+        Browser::Google,
+        Wanted::Only(imap.email.clone()),
+        come_back_from_google,
+    )
+    .await
+    .expect("the address joins as a calendar account");
+    assert!(signed.account.mail_off);
+    assert_ne!(signed.account.id, imap.id);
+    assert!(
+        matches!(signed.services, Connected::Ready(ref s) if !s.serves_mail()),
+        "no mail code starts"
+    );
+    let found = db
+        .read(move |c| accounts::account_by_email(c, &imap.email))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.id, imap.id, "the address still means the mailbox");
 }
 
 fn id_token(email: &str) -> String {

@@ -6,6 +6,9 @@
 //!   every 60 seconds.
 //! - While only the tray runs: a `$batch` delta across every synced folder
 //!   every 15 seconds, so notifications stay near-real-time.
+//! - Either way every folder is listed again every 5 minutes and at each full
+//!   check, and one whose counts changed is read once: a rule fills folders
+//!   nobody opened.
 //! - On Graph 429 throttling, active polling backs off smoothly up to 60s and
 //!   decays back to the fast cadence on clean polls.
 
@@ -19,6 +22,9 @@ use mailrs_domain::Role;
 pub(super) const INBOX_EVERY: Duration = Duration::from_secs(5);
 pub(super) const COUNT_PROBE_EVERY: Duration = Duration::from_secs(15);
 pub(super) const OTHERS_EVERY: Duration = Duration::from_secs(60);
+/// Between two listings of every folder, which walk the whole tree: a call
+/// for each folder that holds others.
+const LIST_EVERY: Duration = Duration::from_secs(5 * 60);
 pub(super) const TRAY_EVERY: Duration = Duration::from_secs(15);
 const MAX_THROTTLE_POLL: Duration = Duration::from_secs(60);
 
@@ -75,6 +81,20 @@ impl<G: GraphApi> Microsoft<G> {
             probe_counts,
             requested: known.full_check_requested,
         }
+    }
+
+    /// Whether this look lists the folders again, which finds the mail a rule
+    /// filed into a folder nobody opened: when it is a sweep, and either
+    /// someone asked for a check or five minutes passed since the last
+    /// listing. While only the tray runs every look is a sweep, seconds
+    /// apart, so the five minutes set the pace there.
+    pub(super) fn relist_due(&self) -> bool {
+        let slow = self.due(Vec::new()).slow;
+        let known = self.known();
+        slow && (known.full_check_requested != known.full_check_completed
+            || known
+                .last_listed
+                .is_none_or(|at| at.elapsed() >= LIST_EVERY))
     }
 
     /// Notes that a look read every synced folder, answering the pokes up

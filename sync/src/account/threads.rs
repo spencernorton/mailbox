@@ -3,13 +3,15 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, PoisonError};
 
+use mailrs_domain::booking::Receiver;
+use mailrs_domain::security::assess;
 use mailrs_domain::{MessageBody, MessageMeta};
 use mailrs_store::messages::Change;
 use mailrs_store::{accounts, bodies, messages};
 
 use super::AccountSync;
-use super::outbox::raw_batches;
 use super::fetch::{Fetched, overtaken};
+use super::outbox::raw_batches;
 use crate::{BackendError, RAW_LIMIT, SyncError, Want, now_millis};
 
 /// Fetches of one thread before an answer history keeps overtaking is
@@ -109,13 +111,19 @@ impl AccountSync {
     async fn fetch_thread(&self, thread_id: &str, last: bool) -> Result<Written, SyncError> {
         // An answer read while a write is on its way would put the mail
         // back where the write took it from.
-        let _moves = self.mail.hold_moves().await;
         let account_id = self.account_id;
         let local = self.local_threads();
-        let mut answer = match local {
-            true => self.fetch_stored_thread(thread_id).await?,
-            false => self.fetch_whole(vec![thread_id.to_string()]).await?,
-        };
+        let (_moves, answer) = self
+            .mail
+            .read_before_moves(|| async {
+                if local {
+                    self.fetch_stored_thread(thread_id).await
+                } else {
+                    self.fetch_whole(vec![thread_id.to_string()]).await
+                }
+            })
+            .await;
+        let mut answer = answer?;
         let found = answer.whole.pop();
         let thread = thread_id.to_string();
         self.db
@@ -247,6 +255,8 @@ impl AccountSync {
         if !body.provenance.outer_headers_read() {
             match self.download_body(message_id, true).await {
                 Ok((fresh, true)) => {
+                    // All of it: an older cache named the signer its sender
+                    // claimed, which no server had checked.
                     body.provenance = fresh.provenance;
                     self.store_body(message_id, &body, now_millis(), false)
                         .await?;
@@ -398,7 +408,7 @@ impl AccountSync {
         self.store_body(message_id, &body, now_millis(), true).await
     }
 
-    async fn download_body(
+    pub(super) async fn download_body(
         &self,
         message_id: &str,
         read_small_whole: bool,
@@ -410,7 +420,7 @@ impl AccountSync {
         Ok((mailrs_mime::body(&parts), !parts.incomplete))
     }
 
-    async fn store_body(
+    pub(super) async fn store_body(
         &self,
         message_id: &str,
         body: &MessageBody,
@@ -435,6 +445,22 @@ impl AccountSync {
                 match prefetched {
                     true => bodies::put_prefetched_body(c, account_id, &key, &stored, now)?,
                     false => bodies::put_body(c, account_id, &key, &stored, now)?,
+                }
+                // Judged here, where the account's own server is known.
+                if let (Some(account), Some(meta)) = (
+                    accounts::account(c, account_id)?,
+                    messages::by_ids(c, account_id, std::slice::from_ref(&key))?
+                        .into_iter()
+                        .next(),
+                ) {
+                    let host = super::bookings::receiving_host(c, &account)?;
+                    let from = meta.from.as_ref().map_or("", |a| a.email.as_str());
+                    let receiver = Receiver {
+                        provider: account.provider,
+                        host: host.as_deref(),
+                    };
+                    let security = assess(&receiver, from, &stored.provenance);
+                    bodies::set_security(c, account_id, &key, security)?;
                 }
                 if sweep {
                     bodies::evict_bodies(c, cap)?;

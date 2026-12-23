@@ -4,11 +4,12 @@
 
 use std::sync::Arc;
 
+use mailrs_dav::Kind;
 use mailrs_dav::fake::FakeDav;
 
 use crate::fake::{FakeGmail, FakeGraph, FakeImap, FakeSmtp};
 use crate::services::CalDav;
-use crate::{AccountServices, AnyCalendar, ImapSettings, MicrosoftSettings, Offers, OwnCalls};
+use crate::{AccountServices, AnyCalendar, CalendarService, ImapSettings, Offers};
 
 fn google(address: &str) -> Offers {
     let fake = Arc::new(FakeGmail::new());
@@ -102,32 +103,31 @@ fn an_account_with_no_calendar_stores_no_types() {
     assert!(!offers.out_of_office && !offers.focus_time && !offers.declines);
 }
 
-#[test]
-fn only_google_and_microsoft_365_make_their_own_calls() {
-    assert_eq!(google("dana@gmail.com").own_calls, Some(OwnCalls::Meet));
-    assert_eq!(
-        google("dana@fernwood.example").own_calls,
-        Some(OwnCalls::Meet)
-    );
-    let outlook = AccountServices::fake_microsoft(Arc::new(FakeGraph::new())).offers();
-    assert_eq!(
-        outlook.own_calls, None,
-        "Graph's Teams link is unreliable on Outlook.com"
-    );
-    let work = MicrosoftSettings {
-        shared: false,
-        address: "dana@fernwood.example".into(),
-        provider_name: "Microsoft 365".into(),
-        window_days: crate::DEFAULT_WINDOW_DAYS,
+/// The call a calendar's own server makes with an event comes with the
+/// calendar: Teams on Microsoft 365, and none on Outlook.com, whose list
+/// names no Teams, or on CalDAV. Google's list names Meet
+/// (`gmail/tests/calendar.rs`).
+#[tokio::test]
+async fn only_a_calendar_whose_server_makes_calls_offers_one() {
+    async fn calls(services: AccountServices) -> Vec<(bool, bool)> {
+        let list = services.calendar.unwrap().calendars().await.unwrap();
+        list.iter()
+            .map(|c| (c.supports_meet, c.supports_teams))
+            .collect()
+    }
+    let microsoft = |provider: &str| {
+        let fake = Arc::new(FakeGraph::new());
+        fake.with(|s| s.calendars[0].allowed_online_meeting_providers = vec![provider.into()]);
+        AccountServices::fake_microsoft(fake)
     };
-    let work = AccountServices::microsoft(Arc::new(FakeGraph::new()), work).offers();
-    assert_eq!(work.own_calls, Some(OwnCalls::Teams));
+    assert_eq!(calls(microsoft("teamsForBusiness")).await, [(false, true)]);
+    assert_eq!(calls(microsoft("skypeForConsumer")).await, [(false, false)]);
     let (imap, smtp) = (Arc::new(FakeImap::new()), Arc::new(FakeSmtp::new()));
     let services = AccountServices::imap(imap, smtp, imap_settings("dana@fernwood.example"));
     let mail = services.mail.clone();
-    let dav = Arc::new(crate::AnyDav::from(Arc::new(FakeDav::new())));
-    let caldav = services
-        .with_calendar(AnyCalendar::Dav(CalDav::new(dav, mail, vec![])))
-        .offers();
-    assert_eq!(caldav.own_calls, None);
+    let dav = Arc::new(FakeDav::new());
+    dav.add_collection("/cal/work/", Kind::Calendar, "Work", None);
+    let dav = Arc::new(crate::AnyDav::from(dav));
+    let caldav = services.with_calendar(AnyCalendar::Dav(CalDav::new(dav, mail, vec![])));
+    assert_eq!(calls(caldav).await, [(false, false)]);
 }

@@ -10,9 +10,9 @@ use gtk::{gio, glib};
 use mailrs_domain::translate::{fill, gettext};
 
 use super::App;
-use crate::settings::Change;
 use crate::ui::window::Notice;
 use crate::update::{self, Blockers, Restart, State, github, install, signature, version};
+use mailrs_client::settings::Change;
 
 /// The first timed check waits for the app to settle after it starts.
 const FIRST_CHECK: u32 = 5 * 60;
@@ -31,6 +31,11 @@ impl App {
             return;
         }
         self.install_update_actions();
+        // What earlier updates left behind.
+        glib::spawn_future_local(async {
+            let running = version::Version::running();
+            let _ = gio::spawn_blocking(move || install::clear_old(running)).await;
+        });
         let weak = Rc::downgrade(self);
         glib::timeout_add_seconds_local_once(FIRST_CHECK, move || {
             if let Some(app) = weak.upgrade() {
@@ -76,7 +81,7 @@ impl App {
         let Some(updater) = self.updater.clone() else {
             return;
         };
-        if matches!(updater.state(), State::Installing(_) | State::Installed(_)) {
+        if updater.state().installing() {
             return;
         }
         let settings = self.settings();
@@ -96,13 +101,25 @@ impl App {
                 .core
                 .call(async move { github::latest(&client).await })
                 .await;
+            // Install may have been pressed while GitHub answered, and the
+            // banner must not go back to offering it.
+            if updater.state().installing() {
+                return;
+            }
             let running = version::Version::running();
-            match found {
-                Ok(Some(release)) if release.version > running => {
-                    if version::pick(&release, updater.method()).is_none() {
+            // A release whose files for this install are still uploading
+            // counts as nothing to install yet.
+            let found = found.map(|release| {
+                release.filter(|release| {
+                    let usable = update::worth_offering(release, running, updater.method());
+                    if !usable && release.version > running {
                         tracing::info!(version = %release.version, "the release has no file for this install");
-                        return;
                     }
+                    usable
+                })
+            });
+            match found {
+                Ok(Some(release)) => {
                     let shown = release.version.to_string();
                     let new = this.settings().announced_update.as_deref() != Some(shown.as_str());
                     if new || asked {
@@ -162,10 +179,7 @@ impl App {
             files.sums.clone(),
             files.signature.cloned(),
         );
-        let work = glib::user_cache_dir()
-            .join(mailrs_sync::config::DIR_NAME)
-            .join("update")
-            .join(version.to_string());
+        let work = install::work_dir(version);
         self.set_update_state(State::Installing(version));
         let method = updater.method().clone();
         let client = updater.client();
@@ -209,8 +223,9 @@ impl App {
                         github::download(&client, &package_asset, &package)
                             .await
                             .map_err(fetch_failed)?;
-                        install::verify(&package, &sums, &package_name).map_err(failed)?;
-                        install::run(&method, version, &package, &work).await
+                        let sum =
+                            install::verify(&package, &sums, &package_name).map_err(failed)?;
+                        install::run(&method, version, &package, &sum, &work).await
                     }
                     .await;
                     if let Err(failed) = &result {
@@ -228,6 +243,9 @@ impl App {
                 }
                 Ok(Err(failed)) => {
                     tracing::warn!(%version, reason = %failed.reason, "the update failed");
+                    // Install can start from the tray, where no banner shows
+                    // the failure, so the reason also goes out as a notice.
+                    update::tell(failed.reason.clone());
                     this.set_update_state(State::Failed {
                         version,
                         log: failed.log,
@@ -255,7 +273,7 @@ impl App {
         let blockers = Blockers {
             syncing: self.core.busy(),
             sending: self.pending_sends.get() > 0,
-            composing: self.open_windows.get() > usize::from(window_open),
+            composing: self.open_windows.get() > usize::from(window_open) || self.unfinished_work(),
         };
         let decision = match update::when_to_restart(blockers) {
             Restart::Ask if asked => Restart::Later,
@@ -271,8 +289,24 @@ impl App {
                     }
                 });
             }
+            Restart::Now if *updater.method() == version::Method::WindowsInstaller => {
+                let State::Installed(version) = updater.state() else {
+                    return;
+                };
+                let setup =
+                    install::work_dir(version).join(format!("penguin-mail-{version}-setup.exe"));
+                tracing::info!("handing over to the installer");
+                let mut installer = install::windows_installer(&setup, window_open);
+                self.quit_with(move |_| match installer.spawn() {
+                    Ok(_) => true,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "could not start the installer");
+                        false
+                    }
+                });
+            }
             Restart::Now => {
-                let Ok(exe) = crate::exe::launcher() else {
+                let Ok(exe) = mailrs_client::exe::launcher() else {
                     return;
                 };
                 // exec keeps the process, so the new copy takes over the
@@ -282,8 +316,11 @@ impl App {
                     command.arg("--background");
                 }
                 tracing::info!("restarting into the update");
-                let err = self.exec_into(command);
-                tracing::warn!(error = %err, "could not restart into the update");
+                self.quit_with(move |app| {
+                    let err = app.exec_into(command);
+                    tracing::warn!(error = %err, "could not restart into the update");
+                    false
+                });
             }
         }
     }

@@ -33,25 +33,60 @@ pub struct Language {
 /// The directory holding the compiled translations. An installed copy
 /// keeps them under the prefix it was installed into; a copy run from the
 /// build tree reads `target/locale`, which `scripts/update-po.sh` fills,
-/// so `--demo` speaks the same language as an installed app.
-pub fn locale_dir() -> PathBuf {
+/// so `--demo` speaks the same language as an installed app. `None` when
+/// this computer has no catalogue of ours at all, and gettext then keeps
+/// the place it names for the platform itself.
+pub fn locale_dir() -> Option<PathBuf> {
     if let Some(named) = std::env::var_os(LOCALE_DIR) {
-        return PathBuf::from(named);
+        return Some(PathBuf::from(named));
     }
     // `<prefix>/bin/penguin-mail` once installed, `target/<profile>/
     // penguin-mail` in the build tree: both sit two directories below the
     // one that holds the catalogues.
-    let above = crate::exe::path()
+    let above = mailrs_client::exe::path()
         .ok()
         .and_then(|exe| exe.parent().and_then(Path::parent).map(Path::to_path_buf));
-    let Some(above) = above else {
-        return PathBuf::from("/usr/share/locale");
+    let ours = above.into_iter().flat_map(catalogues);
+    // The system's own, when the app's place holds none. GLib names them
+    // for this desktop and this prefix, `/usr/share` being only the first
+    // entry it starts from, so a copy installed under `/usr/local` or kept
+    // in a Flatpak is found where its own desktop finds it.
+    ours.chain(system_catalogues().filter(|directory| has_ours(directory)))
+        .next()
+}
+
+/// The catalogue directories of this desktop: each folder GLib lists for
+/// data, under `locale`, which is where a GNU package's words go.
+fn system_catalogues() -> impl Iterator<Item = PathBuf> {
+    gtk::glib::system_data_dirs()
+        .into_iter()
+        .map(|share| share.join("locale"))
+}
+
+/// The catalogue directories under the prefix `above`, in the order they
+/// are worth trying. An installed copy keeps them under `share/locale` and
+/// a copy run from the build tree under `locale`.
+fn catalogues(above: PathBuf) -> impl Iterator<Item = PathBuf> {
+    [above.join("share/locale"), above.join("locale")]
+        .into_iter()
+        .filter(|directory| has_ours(directory))
+}
+
+/// Whether `directory` holds a compiled catalogue of ours in any language.
+/// A language directory is what the app looks in, so one is enough to say
+/// this is where they all are.
+fn has_ours(directory: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return false;
     };
-    let installed = above.join("share/locale");
-    match installed.is_dir() {
-        true => installed,
-        false => above.join("locale"),
-    }
+    entries.filter_map(Result::ok).any(|entry| {
+        entry
+            .path()
+            .join("LC_MESSAGES")
+            .join(DOMAIN)
+            .with_extension("mo")
+            .is_file()
+    })
 }
 
 /// What the environment holds once a start has settled the language: the
@@ -106,32 +141,89 @@ pub fn bind(chosen: &str) {
             Some(language) => std::env::set_var("LANGUAGE", language),
             None => std::env::remove_var("LANGUAGE"),
         }
-        gettextrs::setlocale(gettextrs::LocaleCategory::LcAll, "");
-        // glibc ignores LANGUAGE while the message locale is the bare C
-        // one, so a desktop that sets no locale at all needs telling.
-        if !chosen.is_empty() && messages_locale_is_bare() {
-            let named = gettextrs::setlocale(
-                gettextrs::LocaleCategory::LcMessages,
-                format!("{chosen}.UTF-8"),
-            );
-            // A translation ships as a catalogue; the matching locale is a
-            // separate thing the system may never have generated. pt_PT
-            // is missing from plenty of installs. Any locale but the bare
-            // C one is enough for LANGUAGE to be read, and C.UTF-8 is
-            // there when nothing else is.
-            if named.is_none() {
-                gettextrs::setlocale(gettextrs::LocaleCategory::LcMessages, "C.UTF-8");
+        // The C runtime keeps its own copy of the environment, which
+        // `set_var` never reaches and libintl's getenv reads, so the same
+        // two go in there as well.
+        #[cfg(windows)]
+        {
+            crate::putenv(DESKTOP_LANGUAGE, &settled.desktop);
+            crate::putenv("LANGUAGE", settled.language.as_deref().unwrap_or_default());
+        }
+        // Windows has no LC_MESSAGES and its setlocale numbers differ
+        // from glibc's, so the calls below stay on Unix; libintl reads
+        // LANGUAGE there all the same.
+        #[cfg(not(windows))]
+        {
+            // A locale the system lacks, as a Flatpak runtime lacks most,
+            // leaves the bare C one, whose characters are ASCII. Helpers
+            // inherit it, and the web engine's flatpak-spawn then cannot
+            // read a non-ASCII argument, so no message view starts. Another
+            // UTF-8 locale takes its place, and the language the missing
+            // one named still reaches gettext through LANGUAGE.
+            if gettextrs::setlocale(gettextrs::LocaleCategory::LcAll, "").is_none() {
+                if settled.language.is_none()
+                    && let Some(language) = locale_language(|name| std::env::var(name).ok())
+                {
+                    std::env::set_var("LANGUAGE", language);
+                }
+                if let Some(locale) = utf8_stand_in(gettextrs::LocaleCategory::LcAll) {
+                    std::env::set_var("LC_ALL", locale);
+                }
+            }
+            // glibc ignores LANGUAGE while the message locale is the bare
+            // C one, so a desktop that sets no locale at all needs
+            // telling.
+            if !chosen.is_empty() && messages_locale_is_bare() {
+                let named = gettextrs::setlocale(
+                    gettextrs::LocaleCategory::LcMessages,
+                    format!("{chosen}.UTF-8"),
+                );
+                // A translation ships as a catalogue; the matching locale
+                // is a separate thing the system may never have generated.
+                // pt_PT is missing from plenty of installs.
+                if named.is_none() {
+                    utf8_stand_in(gettextrs::LocaleCategory::LcMessages);
+                }
             }
         }
     }
-    if gettextrs::bindtextdomain(DOMAIN, locale_dir()).is_err() {
+    // With no catalogue of ours anywhere, gettext keeps the place it names
+    // for the platform, which is the right one for a copy this code does not
+    // know how to find.
+    if let Some(directory) = locale_dir()
+        && gettextrs::bindtextdomain(DOMAIN, directory).is_err()
+    {
         return;
     }
     let _ = gettextrs::bind_textdomain_codeset(DOMAIN, "UTF-8");
     let _ = gettextrs::textdomain(DOMAIN);
 }
 
+/// Sets `category` to the first UTF-8 locale the system has, for one it
+/// lacks, and says which. gettext reads `LANGUAGE` under any locale but C,
+/// and glibc counts C.UTF-8 as C since 2.35, so an English one comes first
+/// and C.UTF-8, which every system has, only keeps the characters UTF-8.
+#[cfg(not(windows))]
+fn utf8_stand_in(category: gettextrs::LocaleCategory) -> Option<&'static str> {
+    ["en_US.UTF-8", "en_GB.UTF-8", "C.UTF-8"]
+        .into_iter()
+        // Startup only, from `bind`, before anything else reads the locale.
+        .find(|locale| unsafe { gettextrs::setlocale(category, *locale) }.is_some())
+}
+
+/// The language the environment's locale names, as gettext's `LANGUAGE`
+/// spells it: `pt_PT` from `pt_PT.UTF-8@euro`. `None` for C and POSIX.
+#[cfg(not(windows))]
+fn locale_language(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .find_map(|name| var(name).filter(|value| !value.is_empty()))?;
+    let language = locale.split(['.', '@']).next()?;
+    (!matches!(language, "" | "C" | "POSIX")).then(|| language.to_string())
+}
+
 /// Whether the message locale is `C` or `POSIX`, which translate nothing.
+#[cfg(not(windows))]
 fn messages_locale_is_bare() -> bool {
     let name = unsafe { gettextrs::setlocale(gettextrs::LocaleCategory::LcMessages, "") };
     name.is_none_or(|name| name == b"C" || name == b"POSIX")
@@ -142,11 +234,13 @@ fn messages_locale_is_bare() -> bool {
 /// catalogue is installed, British English among them. A language is left out until
 /// its `.mo` is there, so the list never offers one that would do nothing.
 pub fn choices() -> Vec<Language> {
-    let dir = locale_dir();
     let mut languages = vec![Language {
         code: "en".into(),
         name: "English (United States)".into(),
     }];
+    let Some(dir) = locale_dir() else {
+        return languages;
+    };
     for (code, name) in TRANSLATED {
         let catalogue = dir
             .join(code)
@@ -184,6 +278,40 @@ pub fn code_at(languages: &[Language], index: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_missing_locale_still_names_its_language() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.to_string())
+            }
+        };
+        assert_eq!(
+            locale_language(env(&[("LANG", "ru_RU.UTF-8")])).as_deref(),
+            Some("ru_RU")
+        );
+        assert_eq!(
+            locale_language(env(&[("LANG", "pt_PT.UTF-8@euro")])).as_deref(),
+            Some("pt_PT")
+        );
+        assert_eq!(
+            locale_language(env(&[
+                ("LC_ALL", ""),
+                ("LC_MESSAGES", "de_DE"),
+                ("LANG", "fr_FR.UTF-8")
+            ]))
+            .as_deref(),
+            Some("de_DE"),
+            "the first locale variable that is set wins"
+        );
+        assert_eq!(locale_language(env(&[("LANG", "C.UTF-8")])), None);
+        assert_eq!(locale_language(env(&[])), None);
+    }
+
     use super::*;
 
     fn start(inherited: Option<&str>, language: Option<&str>, chosen: &str) -> Environment {
@@ -246,5 +374,75 @@ mod tests {
             (first.code.as_str(), first.name.as_str()),
             ("en", "English (United States)")
         );
+    }
+
+    /// A prefix with a `share/locale` holding other programs' words, which
+    /// is what a loader in a library prefix makes the app's own place look
+    /// like, offers the app nothing, so its search falls through to the
+    /// system's catalogues rather than stopping on words it cannot read.
+    #[test]
+    fn a_prefix_without_our_words_offers_nothing() {
+        let prefix = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(prefix.path().join("share/locale/de/LC_MESSAGES")).unwrap();
+        std::fs::write(
+            prefix.path().join("share/locale/de/LC_MESSAGES/libc.mo"),
+            b"",
+        )
+        .unwrap();
+
+        assert_eq!(catalogues(prefix.path().to_path_buf()).next(), None);
+    }
+
+    /// The installed tree keeps its catalogues under `share/locale`.
+    #[test]
+    fn an_installed_prefix_is_found_by_its_catalogues() {
+        let prefix = tempfile::tempdir().unwrap();
+        let catalogues_here = prefix.path().join("share/locale");
+        std::fs::create_dir_all(catalogues_here.join("ru/LC_MESSAGES")).unwrap();
+        std::fs::write(
+            catalogues_here
+                .join("ru/LC_MESSAGES")
+                .join(DOMAIN)
+                .with_extension("mo"),
+            b"",
+        )
+        .unwrap();
+
+        assert_eq!(
+            catalogues(prefix.path().to_path_buf()).collect::<Vec<_>>(),
+            vec![catalogues_here]
+        );
+    }
+
+    /// A copy run from the build tree reads `target/locale`, which
+    /// `scripts/update-po.sh` fills, and finds it even though `target` has
+    /// no `share/locale` at all.
+    #[test]
+    fn a_build_tree_is_found_under_locale() {
+        let target = tempfile::tempdir().unwrap();
+        let catalogues_here = target.path().join("locale");
+        std::fs::create_dir_all(catalogues_here.join("ru/LC_MESSAGES")).unwrap();
+        std::fs::write(
+            catalogues_here
+                .join("ru/LC_MESSAGES")
+                .join(DOMAIN)
+                .with_extension("mo"),
+            b"",
+        )
+        .unwrap();
+
+        assert_eq!(
+            catalogues(target.path().to_path_buf()).collect::<Vec<_>>(),
+            vec![catalogues_here]
+        );
+    }
+
+    /// Nothing beside the program at all, as a bare `cargo run` has, is not
+    /// a reason to find no catalogue.
+    #[test]
+    fn an_empty_prefix_offers_nothing() {
+        let prefix = tempfile::tempdir().unwrap();
+
+        assert_eq!(catalogues(prefix.path().to_path_buf()).next(), None);
     }
 }

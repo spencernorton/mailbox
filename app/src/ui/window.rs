@@ -14,10 +14,11 @@ use mailrs_domain::{
     Account, AccountId, AccountState, Category, ChangeEvent, EpochMillis, Label, MessageBody,
     Provider, RemoveSetting, Role, SignInClient, Target, ThreadSummary,
 };
+use mailrs_store::services::ServiceKind;
 use mailrs_sync::sign_in::{Browser, Wanted};
 use mailrs_sync::{
-    History, MailAction, MovedFrom, Offers, Permitted, Reopened, Scope, TriageAction, View,
-    Withheld,
+    Emptiable, History, MailAction, MovedFrom, Offers, Permitted, Reopened, Scope, TriageAction,
+    View, Withheld,
 };
 
 use super::add_account::{Done, Opening, OwnStart};
@@ -25,23 +26,25 @@ use super::calendar::{CalendarView, Hooks};
 use super::confirm::{Tone, confirm};
 use super::contact_card;
 use super::conversation::{Action, ConversationView};
+use super::notices;
 use super::permission;
 use super::sidebar::Sidebar;
 use super::thread_list::{Picked, ThreadList};
 use super::{Mailbox, welcome};
 use crate::app::{App, Signature};
-use crate::assistant::ToolRequest;
-use crate::compose::{self, ReplyKind};
-use crate::core::Core;
-use crate::offered::Filing;
-use crate::open_thread::OpenThread;
-use crate::permission::{Occasion, Permission};
-use crate::settings::{Change, Effect, Settings};
-use crate::unread::Counted;
 use aftermath::Cause;
 use futures::FutureExt;
 use futures::future::{LocalBoxFuture, Shared};
 use listing::ListingRun;
+use mailrs_client::assistant::ToolRequest;
+use mailrs_client::compose::{self, ReplyKind};
+use mailrs_client::core::Core;
+use mailrs_client::offered::Filing;
+use mailrs_client::open_thread::{BodyState, OpenThread};
+use mailrs_client::packaging;
+use mailrs_client::permission::{Occasion, Permission};
+use mailrs_client::settings::{Change, Effect, Settings, Space};
+use mailrs_client::unread::Counted;
 use on_screen::{OnScreen, Redraw};
 use press::{Press, PressEffects, Pressed, Question};
 use reach::Reach;
@@ -51,23 +54,31 @@ mod aftermath;
 mod arrange;
 mod assistant;
 mod attachments;
+mod cards;
 mod categories;
+#[cfg(test)]
+pub(crate) mod checks;
 mod column_width;
 mod customize_mailboxes;
 #[cfg(test)]
+mod waiting_checks;
+#[cfg(test)]
 pub(crate) use customize_mailboxes::check_released;
+mod attention;
 mod detached;
 mod editing;
 mod export;
 mod flags;
 mod followup;
-pub(crate) mod goa_banner;
+mod gates;
 mod hide_my_email;
 mod images;
 mod in_flight;
 mod invitation;
+mod link_menu;
 mod listing;
 mod loose;
+mod message_actions;
 mod message_menu;
 mod notice;
 mod on_screen;
@@ -83,14 +94,17 @@ pub(crate) use plugins::check_runs_outlive_the_window;
 mod press;
 pub(super) mod previews;
 mod reach;
+mod read_folder;
 mod reminders;
 mod reveal;
 pub(crate) mod room;
+mod row_buttons;
+mod rule_from;
 mod save_contacts;
 mod scheduled;
 mod searching;
 mod senders;
-mod shortcuts;
+pub(crate) mod shortcuts;
 mod smart_trash;
 mod spaces;
 mod storage;
@@ -135,37 +149,28 @@ pub struct MainWindow {
     /// Mail actions still on their way to the server: the rows they took
     /// out of the list and the toast that speaks for them.
     in_flight: in_flight::InFlight,
-    /// Says a release is available, installing, waiting to restart, or failed.
-    update_banner: adw::Banner,
-    /// Says a snap cannot reach the keyring and gives the command that
-    /// connects it. Revealed once, for the rest of the run.
-    keyring_banner: adw::Banner,
-    /// One bar per account whose own consent leaves something out, at the
-    /// top of the mail list; see [`crate::permission::wants_banner`].
-    /// Rebuilt whenever the accounts are read again.
-    grant_banners: gtk::Box,
-    goa_banner: goa_banner::Bar,
-    /// Counts the Online Accounts banner's refreshes, so an older one that
+    /// Every notice that is up: what the bell, its popover and the urgent
+    /// cards over the list show.
+    notices: RefCell<notices::Items>,
+    /// Counts the Online Accounts notice's refreshes, so an older one that
     /// ends late does not show a stale notice.
     goa_banner_reads: Cell<u64>,
-    /// The banner `grant_banners` holds for each account that wants one,
-    /// so a later rebuild changes only what changed rather than tearing
-    /// every banner down and putting it back: a screen reader can be
-    /// mid-walk when the accounts are read again, and a banner that
-    /// blinks out and back shifts every row below it for a moment.
-    grant_banner_widgets: RefCell<HashMap<AccountId, adw::Banner>>,
-    /// The storage banner of each nearly full account, beside the Grant
-    /// Access banners, and whether the account was full when it went up.
-    storage_banner_widgets: RefCell<HashMap<AccountId, storage::StorageBand>>,
+    /// When the first key of a two-key sequence such as G then I came.
+    sequence: Cell<Option<std::time::Instant>>,
     /// The main menu's update entry: Check for Updates, or what to do with
     /// the one that is waiting.
     update_menu: gio::Menu,
     /// The About window while it is open, so an update's progress reaches
     /// its button.
     about: RefCell<Option<Rc<crate::ui::about::About>>>,
+    /// The Contacts space.
+    pub contacts: Rc<super::contacts::Contacts>,
+    pub tasks: Rc<super::tasks::Tasks>,
     /// Preferences while it is open, so another press brings it back
     /// rather than stacking a second one.
     preferences: RefCell<Option<Rc<super::preferences::dialog::Dialog>>>,
+    /// The keyring notice while there is no account, and so no bell.
+    keyring_banner: adw::Banner,
     stack: gtk::Stack,
     split: adw::OverlaySplitView,
     /// The mail's list and conversation, or the calendar, beside the
@@ -193,7 +198,16 @@ pub struct MainWindow {
     /// Set while the keyring says which Google project a setup opens at,
     /// so a second click opens no second dialog.
     finding_project: Cell<bool>,
-    emptying_trash: Cell<bool>,
+    /// The address the browser sign-in under way opened, so another press
+    /// of Sign In opens it again after the tab was closed.
+    sign_in_url: RefCell<Option<String>>,
+    /// A reply or forward is waiting for its message's body to arrive, so
+    /// pressing the button again does not open a second composer.
+    answer_waits: Cell<bool>,
+    emptying: Cell<bool>,
+    /// The folders being marked read, by account and folder, so a second
+    /// click on one waits for the first run.
+    reading: RefCell<HashSet<(Option<AccountId>, String)>>,
     assistant: Rc<super::assistant::AssistantPane>,
     assistant_split: adw::OverlaySplitView,
     assistant_window: RefCell<Option<adw::Window>>,
@@ -223,6 +237,8 @@ pub struct MainWindow {
     /// The event the next-event card shows, so a click on it knows where
     /// to open the calendar. `None` while the card is hidden.
     next_up: RefCell<Option<crate::ui::calendar::next::NextUp>>,
+    /// The label picker about to open is Gmail's Move to: a pick moves.
+    moving_pick: Cell<bool>,
     /// The next-event card's reads; only the newest writes the card.
     next_card: Rc<crate::ui::calendar::run::NextCard>,
 }
@@ -264,7 +280,7 @@ pub(crate) fn track_dark_class(window: &adw::Window) {
             .as_ref(),
     );
     window.add_css_class(SURFACES_CLASS);
-    if crate::packaging::BUILT_FOR == crate::packaging::Packaging::Norvi {
+    if packaging::BUILT_FOR == packaging::Packaging::Norvi {
         window.add_css_class(NORVI_GLASS_CLASS);
     }
     let style = adw::StyleManager::default();
@@ -355,6 +371,26 @@ fn filing_choice(filing: Filing, id: &str, name: &str, applied: bool) -> Press {
     }
 }
 
+/// What choosing a row does when the picker was opened as Move to: on a
+/// label account a row not yet on the mail puts it there and takes the
+/// mail out of the mailbox it is shown in, as a drop onto that label does.
+fn move_choice(
+    filing: Filing,
+    account_id: AccountId,
+    id: &str,
+    name: &str,
+    applied: bool,
+) -> Press {
+    match filing {
+        Filing::Labels if !applied => Press::Drop(Mailbox::Label {
+            account_id,
+            label_id: id.to_string(),
+            name: name.to_string(),
+        }),
+        _ => filing_choice(filing, id, name, applied),
+    }
+}
+
 /// The toast after adding or removing a VIP.
 fn vip_message(added: bool, who: &str) -> String {
     match added {
@@ -387,7 +423,7 @@ fn signed_in_toast(browser: Browser, account: &Account) -> String {
 
 /// Where release builds, which carry the sign-in clients, are published.
 fn releases() -> String {
-    format!("{}/releases", crate::packaging::LINKS.repository)
+    format!("{}/releases", packaging::LINKS.repository)
 }
 
 /// A toast's title as Pango markup. A toast reads its title as markup, so
@@ -458,6 +494,8 @@ fn done_message(action: &MailAction, count: usize, threaded: bool) -> Option<Str
             });
         }
         MailAction::Remind { .. } | MailAction::CancelReminder => return None,
+        // The drop's own words name the mailbox it carried the mail to.
+        MailAction::MoveTo { .. } => return None,
         MailAction::DismissFollowUp => {
             return Some(fill_plural(
                 "Dismissed {count} follow-up",
@@ -536,6 +574,29 @@ const CONVERSATION_BAR_MIN: i32 = 440;
 const DEFAULT_MAILBOX_WIDTH: i32 = 256;
 /// Minimum width the mailbox sidebar yields down to before collapsing.
 const YIELD_MAILBOX_MIN: i32 = 220;
+/// What Contacts and Tasks ask for: each folds to its list alone.
+const FOLDED_SPACE_MIN: i32 = 340;
+/// The first monitor's size in logical pixels, which a remembered window
+/// is cut down to. No display or monitor leaves it unbounded.
+fn monitor_size() -> (i32, i32) {
+    gtk::gdk::Display::default()
+        .and_then(|display| display.monitors().item(0))
+        .and_then(|monitor| monitor.downcast::<gtk::gdk::Monitor>().ok())
+        .map_or((i32::MAX, i32::MAX), |monitor| {
+            let area = monitor.geometry();
+            (area.width(), area.height())
+        })
+}
+
+/// Runs its closure when it goes: a Send Later message goes back to the
+/// pass at its hour however opening it ends.
+struct OnDrop<F: Fn()>(F);
+
+impl<F: Fn()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)()
+    }
+}
 
 impl MainWindow {
     /// Re-runs the responsive column/sidebar planner (e.g. after switching
@@ -547,7 +608,7 @@ impl MainWindow {
     }
 
     /// A drag may use spare room, but must not fold away its own divider.
-    fn fit_column_width(&self, column: crate::settings::MailColumn, width: i32) -> i32 {
+    fn fit_column_width(&self, column: mailrs_client::settings::MailColumn, width: i32) -> i32 {
         let (reading, reading_buttons) = self.conversation.least_width();
         let reading = if self.nav.is_collapsed() {
             reading
@@ -562,21 +623,21 @@ impl MainWindow {
                 reading_buttons.max(calendar_buttons)
             };
         let available = match column {
-            crate::settings::MailColumn::Mailboxes => {
+            mailrs_client::settings::MailColumn::Mailboxes => {
                 let list = self
                     .list
                     .page
                     .measure(gtk::Orientation::Horizontal, -1)
                     .0
                     .max(self.nav.min_sidebar_width() as i32);
-                let active = if self.space() == crate::settings::Space::Calendar {
-                    calendar
-                } else {
-                    list + reading
+                let active = match self.space() {
+                    Space::Mail => list + reading,
+                    Space::Calendar => calendar,
+                    Space::Contacts | Space::Tasks => FOLDED_SPACE_MIN,
                 };
                 self.split.width() - active - controls
             }
-            crate::settings::MailColumn::Messages => self.nav.width() - reading - controls,
+            mailrs_client::settings::MailColumn::Messages => self.nav.width() - reading - controls,
         };
         let (least, most) = column.limits();
         width.clamp(least, available.clamp(least, most))
@@ -588,6 +649,7 @@ impl MainWindow {
             let w = weak.clone();
             let d = weak.clone();
             let l = weak.clone();
+            let f = weak.clone();
             let sidebar = Sidebar::new(
                 move |mailbox| {
                     if let Some(win) = w.upgrade() {
@@ -600,9 +662,17 @@ impl MainWindow {
                         win.drop_label(drop);
                     }
                 },
+                move |collapsed| {
+                    if let Some(win) = f.upgrade()
+                        && let Some(app) = win.app.upgrade()
+                    {
+                        let mut layout = win.settings().sidebar;
+                        layout.collapsed = collapsed;
+                        app.change_settings(mailrs_client::settings::Change::Sidebar(layout));
+                    }
+                },
             );
             let (w, s) = (weak.clone(), weak.clone());
-            let del = weak.clone();
             let list = ThreadList::new(
                 move |picked| {
                     if let Some(win) = w.upgrade() {
@@ -612,11 +682,6 @@ impl MainWindow {
                 move |query| {
                     if let Some(win) = s.upgrade() {
                         win.search_entered(query);
-                    }
-                },
-                move |row| {
-                    if let Some(win) = del.upgrade() {
-                        win.delete_row(row);
                     }
                 },
             );
@@ -633,16 +698,15 @@ impl MainWindow {
             // sidebar shade an `AdwNavigationSplitView` pane takes by
             // default.
             let settings = app.settings();
-            let preferred_mailboxes = Rc::new(Cell::new(
-                settings
-                    .mailbox_width
-                    .map(|w| crate::settings::MailColumn::Mailboxes.clamp(w)),
-            ));
-            let preferred_messages = Rc::new(Cell::new(
-                settings
-                    .message_list_width
-                    .map(|w| crate::settings::MailColumn::Messages.clamp(w)),
-            ));
+            crate::ui::message_actions::list(&settings.message_actions);
+            let preferred_mailboxes =
+                Rc::new(Cell::new(settings.mailbox_width.map(|w| {
+                    mailrs_client::settings::MailColumn::Mailboxes.clamp(w)
+                })));
+            let preferred_messages =
+                Rc::new(Cell::new(settings.message_list_width.map(|w| {
+                    mailrs_client::settings::MailColumn::Messages.clamp(w)
+                })));
             let nav = adw::NavigationSplitView::builder()
                 .sidebar(&list.page)
                 .content(&conversation.page)
@@ -671,10 +735,10 @@ impl MainWindow {
             let (list_body, list_divider) = column_width::wrap(
                 &content,
                 &nav,
-                crate::settings::MailColumn::Messages,
+                mailrs_client::settings::MailColumn::Messages,
                 move |width, save| {
                     let width = window.upgrade().map_or(width, |win| {
-                        win.fit_column_width(crate::settings::MailColumn::Messages, width)
+                        win.fit_column_width(mailrs_client::settings::MailColumn::Messages, width)
                     });
                     pref_msg.set(Some(width));
                     if let Some(nav) = columns.upgrade() {
@@ -684,8 +748,8 @@ impl MainWindow {
                         nav.set_max_sidebar_width(width);
                     }
                     if save && let Some(app) = owner.upgrade() {
-                        app.change_settings(crate::settings::Change::MailColumnWidth {
-                            column: crate::settings::MailColumn::Messages,
+                        app.change_settings(mailrs_client::settings::Change::MailColumnWidth {
+                            column: mailrs_client::settings::MailColumn::Messages,
                             width,
                         });
                     }
@@ -708,11 +772,9 @@ impl MainWindow {
             let p = weak.clone();
             let calendar = CalendarView::new(
                 Rc::clone(&app.core),
-                move || {
-                    read_settings
-                        .upgrade()
-                        .map(|a| a.settings())
-                        .unwrap_or_default()
+                move |read: &mut dyn FnMut(&Settings)| match read_settings.upgrade() {
+                    Some(app) => app.settings_with(read),
+                    None => read(&Settings::default()),
                 },
                 Hooks {
                     toast: Box::new(move |toast| {
@@ -728,6 +790,14 @@ impl MainWindow {
                     grant: Box::new(move |account_id| {
                         if let Some(win) = g.upgrade() {
                             win.grant_access(account_id);
+                        }
+                    }),
+                    add_calendar: Box::new({
+                        let win = weak.clone();
+                        move || {
+                            if let Some(win) = win.upgrade() {
+                                win.present_add_account(Opening::Calendar);
+                            }
                         }
                     }),
                     ask_permission: Box::new(move |account_id, permission| {
@@ -806,6 +876,22 @@ impl MainWindow {
                             app.open_composer(draft, Signature::Add);
                         }
                     }),
+                    open_task: Box::new({
+                        let win = weak.clone();
+                        move |id| {
+                            if let Some(win) = win.upgrade() {
+                                win.show_task_by_id(id);
+                            }
+                        }
+                    }),
+                    tick_task: Box::new({
+                        let win = weak.clone();
+                        move |id| {
+                            if let Some(win) = win.upgrade() {
+                                win.tick_task_from_calendar(id);
+                            }
+                        }
+                    }),
                 },
             );
             // Each space asks for its own width only, so the calendar's
@@ -818,6 +904,77 @@ impl MainWindow {
                 .build();
             spaces.add_named(&nav, Some("mail"));
             spaces.add_named(&calendar.page, Some("calendar"));
+            let contacts = {
+                let (search, open) = (weak.clone(), weak.clone());
+                super::contacts::Contacts::new(
+                    app,
+                    super::contacts::Hooks {
+                        search_mail: Box::new(move |addresses| {
+                            if let Some(win) = search.upgrade() {
+                                let terms: Vec<String> = addresses
+                                    .iter()
+                                    .map(|a| {
+                                        let a = a.replace('\\', "\\\\").replace('"', "\\\"");
+                                        format!("from:\"{a}\" OR to:\"{a}\"")
+                                    })
+                                    .collect();
+                                win.show_space(mailrs_client::settings::Space::Mail);
+                                win.search(terms.join(" OR "));
+                            }
+                        }),
+                        open_thread: Box::new(move |account_id, thread_id| {
+                            if let Some(win) = open.upgrade() {
+                                win.open_invitation_mail(account_id, thread_id);
+                            }
+                        }),
+                        birthdays_changed: Box::new({
+                            let calendar = Rc::downgrade(&calendar);
+                            move || {
+                                if let Some(calendar) = calendar.upgrade() {
+                                    calendar.contacts_changed();
+                                }
+                            }
+                        }),
+                    },
+                )
+            };
+            spaces.add_named(&contacts.page, Some("contacts"));
+            let tasks = {
+                let (open, due) = (weak.clone(), weak.clone());
+                super::tasks::Tasks::new(
+                    app,
+                    super::tasks::Hooks {
+                        open_thread: Box::new(move |account_id, thread_id, reply| {
+                            if let Some(win) = open.upgrade() {
+                                win.open_invitation_mail(account_id, thread_id.clone());
+                                if reply {
+                                    win.reply_when_ready(account_id, thread_id);
+                                }
+                            }
+                        }),
+                        due_changed: Box::new(move |count| {
+                            if let Some(win) = due.upgrade() {
+                                win.sidebar.set_due(count);
+                            }
+                        }),
+                        changed: Box::new({
+                            let weak = weak.clone();
+                            move || {
+                                if let Some(win) = weak.upgrade() {
+                                    win.refresh_task_strips();
+                                    win.refresh_task_marks();
+                                    win.calendar.reload();
+                                    // A change in a reminder's time moves the next wake.
+                                    if let Some(app) = win.app.upgrade() {
+                                        app.check_event_reminders();
+                                    }
+                                }
+                            }
+                        }),
+                    },
+                )
+            };
+            spaces.add_named(&tasks.page, Some("tasks"));
             let split = adw::OverlaySplitView::builder()
                 .sidebar_width_unit(adw::LengthUnit::Px)
                 .sidebar(&sidebar.page)
@@ -843,10 +1000,10 @@ impl MainWindow {
             let (sidebar_body, sidebar_divider) = column_width::wrap(
                 &sidebar.page,
                 &split,
-                crate::settings::MailColumn::Mailboxes,
+                mailrs_client::settings::MailColumn::Mailboxes,
                 move |width, save| {
                     let width = window.upgrade().map_or(width, |win| {
-                        win.fit_column_width(crate::settings::MailColumn::Mailboxes, width)
+                        win.fit_column_width(mailrs_client::settings::MailColumn::Mailboxes, width)
                     });
                     pref_mb.set(Some(width));
                     if let Some(split) = panes.upgrade() {
@@ -856,8 +1013,8 @@ impl MainWindow {
                         split.set_max_sidebar_width(width);
                     }
                     if save && let Some(app) = owner.upgrade() {
-                        app.change_settings(crate::settings::Change::MailColumnWidth {
-                            column: crate::settings::MailColumn::Mailboxes,
+                        app.change_settings(mailrs_client::settings::Change::MailColumnWidth {
+                            column: mailrs_client::settings::MailColumn::Mailboxes,
                             width,
                         });
                     }
@@ -873,11 +1030,13 @@ impl MainWindow {
                 .invert_boolean()
                 .sync_create()
                 .build();
-            // Keep the sidebar toggle reachable in both Mail and Calendar at
-            // every width (pinned side-by-side or collapsed overlay), plus in
-            // the conversation header whenever Mail stacks into one column.
+            // Keep the sidebar toggle reachable in every space at every
+            // width (pinned side-by-side or collapsed overlay), plus in the
+            // conversation header whenever Mail stacks into one column.
             list.sidebar_button.set_visible(true);
             calendar.sidebar_button.set_visible(true);
+            tasks.sidebar_button.set_visible(true);
+            contacts.sidebar_button.set_visible(true);
             nav.bind_property("collapsed", &conversation.sidebar_button, "visible")
                 .sync_create()
                 .build();
@@ -896,6 +1055,16 @@ impl MainWindow {
                 .bidirectional()
                 .sync_create()
                 .build();
+            split
+                .bind_property("show-sidebar", &tasks.sidebar_button, "active")
+                .bidirectional()
+                .sync_create()
+                .build();
+            split
+                .bind_property("show-sidebar", &contacts.sidebar_button, "active")
+                .bidirectional()
+                .sync_create()
+                .build();
             let mark_collapsed = |split: &adw::OverlaySplitView| {
                 if split.is_collapsed() {
                     split.add_css_class("sidebar-collapsed");
@@ -908,7 +1077,7 @@ impl MainWindow {
 
             let w = weak.clone();
             let microsoft = super::add_account::signs_in_to_microsoft(&app.core);
-            let (by_hand, calendar_alone) = (weak.clone(), weak.clone());
+            let (by_hand, exchange, calendar_alone) = (weak.clone(), weak.clone(), weak.clone());
             let first_page = welcome::first_account_page(
                 microsoft,
                 move |tile| {
@@ -922,6 +1091,11 @@ impl MainWindow {
                 move || {
                     if let Some(win) = by_hand.upgrade() {
                         win.present_add_account(Opening::ByHand);
+                    }
+                },
+                move || {
+                    if let Some(win) = exchange.upgrade() {
+                        win.present_add_account(Opening::Exchange);
                     }
                 },
                 move || {
@@ -944,7 +1118,7 @@ impl MainWindow {
                     let app = Rc::downgrade(app);
                     move |key| {
                         if let Some(app) = app.upgrade() {
-                            app.change_settings(crate::settings::Change::AllowTool(key));
+                            app.change_settings(mailrs_client::settings::Change::AllowTool(key));
                         }
                     }
                 },
@@ -1007,6 +1181,7 @@ impl MainWindow {
                 // The window's buttons show in one header at a time, so
                 // the widest seen stands for them wherever they are.
                 let buttons = Cell::new(0);
+                let list_alone = Rc::downgrade(app);
                 // Stable wide conversation toolbar floor so opening an email
                 // never suddenly jumps minimum width and collapses the sidebar.
                 let seen_bar = Cell::new(CONVERSATION_BAR_MIN);
@@ -1031,23 +1206,35 @@ impl MainWindow {
                     let pref_messages = pref_msg.get();
                     let min_mb = pref_mailboxes
                         .map_or(YIELD_MAILBOX_MIN, |p| p.min(YIELD_MAILBOX_MIN))
-                        .max(crate::settings::MailColumn::Mailboxes.limits().0);
-                    let min_msg = crate::settings::MailColumn::Messages.limits().0;
+                        .max(mailrs_client::settings::MailColumn::Mailboxes.limits().0);
+                    let min_msg = mailrs_client::settings::MailColumn::Messages.limits().0;
                     let mail = min_msg + reading_bar;
-                    let in_calendar = spaces_ref
+                    // What a space with no mail list beside it asks for.
+                    // Contacts and Tasks fold to their list alone, so they
+                    // ask for little and leave the mailboxes in view.
+                    let alone = match spaces_ref
                         .upgrade()
                         .and_then(|s| s.visible_child_name())
                         .as_deref()
-                        == Some("calendar");
+                    {
+                        Some("calendar") => Some(calendar),
+                        Some("contacts" | "tasks") => Some(FOLDED_SPACE_MIN),
+                        _ => None,
+                    };
                     let needs = room::Needs {
                         mailboxes: min_mb,
-                        space: if in_calendar { calendar } else { mail },
+                        space: alone.unwrap_or(mail),
                         columns: mail,
                         controls,
                         panel: panel
                             .upgrade()
                             .map_or(0, |w| least(&w))
                             .max(room::PANEL_LEAST),
+                        list_alone: list_alone.upgrade().is_some_and(|app| {
+                            app.settings_with(|s| {
+                                s.list_layout == mailrs_client::settings::ListLayout::FullWidth
+                            })
+                        }),
                     };
                     let arranged = room::arrange(width, panel_open, needs);
                     let right_used = if panel_open && !arranged.panel_overlays {
@@ -1057,24 +1244,26 @@ impl MainWindow {
                     };
                     let target_mb = pref_mailboxes.unwrap_or(DEFAULT_MAILBOX_WIDTH);
                     let target_msg = pref_messages.unwrap_or(392);
-                    let mailboxes_width = if !arranged.mailboxes_fold {
-                        if in_calendar {
-                            let avail = (width - calendar - right_used).max(min_mb);
-                            Some(room::fit_single(avail, target_mb, min_mb))
-                        } else {
-                            let avail = (width - reading_bar - right_used).max(min_mb + min_msg);
-                            let (mb_w, _) =
-                                room::fit_columns(avail, target_mb, min_mb, target_msg, min_msg);
-                            Some(mb_w)
-                        }
-                    } else {
+                    // The mail's list and conversation stacked are as wide
+                    // as the wider of the two.
+                    let single =
+                        alone.or(arranged.columns_fold.then_some(min_msg.max(reading_bar)));
+                    let mailboxes_width = if arranged.mailboxes_fold {
                         Some(target_mb.min((width - 48).max(min_mb)))
+                    } else if let Some(space) = single {
+                        let avail = (width - space - right_used).max(min_mb);
+                        Some(room::fit_single(avail, target_mb, min_mb))
+                    } else {
+                        let avail = (width - reading_bar - right_used).max(min_mb + min_msg);
+                        let (mb_w, _) =
+                            room::fit_columns(avail, target_mb, min_mb, target_msg, min_msg);
+                        Some(mb_w)
                     };
                     let messages_width = pref_messages.and_then(|pref| {
                         if arranged.columns_fold {
                             return None;
                         }
-                        if !arranged.mailboxes_fold && !in_calendar {
+                        if !arranged.mailboxes_fold && alone.is_none() {
                             let avail = (width - reading_bar - right_used).max(min_mb + min_msg);
                             let (_, msg_w) =
                                 room::fit_columns(avail, target_mb, min_mb, pref, min_msg);
@@ -1093,33 +1282,30 @@ impl MainWindow {
             };
             stack.add_named(&room, Some("mail"));
             stack.add_named(&first_page, Some("first-account"));
-            // An update's banner spans the whole window, above the panes,
-            // since it is about the app and not the mail on screen.
-            let update_banner = adw::Banner::builder()
-                .use_markup(false)
-                .revealed(false)
-                .build();
-            // The keyring notice is about the app too, and the command it
-            // gives needs the width a pane would cut short.
-            let keyring_banner = adw::Banner::builder().revealed(false).build();
-            let grant_banners = list.grant_bars.clone();
-            let goa_banner = goa_banner::Bar::new();
-            grant_banners.prepend(goa_banner.widget());
             let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            content.append(&update_banner);
+            // The bell sits in the mail list, which the first-account page has
+            // not got, so there the keyring notice goes across the top.
+            let keyring_banner = adw::Banner::builder()
+                .use_markup(true)
+                .title(crate::keyring_plug::notice_markup())
+                .button_label(gettext("Copy Command"))
+                .build();
             content.append(&keyring_banner);
             content.append(&stack);
             stack.set_vexpand(true);
             let toasts = adw::ToastOverlay::new();
             toasts.set_child(Some(&content));
+            let remembered = settings.window_size;
+            let (width, height) = remembered.map_or((1320, 840), |size| size.fit(monitor_size()));
             let window = adw::Window::builder()
                 .title(if app.core.demo {
                     gettext("Penguin Mail (Demo)")
                 } else {
                     gettext("Penguin Mail")
                 })
-                .default_width(1320)
-                .default_height(840)
+                .default_width(width)
+                .default_height(height)
+                .maximized(remembered.is_some_and(|size| size.maximized))
                 .width_request(360)
                 .height_request(480)
                 .content(&toasts)
@@ -1157,6 +1343,23 @@ impl MainWindow {
             {
                 window.set_default_size(width, height);
             }
+            // A Linux window manager fits a new window to the screen; on
+            // Windows nothing does, so a 1280x800 laptop would lose the
+            // window's right edge and its buttons under the taskbar.
+            #[cfg(windows)]
+            if let Some(monitor) = gtk::gdk::Display::default()
+                .and_then(|display| display.monitors().item(0))
+                .and_downcast::<gtk::gdk::Monitor>()
+            {
+                // Windows lists the primary monitor first, and places a new
+                // window a little in from the corner, so a tenth is kept free.
+                let area = gdk4_win32::Win32Monitor::workarea(&monitor);
+                let (width, height) = window.default_size();
+                window.set_default_size(
+                    width.min(area.width() * 9 / 10),
+                    height.min(area.height() * 9 / 10),
+                );
+            }
 
             let actions = gio::SimpleActionGroup::new();
             window.insert_action_group("win", Some(&actions));
@@ -1172,16 +1375,15 @@ impl MainWindow {
                 core: Rc::clone(&app.core),
                 toasts,
                 in_flight: in_flight::InFlight::default(),
-                update_banner,
-                keyring_banner,
-                grant_banners,
+                notices: RefCell::default(),
                 goa_banner_reads: Cell::new(0),
-                goa_banner,
-                grant_banner_widgets: RefCell::new(HashMap::new()),
-                storage_banner_widgets: RefCell::new(HashMap::new()),
+                sequence: Cell::new(None),
                 update_menu: gio::Menu::new(),
                 about: RefCell::new(None),
+                contacts,
+                tasks,
                 preferences: RefCell::new(None),
+                keyring_banner,
                 stack,
                 split,
                 spaces,
@@ -1201,7 +1403,10 @@ impl MainWindow {
                 accounts_read: RefCell::new(None),
                 authorizing: Cell::new(false),
                 finding_project: Cell::new(false),
-                emptying_trash: Cell::new(false),
+                sign_in_url: RefCell::new(None),
+                answer_waits: Cell::new(false),
+                emptying: Cell::new(false),
+                reading: RefCell::default(),
                 assistant,
                 assistant_split,
                 assistant_window: RefCell::new(None),
@@ -1219,6 +1424,7 @@ impl MainWindow {
                 previews: previews::Previews::default(),
                 undo_sends: RefCell::new(scheduled::UndoSends::default()),
                 next_up: RefCell::new(None),
+                moving_pick: Cell::new(false),
                 next_card: across::next_card(weak.clone()),
             }
         });
@@ -1232,6 +1438,7 @@ impl MainWindow {
                     let reach = win.reach(&win.conversation);
                     let accounts = reach.targets.iter().map(|t| t.account_id);
                     win.word_filing(&win.conversation, accounts);
+                    win.gate(&win.scene());
                     button.set_popover(Some(&win.label_popover()));
                 }
             });
@@ -1307,15 +1514,53 @@ impl MainWindow {
         window.list.set_photos(Rc::clone(&photos));
         let logos = app.logos();
         window.list.set_logos(Rc::clone(&logos));
+        let company_logos = app.company_logos();
+        window.list.set_company_logos(Rc::clone(&company_logos));
         let settings = window.settings();
         window.conversation.set_toolbar(settings.toolbar.as_deref());
         window.list.set_pull_to_refresh(settings.pull_to_refresh);
+        crate::booking_reader::apply(&settings, window.core.demo);
+        crate::ui::thread_row::show_booking_marks(settings.show_booking_cards);
         window.list.set_appearance(
             settings.preview_lines,
+            settings.list_density,
             settings.bold_unread,
             settings.bold_senders,
             settings.show_avatars.then_some(settings.avatar_layout),
+            settings.show_protection,
         );
+        window.dress_season();
+        window
+            .sidebar
+            .next
+            .corner
+            .allow(!window.split.is_collapsed());
+        let weak = Rc::downgrade(&window);
+        window.split.connect_collapsed_notify(move |split| {
+            if let Some(win) = weak.upgrade() {
+                win.sidebar.next.corner.allow(!split.is_collapsed());
+            }
+        });
+        window.greet_season();
+        // A session left open across a holiday's edge changes dress when the
+        // local day does. The minute poll also catches a wake from suspend,
+        // which a timer to midnight would sleep through.
+        let weak = Rc::downgrade(&window);
+        let day = Cell::new(super::seasonal::today());
+        glib::timeout_add_seconds_local(60, move || {
+            let Some(win) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let today = super::seasonal::today();
+            if day.replace(today) != today {
+                win.dress_season();
+                win.greet_season();
+                if let Some(app) = win.app.upgrade() {
+                    app.dress_tray();
+                }
+            }
+            glib::ControlFlow::Continue
+        });
         let weak = Rc::downgrade(&window);
         window.list.connect_previews(move |targets| {
             if let Some(window) = weak.upgrade() {
@@ -1331,7 +1576,15 @@ impl MainWindow {
             None => false,
         });
         let weak = Rc::downgrade(&window);
-        logos.on_uri(move |domains| match weak.upgrade() {
+        logos.on_uri(move |_| match weak.upgrade() {
+            Some(win) => {
+                win.reopen_for_photos();
+                true
+            }
+            None => false,
+        });
+        let weak = Rc::downgrade(&window);
+        company_logos.on_uri(move |domains| match weak.upgrade() {
             Some(win) => {
                 win.reopen_for_logos(domains);
                 true
@@ -1345,6 +1598,24 @@ impl MainWindow {
             }
         });
         let weak = Rc::downgrade(&window);
+        window.list.connect_row_buttons(
+            {
+                let weak = weak.clone();
+                move |row| {
+                    weak.upgrade()
+                        .map(|win| win.row_buttons(row))
+                        .unwrap_or_default()
+                }
+            },
+            {
+                let weak = weak.clone();
+                move |row, button| {
+                    if let Some(win) = weak.upgrade() {
+                        win.press_row(row, button);
+                    }
+                }
+            },
+        );
         window.list.connect_more(move || {
             if let Some(win) = weak.upgrade() {
                 win.listing.scrolled_to_end();
@@ -1368,7 +1639,8 @@ impl MainWindow {
                         &request.name,
                         request.input,
                         request.picked_files,
-                        &request.reply,
+                        false,
+                        Some(&request.reply),
                     )
                     .await;
                 let _ = request.reply.send(outcome).await;
@@ -1411,24 +1683,6 @@ impl MainWindow {
         window.install_menu();
         window.install_keys();
         window.install_spaces();
-        let weak = Rc::downgrade(&window);
-        window.list.banner.connect_button_clicked(move |_| {
-            let Some(win) = weak.upgrade() else { return };
-            let account = win
-                .accounts()
-                .into_iter()
-                .find(|a| win.wants_sign_in_banner(a));
-            match account {
-                Some(account) => win.sign_in_again(account),
-                None => win.authorize(None),
-            }
-        });
-        let weak = Rc::downgrade(&window);
-        window.goa_banner.connect_press(move |action| {
-            if let Some(win) = weak.upgrade() {
-                win.press_goa_banner(action);
-            }
-        });
         if let Some(filter) = app.filter() {
             window.conversation.set_filter(filter);
         }
@@ -1438,11 +1692,20 @@ impl MainWindow {
         window
             .conversation
             .set_mail_colors(app.settings_with(|s| s.mail_colors));
+        window
+            .conversation
+            .set_hidden_lists(app.settings_with(|s| s.hidden_list_notices.clone()));
         app.unread()
             .show_in(Box::new(ShownCounts(Rc::downgrade(&window))));
         window.refresh_accounts(Reload::Yes);
         window.reload_image_senders();
         window.check_keyring_plug();
+        let weak = Rc::downgrade(&window);
+        window.keyring_banner.connect_button_clicked(move |_| {
+            if let Some(win) = weak.upgrade() {
+                win.press_notice(notices::Act::CopyCommand);
+            }
+        });
         // Copies another program opened in an earlier run have had their
         // chance; nothing else deletes them.
         // The handle is dropped; the sweep runs on to the end regardless.
@@ -1470,10 +1733,9 @@ impl MainWindow {
         self.conversation.read(OpenThread::target)
     }
 
-    /// Shows where an update stands, or hides the banner when nothing does.
-    /// Each state's button runs an app action, so the banner needs no
-    /// callbacks of its own.
-    fn show_update(&self, state: &crate::update::State) {
+    /// Shows where an update stands, or takes its notice down when nothing
+    /// does. Each state's button runs an app action.
+    fn show_update(self: &Rc<Self>, state: &crate::update::State) {
         if let Some(about) = self.about.borrow().as_ref() {
             about.show_update(state);
         }
@@ -1481,23 +1743,21 @@ impl MainWindow {
         self.update_menu.remove_all();
         self.update_menu
             .append(Some(&shown.menu.label), shown.menu.action);
-        let banner = &self.update_banner;
-        let Some(news) = shown.banner else {
-            banner.set_revealed(false);
-            return;
-        };
-        banner.set_title(&news.title);
-        match news.button {
-            Some((label, action)) => {
-                banner.set_button_label(Some(&label));
-                banner.set_action_name(Some(action));
+        match shown.banner {
+            Some(news) => {
+                let stage = match state {
+                    crate::update::State::Available(_) => 0,
+                    crate::update::State::Installing(_) => 1,
+                    crate::update::State::Installed(_) => 2,
+                    _ => 3,
+                };
+                self.notices
+                    .borrow_mut()
+                    .put(notices::Item::update(&news, stage));
             }
-            None => {
-                banner.set_button_label(None);
-                banner.set_action_name(None);
-            }
+            None => self.notices.borrow_mut().remove(notices::Kind::Update),
         }
-        banner.set_revealed(true);
+        self.redraw_notices();
     }
 
     fn toast(&self, text: &str) {
@@ -1602,19 +1862,28 @@ impl MainWindow {
         };
         // The demo shows the first-run page on request, for screenshots.
         let first_run = self.core.demo && std::env::var_os("MAILRS_DEMO_FIRST_RUN").is_some();
-        let page = if data.is_empty() || first_run {
+        let signed_in = data.iter().any(|(a, _)| a.provider.is_account());
+        let page = if !signed_in || first_run {
             "first-account"
         } else {
             "mail"
         };
         self.stack.set_visible_child_name(page);
+        self.show_keyring_banner();
         let live: HashSet<AccountId> = data.iter().map(|(a, _)| a.id).collect();
         // Any account can need to sign in again, a calendar account too.
         let linked = data.iter().any(|(a, _)| {
             app.google_sign_in(a.id)
                 .is_some_and(|s| s.on_online_accounts())
         });
-        self.core.set_goa_linked(linked, self.goa_changed());
+        if let Some(changes) = self.core.set_goa_linked(linked) {
+            let on_change = self.goa_changed();
+            glib::spawn_future_local(async move {
+                while changes.recv().await.is_ok() {
+                    on_change();
+                }
+            });
+        }
         let reauth = data
             .iter()
             .map(|(a, _)| a)
@@ -1624,9 +1893,8 @@ impl MainWindow {
         // everything worded by what the accounts offer for mail is built
         // from the accounts that have mail. The calendar lists every
         // account, so the others are kept aside for it.
-        let (data, calendar_accounts): (Vec<_>, Vec<_>) = data
-            .into_iter()
-            .partition(|(a, _)| a.provider.serves_mail());
+        let (data, calendar_accounts): (Vec<_>, Vec<_>) =
+            data.into_iter().partition(|(a, _)| a.serves_mail());
         self.listing.accounts_live(&live);
         let mailboxes = data
             .iter()
@@ -1722,48 +1990,31 @@ impl MainWindow {
         if !data.is_empty()
             && !self.startup_account_applied.replace(true)
             && matches!(self.shown(), Mailbox::Unified(crate::ui::Standard::Inbox))
-            && let Some(email) = settings.preferred_account(crate::settings::AccountUse::Startup)
+            && let Some(email) =
+                settings.preferred_account(mailrs_client::settings::AccountUse::Startup)
             && let Some((account, _)) = data
                 .iter()
                 .find(|(account, _)| account.email.eq_ignore_ascii_case(email))
         {
             self.show_inbox_of(account.id);
         }
-        // Each hidden address comes with its own rules, so Hide My Email
-        // works only while some account can hold them, and each account
-        // action only while some account has what it opens.
-        let offers: Vec<Offers> = data.iter().map(|(a, _)| self.offers(a.id)).collect();
-        for (name, enabled) in crate::offered::account_actions(&offers) {
-            if let Some(action) = self
-                .actions
-                .lookup_action(name)
-                .and_downcast::<gio::SimpleAction>()
-            {
-                action.set_enabled(enabled);
-            }
-        }
         // This runs when an account starts, so what the open
         // conversations offer is read again here.
         self.follow_gates();
         self.list
             .set_show_accounts(mailbox.account().is_none() && data.len() > 1);
-        match &reauth {
-            Some(account) => {
-                let through_browser = self
-                    .app
-                    .upgrade()
-                    .is_some_and(|app| app.signs_in_through_browser(account.id));
-                self.list
-                    .banner
-                    .set_title(&crate::add_account::sign_in_again_banner(
-                        &account.email,
-                        through_browser,
-                    ));
-                self.list.banner.set_button_label(Some(&gettext("Sign In")));
-                self.list.banner.set_revealed(true);
-            }
-            None => self.list.banner.set_revealed(false),
-        }
+        let sign_in = reauth.as_ref().map(|account| {
+            let through_browser = self
+                .app
+                .upgrade()
+                .is_some_and(|app| app.signs_in_through_browser(account.id));
+            notices::Item::sign_in(account.id, &account.email, through_browser)
+        });
+        self.notices.borrow_mut().replace_group(
+            |k| matches!(k, notices::Kind::SignIn(_)),
+            sign_in.into_iter().collect(),
+        );
+        self.redraw_notices();
         match vanished {
             // Showing the inbox lists it, so it is not listed again below.
             Some(redraw) => self.listing.carry(redraw),
@@ -1781,6 +2032,7 @@ impl MainWindow {
         let mut accounts: Vec<Account> = data.iter().map(|(a, _)| a.clone()).collect();
         self.refresh_goa_banner();
         self.rebuild_grant_banners(&accounts, &app.consent());
+        self.rebuild_certificate_banners(&accounts);
         self.rebuild_storage_banners();
         // The mail accounts in the sidebar's order, then the calendar
         // accounts, which the mail sidebar has no place for.
@@ -1803,116 +2055,115 @@ impl MainWindow {
             if plug.wants_notice() {
                 win.show_keyring_notice();
             } else {
-                win.keyring_banner.set_revealed(false);
+                win.notices.borrow_mut().remove(notices::Kind::Keyring);
+                win.redraw_notices();
             }
         });
     }
 
     fn show_keyring_notice(self: &Rc<Self>) {
-        let banner = &self.keyring_banner;
-        // A later check can show the notice again after hiding it; the
-        // button keeps the one handler it got the first time.
-        if banner.button_label().is_none() {
-            banner.set_use_markup(true);
-            banner.set_title(&crate::keyring_plug::notice_markup());
-            banner.set_button_label(Some(&gettext("Copy Command")));
-            let weak = Rc::downgrade(self);
-            banner.connect_button_clicked(move |banner| {
-                banner.clipboard().set_text(crate::keyring_plug::COMMAND);
-                if let Some(win) = weak.upgrade() {
-                    win.toast(&gettext("Command copied"));
-                }
-            });
-        }
-        banner.set_revealed(true);
+        // A later check puts the same notice up again; a Hide stays.
+        self.notices.borrow_mut().put(notices::Item::keyring());
+        self.redraw_notices();
     }
 
-    /// Brings the Grant Access banners in line with `accounts` and
+    /// Brings the Grant Access notices in line with `accounts` and
     /// `consent`: one per account whose own scopes leave something out
-    /// and that has never been asked for everything. Only accounts whose
-    /// answer changed gain or lose a banner; one that already has the
-    /// right banner keeps the same widget, so a later call from an
-    /// unrelated account starting or stopping never shifts what is
-    /// already on screen. The banner opens the browser only when its
-    /// button is pressed; nothing here does at start or from the tray.
+    /// and that has never been asked for everything. The notice opens the
+    /// browser only when its button is pressed; nothing here does at start
+    /// or from the tray.
     fn rebuild_grant_banners(
         self: &Rc<Self>,
         accounts: &[Account],
         consent: &HashMap<AccountId, mailrs_store::accounts::Consent>,
     ) {
-        let wanted: Vec<&Account> = accounts
+        let wanted: Vec<notices::Item> = accounts
             .iter()
             .filter(|account| {
                 let sign_in = self
                     .app
                     .upgrade()
                     .and_then(|a| a.google_sign_in(account.id));
-                // An Online Accounts account has banners of its own that
+                // An Online Accounts account has notices of its own that
                 // name what Online Accounts needs.
                 if sign_in.as_ref().is_some_and(|s| s.on_online_accounts()) {
                     return false;
                 }
                 let withheld = self.withheld(account.id);
                 let asked = consent.get(&account.id).and_then(|c| c.asked.as_deref());
-                let own = crate::permission::own_scopes(account.provider, sign_in.as_ref());
-                crate::permission::wants_banner(withheld, asked, own)
+                let own = mailrs_client::permission::own_scopes(account.provider, sign_in.as_ref());
+                mailrs_client::permission::wants_banner(withheld, asked, own)
+            })
+            .map(|account| {
+                let missing =
+                    mailrs_client::permission::withheld_permissions(self.withheld(account.id));
+                tracing::debug!(account = account.id, ?missing, "a Grant Access notice");
+                notices::Item::grant(
+                    account.id,
+                    &mailrs_client::permission::grant_bar_title(
+                        &account.email,
+                        &missing,
+                        account.provider,
+                    ),
+                )
             })
             .collect();
-        let wanted_ids: HashSet<AccountId> = wanted.iter().map(|a| a.id).collect();
-        let mut widgets = self.grant_banner_widgets.borrow_mut();
-        widgets.retain(|id, banner| {
-            let keep = wanted_ids.contains(id);
-            if !keep {
-                self.grant_banners.remove(banner);
-            }
-            keep
-        });
-        for account in wanted {
-            let missing = crate::permission::withheld_permissions(self.withheld(account.id));
-            if let Some(banner) = widgets.get(&account.id) {
-                // The same widget stays; only its words follow what is
-                // still missing.
-                banner.set_title(&crate::permission::grant_bar_title(
-                    &account.email,
-                    &missing,
-                    account.provider,
-                ));
-                continue;
-            }
-            tracing::info!(
-                account = account.id,
-                ?missing,
-                "showing the Grant Access banner"
-            );
-            // The title holds the address, which may carry an "&".
-            let banner = adw::Banner::builder()
-                .use_markup(false)
-                .title(crate::permission::grant_bar_title(
-                    &account.email,
-                    &missing,
-                    account.provider,
-                ))
-                .button_label(gettext("Grant Access"))
-                .revealed(true)
-                .build();
-            // A weak reference: the banner lives in the window, and a
-            // strong one would keep a closed window and its WebView alive.
-            let (weak, account_id) = (Rc::downgrade(self), account.id);
-            banner.connect_button_clicked(move |_| {
-                if let Some(win) = weak.upgrade() {
-                    win.grant_access(account_id);
-                }
-            });
-            self.grant_banners.append(&banner);
-            widgets.insert(account.id, banner);
-        }
+        self.notices
+            .borrow_mut()
+            .replace_group(|k| matches!(k, notices::Kind::Grant(_)), wanted);
+        self.redraw_notices();
     }
 
-    /// Whether `account` gets the Sign In banner: it needs to sign in again
-    /// and does not read through Online Accounts, whose banner says what
-    /// that needs.
+    /// One notice per account that waits for a certificate review.
+    fn rebuild_certificate_banners(self: &Rc<Self>, accounts: &[Account]) {
+        let waiting = accounts
+            .iter()
+            .filter(|a| a.state == AccountState::NeedsCertificate)
+            .map(|a| notices::Item::certificate(a.id, &a.email))
+            .collect();
+        self.notices
+            .borrow_mut()
+            .replace_group(|k| matches!(k, notices::Kind::Certificate(_)), waiting);
+        self.redraw_notices();
+    }
+
+    /// Shows the certificate `account_id` waits on. On Accept it is kept
+    /// and the account connects again at once.
+    pub fn review_certificate(self: &Rc<Self>, account_id: AccountId) {
+        let Some(issue) = mailrs_sync::certificate::pending(account_id) else {
+            // The app started with the account waiting; connecting again
+            // finds the certificate.
+            self.core.poke(account_id);
+            return;
+        };
+        let this = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            if !super::certificate::ask(&this.window, &issue).await {
+                return;
+            }
+            match this.core.accept_certificate(account_id, &issue).await {
+                Ok(()) => tracing::info!(
+                    account = account_id,
+                    sha256 = %mailrs_tls::to_hex(&issue.fingerprint()),
+                    "accepted a server certificate"
+                ),
+                Err(err) => {
+                    tracing::warn!(account = account_id, error = %err, "could not keep the certificate");
+                    this.toasts
+                        .add_toast(adw::Toast::new(&gettext("Could not keep the certificate")));
+                }
+            }
+        });
+    }
+
+    /// Whether `account` gets the Sign In notice: it needs to sign in again
+    /// and does not read through Online Accounts, whose notice says what
+    /// that needs. `MAILRS_DEMO_SIGN_IN_AGAIN` asks the demo's first account.
     fn wants_sign_in_banner(&self, account: &Account) -> bool {
-        account.state == AccountState::NeedsReauth
+        (account.state == AccountState::NeedsReauth
+            || (self.core.demo
+                && account.id == 1
+                && std::env::var_os("MAILRS_DEMO_SIGN_IN_AGAIN").is_some()))
             && !self
                 .app
                 .upgrade()
@@ -1940,15 +2191,21 @@ impl MainWindow {
             if this.goa_banner_reads.get() != generation {
                 return;
             }
-            let shown = notices.first().map(crate::goa_notice::shown);
-            this.goa_banner.show(shown);
+            let shown = notices.first().map(mailrs_client::goa_notice::shown);
+            let mut notices = this.notices.borrow_mut();
+            match shown {
+                Some(content) => notices.put(notices::Item::goa(&content)),
+                None => notices.remove(notices::Kind::Goa),
+            }
+            drop(notices);
+            this.redraw_notices();
         });
     }
 
     /// A button on the Online Accounts banner.
-    fn press_goa_banner(self: &Rc<Self>, action: crate::goa_notice::Action) {
+    fn press_goa_banner(self: &Rc<Self>, action: mailrs_client::goa_notice::Action) {
         match action {
-            crate::goa_notice::Action::OpenOnlineAccounts => {
+            mailrs_client::goa_notice::Action::OpenOnlineAccounts => {
                 glib::spawn_future_local(async {
                     if let Err(err) = crate::goa::open_online_accounts().await {
                         tracing::warn!(error = %err, "could not open Online Accounts");
@@ -1997,12 +2254,21 @@ impl MainWindow {
             follow_ups: settings.suggest_follow_ups,
             now: chrono::Utc::now().timestamp_millis(),
             limit: None,
+            sort: settings.list_sort,
         })
     }
 
     /// The mailbox on screen.
     fn shown(&self) -> Mailbox {
         self.listing.mailbox()
+    }
+
+    /// Whether the list on screen holds only unread mail, so reading a
+    /// message would take it out.
+    fn lists_unread_only(&self) -> bool {
+        self.list.filters.get().unread
+            || matches!(self.shown(), Mailbox::Smart(smart)
+                if smart.match_all && smart.conditions.iter().any(|c| c.field == mailrs_domain::smart::Field::Unread))
     }
 
     /// Puts one account's inbox on screen and selects its sidebar row.
@@ -2026,7 +2292,7 @@ impl MainWindow {
             && self.settings_with(|s| s.last_mailbox.clone()) != Some(saved.clone())
             && let Some(app) = self.app.upgrade()
         {
-            app.change_settings(crate::settings::Change::LastMailbox(Some(saved)));
+            app.change_settings(Change::LastMailbox(Some(saved)));
         }
     }
 
@@ -2058,10 +2324,9 @@ impl MainWindow {
                 .set_show_accounts(mailbox.account().is_none() && self.mail_accounts().len() > 1);
             let accounts = self.accounts_of(&mailbox);
             self.word_buttons(&self.conversation, &mailbox, accounts);
-            self.follow_outbox();
+            self.gate(&self.scene());
             self.follow_categories();
             self.follow_follow_ups();
-            self.place_storage_banners();
         }
         if redraw.category {
             let category = self.listing.category();
@@ -2082,13 +2347,33 @@ impl MainWindow {
             .unwrap_or_default()
     }
 
+    /// Whether the person gets mail at more than one address: across the
+    /// mail accounts, their own addresses and the ones they send as.
+    fn several_addresses(&self) -> bool {
+        let Some(app) = self.app.upgrade() else {
+            return false;
+        };
+        let settings = app.settings();
+        let addresses: Vec<String> = app
+            .mail_accounts()
+            .iter()
+            .flat_map(|account| settings.senders(&account.email))
+            .map(|sender| sender.email)
+            .collect();
+        mailrs_client::render::several_addresses(addresses.iter().map(String::as_str))
+    }
+
     fn open_thread(self: &Rc<Self>, summary: ThreadSummary) {
         self.nav.set_show_content(true);
+        self.follow_sender_actions(summary.account_id);
         if self.conversation.is_showing_row(&summary) {
+            // Coming back before another one loaded: drop that one, or the
+            // next key would reach it.
+            self.conversation.stop_loading_another();
             return;
         }
-        self.follow_sender_actions(summary.account_id);
         self.load_into(Rc::clone(&self.conversation), summary);
+        self.refresh_task_strips();
     }
 
     // ---- Actions on the selection or the open conversation -----------------
@@ -2106,8 +2391,11 @@ impl MainWindow {
             true => self.accounts_of(&shown),
             false => accounts.clone(),
         };
+        let mut scene = self.scene();
+        scene.reached = reached.iter().map(|id| (*id, self.offers(*id))).collect();
         self.word_buttons(&self.conversation, &shown, reached);
         self.word_filing(&self.conversation, accounts);
+        self.gate(&scene);
         match picked {
             // A queued message has no Gmail thread; the thread run shows
             // it from what the outbox kept.
@@ -2125,28 +2413,6 @@ impl MainWindow {
         }
     }
 
-    /// Deletes one row's thread from its hover button, through the same
-    /// plan the Delete key takes, without opening the conversation first.
-    fn delete_row(self: &Rc<Self>, row: crate::ui::thread_list::Row) {
-        let target = mailrs_domain::Target::from_row(&row);
-        let open = self
-            .conversation
-            .read(|open| open.target() == target)
-            .unwrap_or(false);
-        let reach = reach::Reach {
-            targets: vec![target],
-            marks: triage::Marks::from_row(&row),
-            muted: row.muted,
-            mailbox: self.shown(),
-        };
-        self.press_on(
-            &Rc::clone(&self.conversation),
-            reach,
-            press::Scope::Carried { open },
-            press::Press::Button(press::Button::Trash),
-        );
-    }
-
     /// Updates the bulk page after the list changed under a multiple selection.
     fn follow_selection(self: &Rc<Self>) {
         match self.list.picked() {
@@ -2162,21 +2428,31 @@ impl MainWindow {
     pub(super) fn act(self: &Rc<Self>, view: &Rc<ConversationView>, action: Action) {
         match action {
             Action::Invitation(action) => self.invitation_action(view, action),
-            Action::Summarize => self.analyze(view, crate::assistant::Analysis::Summarize),
-            Action::Explain => self.analyze(view, crate::assistant::Analysis::Explain),
+            Action::Summarize => self.analyze(view, mailrs_client::assistant::Analysis::Summarize),
+            Action::Explain => self.analyze(view, mailrs_client::assistant::Analysis::Explain),
             Action::Receipt { message_id, send } => self.answer_receipt(view, message_id, send),
+            Action::Card(act) => self.card_action(view, act),
             Action::Reply(kind) => self.reply(view, kind),
             Action::EditDraft => self.edit_draft_from(view),
             Action::Archive
             | Action::Trash
             | Action::Junk
             | Action::ToggleStar
-            | Action::ToggleRead => {
+            | Action::ToggleRead
+            | Action::MarkRead
+            | Action::MarkUnread => {
                 if let Some(button) = press::Button::of(&action) {
                     self.press(view, Press::Button(button));
                 }
             }
             Action::Unsubscribe => self.unsubscribe(Rc::clone(view)),
+            Action::HideListNotice => {
+                if let (Some(email), Some(app)) =
+                    (view.find(OpenThread::list_sender), self.app.upgrade())
+                {
+                    app.change_settings(Change::HideListNotice { email });
+                }
+            }
             Action::LoadImages => self.load_images_once(view),
             Action::SaveAttachment { message_id, index } => {
                 self.save_attachment_from(view, message_id, index)
@@ -2188,15 +2464,23 @@ impl MainWindow {
                 self.save_all_attachments_from(view, message_id)
             }
             Action::ViewSource { message_id } => self.view_source_of(view, Some(message_id)),
-            Action::Mailto(address) => {
+            Action::Mailto(rest) => {
                 if let Some(app) = self.app.upgrade() {
-                    app.new_message(self.account_in_view(), &address);
+                    let mailto = mailrs_client::compose::parse_mailto(&rest);
+                    app.new_mailto(self.account_in_view(), mailto);
                 }
             }
             Action::ShowContact(address) => self.show_contact_from(view, address),
             Action::MessageMenu { message_id, x, y } => {
                 self.open_message_menu(view, &message_id, x, y)
             }
+            Action::LinkMenu {
+                message_id,
+                href,
+                x,
+                y,
+            } => self.open_link_menu(view, &message_id, &href, x, y),
+            Action::OpenLink(href) => self.open_link(view, &href),
             Action::Translate => self.translate_message(view),
             Action::NeverTranslate(language) => self.never_translate(language),
         }
@@ -2258,7 +2542,7 @@ impl MainWindow {
             };
             let display = person.name.clone();
             let window = Rc::clone(&this);
-            let logos = pictured.then(|| app.logos());
+            let logos = pictured.then(|| app.company_logos());
             contact_card::present(&this.window, person, logos, move |choice| match choice {
                 contact_card::Choice::Write(to) => {
                     window.act(&window.conversation, Action::Mailto(to))
@@ -2279,6 +2563,24 @@ impl MainWindow {
                 }
             });
         });
+    }
+
+    /// Whether the window holds something the person has not finished:
+    /// a dialog is up, such as the editor of a rule or a signature, a
+    /// task's text is open in its pane, or an event is open in a window of
+    /// its own.
+    pub fn unfinished(&self) -> bool {
+        self.window.visible_dialog().is_some()
+            || self.tasks.text_open()
+            || super::calendar::editor::any_open()
+    }
+
+    /// The window a question about `view` comes up over: the one the view
+    /// is in, which for a conversation in a window of its own is not the
+    /// main one.
+    pub(in crate::ui::window) fn parent_of(&self, view: &ConversationView) -> gtk::Window {
+        view.window()
+            .unwrap_or_else(|| self.window.clone().upcast())
     }
 
     /// The account the reader is looking at: the open conversation's, else
@@ -2310,6 +2612,12 @@ impl MainWindow {
         let mailbox = reach.mailbox.clone();
         let by_plugin = matches!(press, Press::File(_));
         let accounts = press::reached(&reach.targets, |id| self.account(id), |id| self.offers(id));
+        // A drop onto another account's mailbox needs that account's
+        // server to take a copy of a message it never received.
+        let lands = match &press {
+            press::Press::Drop(to) => to.account().is_some_and(|id| self.offers(id).lands_mail),
+            _ => false,
+        };
         let plan = press::plan(Pressed {
             press,
             from: self.moved_from(&mailbox),
@@ -2318,6 +2626,7 @@ impl MainWindow {
             flag_color: self.settings_with(|s| s.flag_color),
             threaded: self.settings_with(|s| s.threading),
             accounts,
+            lands,
         });
         let taken = plan.taken();
         let pressing = Pressing {
@@ -2380,14 +2689,6 @@ impl MainWindow {
         if let Some((word, tip)) = press::trash_words(mailbox) {
             view.set_trash_words(&word, &tip);
         }
-        if !view.detached()
-            && let Some(action) = self
-                .actions
-                .lookup_action("trash")
-                .and_downcast::<gio::SimpleAction>()
-        {
-            action.set_enabled(triage::deletes(mailbox, erases));
-        }
     }
 
     /// The accounts whose mail `mailbox` lists: its own, or every account
@@ -2445,8 +2746,9 @@ impl MainWindow {
             return;
         };
         for view in self.views() {
-            if let Some(senders) = view.read(OpenThread::pictured_senders) {
-                view.set_photos(app.sender_photos(senders.into_iter()));
+            let found = view.read(|open| (open.pictured_senders(), open.checked_senders.clone()));
+            if let Some((senders, checked)) = found {
+                view.set_photos(app.sender_photos(senders.into_iter(), &checked));
             }
         }
     }
@@ -2459,14 +2761,15 @@ impl MainWindow {
             return;
         };
         for view in self.views() {
-            let Some(senders) = view.read(OpenThread::pictured_senders) else {
+            let found = view.read(|open| (open.pictured_senders(), open.checked_senders.clone()));
+            let Some((senders, checked)) = found else {
                 continue;
             };
             if senders
                 .iter()
                 .any(|s| crate::sender_logos::SenderLogos::matches_domains(s, domains))
             {
-                view.set_photos(app.sender_photos(senders.into_iter()));
+                view.set_photos(app.sender_photos(senders.into_iter(), &checked));
             }
         }
     }
@@ -2507,10 +2810,13 @@ impl MainWindow {
     /// Mail uses, so this is the one path a permission or the banner
     /// needs. An IMAP or POP3 account has no consent to run.
     fn grant(self: &Rc<Self>, email: String) {
+        // The consent belongs to the Google account when a mail account of
+        // another provider holds the same address.
         let account = self
             .accounts()
             .into_iter()
-            .find(|account| account.email.eq_ignore_ascii_case(&email));
+            .filter(|account| account.email.eq_ignore_ascii_case(&email))
+            .max_by_key(|account| account.provider == mailrs_domain::Provider::Gmail);
         match account {
             Some(account) => {
                 if let Some(browser) = Browser::of(account.provider) {
@@ -2533,7 +2839,8 @@ impl MainWindow {
             // again.
             let imap = self.route_of(account_id) == Some(mailrs_domain::MailRoute::Imap);
             if imap
-                && crate::offered::calendar_link(&account, self.offers(account_id)).shows_connect()
+                && mailrs_client::offered::calendar_link(&account, self.offers(account_id))
+                    .shows_connect()
             {
                 return self.connect_calendar(account);
             }
@@ -2552,7 +2859,7 @@ impl MainWindow {
     pub(super) fn explain_api_off(self: &Rc<Self>, service: &str, enable_url: &str) {
         let question = confirm(
             &fill(&gettext("Turn On the {service}"), &[("service", service)]),
-            &crate::own_project::api_off_body(service),
+            &mailrs_client::own_project::api_off_body(service),
             &gettext("Open Google Cloud"),
             Tone::Suggested,
         )
@@ -2573,6 +2880,8 @@ impl MainWindow {
     /// Draws the rows and open conversations again once the contact photos
     /// on disk are known, so they show faces instead of initials.
     fn contacts_loaded(self: &Rc<Self>) {
+        // Contacts tells the calendar itself when a birthday changed.
+        self.contacts.reload();
         self.list.photos_changed();
         self.reopen_for_photos();
     }
@@ -2627,6 +2936,16 @@ impl MainWindow {
         // The rows leave and the toast shows now; the server may take a
         // while, behind a sync pass or a slow connection.
         let asked = targets.len();
+        let reading =
+            if history == History::Skip && action == MailAction::Triage(TriageAction::MarkRead) {
+                targets
+                    .iter()
+                    .cloned()
+                    .map(|target| self.list.begin_read(target))
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let leaving = leaves.then(|| {
             self.list
                 .retain(|row| !targets.iter().any(|target| aftermath::covers(target, row)));
@@ -2644,14 +2963,24 @@ impl MainWindow {
         let this = Rc::clone(self);
         glib::spawn_future_local(async move {
             let outcome = this.core.act(targets, action.clone(), history, from).await;
+            for mark in reading {
+                let read = outcome.done.contains(&mark.target);
+                this.list.end_read(&mark, read);
+                if read && this.lists_unread_only() {
+                    this.list.keep_read(&mark);
+                }
+            }
             // The items go before the rows' hold ends, so no reload lists
             // the rows again from them.
-            let took_items = dismissed.is_some() && !outcome.done.is_empty();
+            let taken = match dismissed {
+                Some(_) => aftermath::taken_out(&action, &outcome.done),
+                None => Vec::new(),
+            };
+            let took_items = !taken.is_empty();
             if let Some((plugin_id, folder_id)) = dismissed
                 && took_items
             {
-                this.remove_plugin_items(plugin_id, folder_id, outcome.done.clone())
-                    .await;
+                this.remove_plugin_items(plugin_id, folder_id, taken).await;
             }
             let held = leaving.map(|(leaving, named)| (this.in_flight.arrived(leaving), named));
             let mut relisted = this.after_mail(Cause::Did(&action, history), &outcome, None);
@@ -2682,12 +3011,9 @@ impl MainWindow {
 
     /// Reverses the organizing action on top of the undo stack, whether
     /// the window or the assistant took it. The one before it is left for
-    /// the next press. While its toast shows, a press that started several
-    /// actions, as a drop on a smart folder does, is taken back whole.
+    /// the next press. A press that started several actions, as a drop on
+    /// a smart folder does, is taken back whole.
     fn undo(self: &Rc<Self>) {
-        if self.undo_shown() {
-            return;
-        }
         // An action still on its way is not on the stack yet, and pressing
         // Undo right after it means that one.
         if self.undo_newest() {
@@ -2735,6 +3061,7 @@ impl MainWindow {
         from: Mailbox,
     ) -> gtk::Popover {
         let popover = gtk::Popover::new();
+        let moving = self.moving_pick.take();
         let accounts: HashSet<AccountId> = targets.iter().map(|t| t.account_id).collect();
         let message = |text: &str| {
             gtk::Label::builder()
@@ -2830,6 +3157,10 @@ impl MainWindow {
             .css_classes(["flat"])
             .margin_top(4)
             .build();
+        let pick = move |id: &str, name: &str, applied: bool| match moving {
+            true => move_choice(filing, account_id, id, name, applied),
+            false => filing_choice(filing, id, name, applied),
+        };
         let (weak, pop) = (Rc::downgrade(self), popover.clone());
         {
             let (targets, follow) = (targets.clone(), follow.clone());
@@ -2842,7 +3173,7 @@ impl MainWindow {
                         Some(Box::new(move |win, label| {
                             win.press_label(
                                 targets.clone(),
-                                filing_choice(filing, &label.id, &shown_name(&label.name), false),
+                                pick(&label.id, &shown_name(&label.name), false),
                                 follow.as_ref(),
                             )
                         })),
@@ -2946,8 +3277,7 @@ impl MainWindow {
             pop.popdown();
             win.press_label(
                 targets.clone(),
-                filing_choice(
-                    filing,
+                pick(
                     &label.id,
                     &shown_name(&label.name),
                     applied.contains(&label.id),
@@ -2955,24 +3285,6 @@ impl MainWindow {
                 follow.as_ref(),
             );
         });
-        if searchable {
-            let search = gtk::SearchEntry::builder()
-                .placeholder_text(gettext("Search all folders"))
-                .margin_top(6)
-                .margin_start(6)
-                .margin_end(6)
-                .build();
-            crate::ui::name(&search, &gettext("Search all folders"));
-            search.connect_search_changed(move |search| fill(&search.text()));
-            // Enter takes the first folder found.
-            let first = list.clone();
-            search.connect_activate(move |_| {
-                if let Some(row) = first.row_at_index(0) {
-                    row.emit_activate();
-                }
-            });
-            content.append(&search);
-        }
         let scroller = gtk::ScrolledWindow::builder()
             .child(&list)
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -2980,7 +3292,21 @@ impl MainWindow {
             .max_content_height(360)
             .min_content_width(220)
             .build();
+        let placeholder = match searchable {
+            true => gettext("Search all folders"),
+            false => filing.find(),
+        };
+        let (search, none) = organize::picker_search(
+            &placeholder,
+            &filing.no_match(),
+            &popover,
+            &list,
+            &scroller,
+            fill,
+        );
+        content.append(&search);
         content.append(&scroller);
+        content.append(&none);
         content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         content.append(&create);
         popover.set_child(Some(&content));
@@ -3108,7 +3434,7 @@ impl MainWindow {
     fn go_to_mailbox(self: &Rc<Self>, position: usize) {
         let Some(mailbox) = self
             .sidebar
-            .mailboxes()
+            .shown_mailboxes()
             .get(position.saturating_sub(1))
             .cloned()
         else {
@@ -3118,8 +3444,36 @@ impl MainWindow {
         self.show_mailbox(mailbox);
     }
 
+    /// Opens the mailbox a key sequence names: "inbox", "flagged",
+    /// "drafts", "sent" or "all-mail".
+    fn go_to_named(self: &Rc<Self>, name: &str) {
+        use crate::ui::Standard;
+        let wanted = match name {
+            "inbox" => Mailbox::Unified(Standard::Inbox),
+            "flagged" => Mailbox::Unified(Standard::Flagged),
+            "drafts" => Mailbox::Unified(Standard::Drafts),
+            "sent" => Mailbox::Unified(Standard::Sent),
+            "all-mail" => Mailbox::Folder {
+                account_id: None,
+                folder: mailrs_domain::Folder::AllMail,
+            },
+            _ => return,
+        };
+        if let Some(position) = self.sidebar.mailboxes().iter().position(|m| *m == wanted) {
+            self.go_to_mailbox(position + 1);
+        }
+    }
+
+    /// The `o` key: opens the conversation in focus, or the selected one,
+    /// and shows it where the list and the conversation stack.
+    fn open_focused(&self) {
+        if self.list.open_focused() {
+            self.nav.set_show_content(true);
+        }
+    }
+
     /// Replies to or forwards the newest message in `view`.
-    pub(super) fn reply(self: &Rc<Self>, view: &ConversationView, kind: ReplyKind) {
+    pub(super) fn reply(self: &Rc<Self>, view: &Rc<ConversationView>, kind: ReplyKind) {
         self.reply_to(view, kind, None)
     }
 
@@ -3127,7 +3481,7 @@ impl MainWindow {
     /// when `only` names none.
     pub(super) fn reply_to(
         self: &Rc<Self>,
-        view: &ConversationView,
+        view: &Rc<ConversationView>,
         kind: ReplyKind,
         only: Option<&str>,
     ) {
@@ -3138,11 +3492,38 @@ impl MainWindow {
         if view.read(|open| open.loose.as_ref().is_some_and(|l| !l.has_account)) == Some(true) {
             return self.toast(&gettext("Add an account to reply or forward"));
         }
+        // A forward of a body that has not come would send the preview line
+        // and none of the files, and a reply would quote the same line.
+        match view.read(|open| open.body_state(only)).flatten() {
+            None => return,
+            Some(BodyState::Loading) => return self.answer_when_loaded(view, kind, only),
+            Some(BodyState::Failed) if kind == ReplyKind::Forward => {
+                return self.toast(&gettext(
+                    "Could not load the message, so it was not forwarded.",
+                ));
+            }
+            Some(_) => {}
+        }
         let Some(answering) = view.find(|open| open.answering(only, kind == ReplyKind::Forward))
         else {
             return;
         };
-        let crate::open_thread::Answering {
+        self.answer(&app, view, kind, answering, None);
+    }
+
+    /// Opens the composer on a reply to or a forward of the message in
+    /// `answering`, with `words` already written when there are any. `view`
+    /// holds the files a forward takes from the screen.
+    pub(super) fn answer(
+        self: &Rc<Self>,
+        app: &Rc<App>,
+        view: &Rc<ConversationView>,
+        kind: ReplyKind,
+        answering: mailrs_client::open_thread::Answering,
+        words: Option<&str>,
+    ) {
+        let app = Rc::clone(app);
+        let mailrs_client::open_thread::Answering {
             account_id,
             target,
             delivered_to,
@@ -3168,9 +3549,9 @@ impl MainWindow {
             &reply_to,
         );
         let task = if kind == ReplyKind::Forward {
-            crate::settings::AccountUse::Forwards
+            mailrs_client::settings::AccountUse::Forwards
         } else {
-            crate::settings::AccountUse::Replies
+            mailrs_client::settings::AccountUse::Replies
         };
         if let Some(outgoing) = app.account_for(task, Some(account_id))
             && outgoing != account_id
@@ -3189,6 +3570,9 @@ impl MainWindow {
                         .any(|own| own.email.eq_ignore_ascii_case(&cc.email))
                 });
             }
+        }
+        if let Some(words) = words {
+            draft.markdown = format!("{words}\n\n");
         }
         // A message that arrived encrypted is answered encrypted.
         draft.encrypt |= secret;
@@ -3210,14 +3594,13 @@ impl MainWindow {
         let sync = self.core.account(account_id);
         let fetches = attachments
             .iter()
-            .enumerate()
-            .any(|(index, a)| held.get(index).is_none() && a.attachment_id.is_some());
+            .any(|(index, a)| held.get(*index).is_none() && a.attachment_id.is_some());
         if fetches && sync.is_none() {
             return;
         }
         let this = Rc::clone(self);
         glib::spawn_future_local(async move {
-            for (index, attachment) in attachments.into_iter().enumerate() {
+            for (index, attachment) in attachments {
                 if let Some(bytes) = held.get_mut(index).and_then(Option::take) {
                     draft.attachments.push(compose::forwarded_file(
                         attachment,
@@ -3250,6 +3633,38 @@ impl MainWindow {
                 }
             }
             app.open_composer(draft, Signature::Add);
+        });
+    }
+
+    /// Waits for the body of the message to answer, then answers it. A reader
+    /// who opens another conversation meanwhile gets nothing.
+    fn answer_when_loaded(
+        self: &Rc<Self>,
+        view: &Rc<ConversationView>,
+        kind: ReplyKind,
+        only: Option<&str>,
+    ) {
+        let Some(target) = view.read(OpenThread::target) else {
+            return;
+        };
+        if self.answer_waits.replace(true) {
+            return;
+        }
+        if kind == ReplyKind::Forward {
+            self.toast(&gettext("Loading the message to forward…"));
+        }
+        let (this, view, only) = (Rc::clone(self), Rc::clone(view), only.map(str::to_string));
+        glib::spawn_future_local(async move {
+            while view.is_showing(&target)
+                && view.read(|open| open.body_state(only.as_deref()))
+                    == Some(Some(BodyState::Loading))
+            {
+                glib::timeout_future(reveal::REVEAL_STEP).await;
+            }
+            this.answer_waits.set(false);
+            if view.is_showing(&target) {
+                this.reply_to(&view, kind, only.as_deref());
+            }
         });
     }
 
@@ -3292,6 +3707,15 @@ impl MainWindow {
                 .await
                 .ok()
                 .flatten();
+            // A window that has saved this draft holds it under a newer
+            // message than `editing` knows, and a new message's window was
+            // never asked for here.
+            if let Some(open) = draft_id
+                .as_deref()
+                .and_then(|id| app.composer_on(account_id, id))
+            {
+                return open.window().present();
+            }
             let waiting = match draft_id.clone() {
                 Some(id) => {
                     let outbox = this.core.outbox();
@@ -3312,7 +3736,12 @@ impl MainWindow {
             // The row of a held message called back for this composer.
             let mut reopened = None;
             let send_at = waiting.as_ref().map(|row| row.send_at);
-            if let Some(row) = waiting.filter(|row| row.held.is_some()) {
+            // The row a composer holds open: the pass that sends what is due
+            // leaves it alone until the window closes.
+            let mut open_row = None;
+            if let Some(row) = waiting {
+                let (outbox, id) = (this.core.outbox(), row.id);
+                open_row = Some(OnDrop(move || outbox.close_composer(id)));
                 let (outbox, id) = (this.core.outbox(), row.id);
                 match this
                     .core
@@ -3382,7 +3811,7 @@ impl MainWindow {
                 }
             };
             if let Err(problem) =
-                crate::protection::draft::reopened(&this.core, raw, &mut draft).await
+                mailrs_client::protection::saving::reopened(&this.core, raw, &mut draft).await
             {
                 return this.toast(&problem);
             }
@@ -3403,6 +3832,16 @@ impl MainWindow {
                         win.hold_unchanged(id);
                     }
                 }));
+            }
+            if let Some(row) = open_row {
+                composer.hold_autosave();
+                let row = Cell::new(Some(row));
+                composer.on_destroy(Box::new(move || drop(row.take())));
+                if let Some(at) = send_at
+                    && locked.is_none()
+                {
+                    composer.watch_hour(at);
+                }
             }
             if let Some((notice, target)) = locked {
                 let cancel = target.map(|target| {
@@ -3451,7 +3890,7 @@ impl MainWindow {
                     };
                     // The calendar shows when only calendar accounts were
                     // here before this one.
-                    win.show_space(crate::settings::Space::Mail);
+                    win.show_space(mailrs_client::settings::Space::Mail);
                     win.sidebar.select(&inbox);
                     win.show_mailbox(inbox);
                 }
@@ -3471,7 +3910,7 @@ impl MainWindow {
                     ));
                     // A calendar account has no mail for the list to read
                     // again.
-                    win.refresh_accounts(if account.provider.serves_mail() {
+                    win.refresh_accounts(if account.serves_mail() {
                         Reload::Yes
                     } else {
                         Reload::No
@@ -3498,7 +3937,7 @@ impl MainWindow {
             if let Some(read) = read {
                 read.await;
             }
-            win.show_space(crate::settings::Space::Calendar);
+            win.show_space(mailrs_client::settings::Space::Calendar);
             if let Some(app) = win.app.upgrade() {
                 app.refresh_calendars();
             }
@@ -3508,7 +3947,40 @@ impl MainWindow {
     /// Signs `account` in again the way it signed in first: its
     /// provider's page in the browser, step 2 of Another Provider with
     /// its servers, or the calendar page for a calendar account.
+    /// Opens the dialog that types the address book beside a calendar
+    /// account, with its own login if the server wants one.
+    fn show_contacts_server(self: &Rc<Self>, account: Account) {
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        let window = self.window.clone();
+        glib::spawn_future_local(async move {
+            let found = app
+                .core
+                .services_found(account.id)
+                .await
+                .unwrap_or_default();
+            let book = crate::ui::contacts_prefs::typed_server(&found, ServiceKind::CardDav);
+            let calendar = crate::ui::contacts_prefs::typed_server(&found, ServiceKind::CalDav);
+            crate::ui::dav_edit::present(
+                &app,
+                &account,
+                (calendar.0.as_str(), calendar.1.as_str()),
+                (book.0.as_str(), book.1.as_str()),
+                &window,
+                || {},
+            );
+        });
+    }
+
     fn sign_in_again(self: &Rc<Self>, account: Account) {
+        // A Google account added for its calendar has only the built-in
+        // client's token to renew: no app password, and Online Accounts
+        // holds nothing of it.
+        if account.mail_off {
+            self.sign_in_in_browser(Browser::Google, Some(account.email));
+            return;
+        }
         // A Gmail account that reads its mail over IMAP signs in again
         // with a new app password, and one on Online Accounts signs in
         // again there.
@@ -3521,7 +3993,7 @@ impl MainWindow {
                 .as_ref()
                 .is_some_and(mailrs_domain::GmailSignIn::on_online_accounts)
         {
-            self.press_goa_banner(crate::goa_notice::Action::OpenOnlineAccounts);
+            self.press_goa_banner(mailrs_client::goa_notice::Action::OpenOnlineAccounts);
             return;
         }
         let imap_route =
@@ -3544,7 +4016,10 @@ impl MainWindow {
         // The dialog stays open on the account's first sync, which says
         // what a toast would.
         self.refresh_accounts(Reload::Yes);
-        self.look_for_servers(account);
+        // An Exchange account has no CalDAV or CardDAV server to look for.
+        if account.provider != Provider::Ews {
+            self.look_for_servers(account);
+        }
     }
 
     /// Keeps `name` on the account's own send-as address, for a provider
@@ -3609,7 +4084,8 @@ impl MainWindow {
                 let account = app
                     .accounts()
                     .into_iter()
-                    .find(|account| account.email.eq_ignore_ascii_case(address))?;
+                    .filter(|account| account.email.eq_ignore_ascii_case(address))
+                    .max_by_key(|account| account.provider == mailrs_domain::Provider::Gmail)?;
                 app.google_sign_in(account.id)
             });
         let own_account = held
@@ -3637,12 +4113,25 @@ impl MainWindow {
             };
         }
         if self.authorizing.replace(true) {
-            return;
+            // The first wait goes on listening for the browser, so the
+            // same address works again once the tab is gone.
+            let url = self.sign_in_url.borrow().clone();
+            if let Some(url) = url {
+                gtk::UriLauncher::new(&url).launch(
+                    Some(&self.window),
+                    gio::Cancellable::NONE,
+                    |_| {},
+                );
+            }
+            return self.toast(&gettext("Continue in your browser"));
         }
         let (urls, opened) = async_channel::unbounded::<String>();
-        let window = self.window.clone();
+        let (window, this) = (self.window.clone(), Rc::downgrade(self));
         glib::spawn_future_local(async move {
             while let Ok(url) = opened.recv().await {
+                if let Some(this) = this.upgrade() {
+                    this.sign_in_url.replace(Some(url.clone()));
+                }
                 gtk::UriLauncher::new(&url).launch(Some(&window), gio::Cancellable::NONE, |_| {});
             }
         });
@@ -3678,7 +4167,7 @@ impl MainWindow {
                 {
                     let start = match this.core.saved_project().await {
                         Some(own) => OwnStart::Saved(own),
-                        None => OwnStart::At(crate::own_project::Step::File),
+                        None => OwnStart::At(mailrs_client::own_project::Step::File),
                     };
                     this.present_add_account(Opening::OwnProject {
                         start,
@@ -3688,6 +4177,7 @@ impl MainWindow {
                 Err(err) => this.toast(&err.to_string()),
             }
             this.authorizing.set(false);
+            this.sign_in_url.replace(None);
         });
     }
 
@@ -3774,7 +4264,8 @@ impl MainWindow {
     /// What `account_id` offers, or everything while it has not started.
     pub(super) fn offers(&self, account_id: AccountId) -> Offers {
         let running = self.core.account(account_id);
-        let offers = crate::offered::offers_for(running.as_ref().map(|sync| sync.services()));
+        let offers =
+            mailrs_client::offered::offers_for(running.as_ref().map(|sync| sync.services()));
         // The demo's account on the IMAP route runs on the sample Gmail
         // fake, which reaches everything; the screenshot shows what a real
         // one lacks.
@@ -3799,7 +4290,7 @@ impl MainWindow {
     /// has not started.
     pub(super) fn withheld(&self, account_id: AccountId) -> Withheld {
         let running = self.core.account(account_id);
-        crate::offered::withheld_for(running.as_ref().map(|sync| sync.services()))
+        mailrs_client::offered::withheld_for(running.as_ref().map(|sync| sync.services()))
     }
 
     fn labels(&self) -> HashMap<AccountId, Vec<Label>> {
@@ -3869,8 +4360,33 @@ impl MainWindow {
                     ));
                 }
             };
-            let mut body = crate::offered::remove_account_body(&account, remove);
-            if let Some(line) = crate::offered::held_back_line(held) {
+            // Every message of the account that has not gone out is deleted
+            // with it, so the count is not the held ones alone.
+            let outbox = this.core.outbox();
+            let unsent = match this
+                .core
+                .call(async move { outbox.unsent_count(account_id).await })
+                .await
+            {
+                Ok(unsent) => unsent,
+                Err(err) => {
+                    return this.toast(&with_reason(
+                        &gettext(
+                            "Could not check for unsent messages, so {account} stays: {reason}",
+                        ),
+                        &err,
+                        &[("account", &account.email)],
+                    ));
+                }
+            };
+            let mut body = mailrs_client::offered::remove_account_body(&account, remove);
+            for line in [
+                mailrs_client::offered::unsent_line(unsent),
+                mailrs_client::offered::held_back_line(held),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 body = format!("{body}\n\n{line}");
             }
             let title = fill(
@@ -3881,18 +4397,36 @@ impl MainWindow {
             if !question.ask(&this.window).await {
                 return;
             }
-            if held > 0 {
+            if unsent > 0 {
                 let outbox = this.core.outbox();
-                let left = this
+                let left = match this
                     .core
                     .call(async move { outbox.call_back_account(account_id).await })
                     .await
-                    .unwrap_or(held);
+                {
+                    Ok(left) => left,
+                    Err(err) => {
+                        return this.toast(&with_reason(
+                            &gettext(
+                                "Could not save its unsent messages, so {account} stays: {reason}",
+                            ),
+                            &err,
+                            &[("account", &account.email)],
+                        ));
+                    }
+                };
                 this.scheduled_changed();
-                if left > 0 {
+                let mut lines = Vec::new();
+                if left.held > 0 {
+                    lines.push(mailrs_client::offered::still_held_line(left.held));
+                }
+                if !left.unsaved.is_empty() {
+                    lines.push(mailrs_client::offered::unsaved_line(&left.unsaved));
+                }
+                if !lines.is_empty() {
                     let question = confirm(
                         &title,
-                        &crate::offered::still_held_line(left),
+                        &lines.join("\n\n"),
                         &gettext("Remove Anyway"),
                         Tone::Destructive,
                     );
@@ -3924,13 +4458,16 @@ impl MainWindow {
         self.install_outbox_actions(&self.actions, &view);
         self.install_main_actions();
         self.install_empty_trash();
+        self.install_read_folder();
+        self.install_inbox_mute();
         let remind_at = gio::SimpleAction::new("remind-at", Some(glib::VariantTy::INT64));
         let weak = Rc::downgrade(self);
         remind_at.connect_activate(move |_, parameter| {
             if let (Some(win), Some(at)) = (weak.upgrade(), parameter.and_then(|p| p.get::<i64>()))
                 && win.runs_here("remind-at")
             {
-                win.remind(at);
+                let view = Rc::clone(&win.conversation);
+                win.remind(&view, at);
             }
         });
         self.actions.add_action(&remind_at);
@@ -3955,11 +4492,22 @@ impl MainWindow {
                 (weak.upgrade(), parameter.and_then(|p| p.get::<i32>()))
             {
                 // A mailbox opens in the mail, whichever space showed.
-                win.show_space(crate::settings::Space::Mail);
+                win.show_space(mailrs_client::settings::Space::Mail);
                 win.go_to_mailbox(position as usize);
             }
         });
         self.actions.add_action(&go);
+        let go_to = gio::SimpleAction::new("go-to", Some(glib::VariantTy::STRING));
+        let weak = Rc::downgrade(self);
+        go_to.connect_activate(move |_, parameter| {
+            if let (Some(win), Some(name)) =
+                (weak.upgrade(), parameter.and_then(|p| p.get::<String>()))
+            {
+                win.show_space(mailrs_client::settings::Space::Mail);
+                win.go_to_named(&name);
+            }
+        });
+        self.actions.add_action(&go_to);
 
         let with_account = |name: &str, run: AccountAction| {
             let action = gio::SimpleAction::new(name, Some(glib::VariantTy::INT64));
@@ -3973,7 +4521,7 @@ impl MainWindow {
                 };
                 // One action serves every account's menu, so it turns away
                 // an account that lacks what the action opens.
-                if !crate::offered::account_action_on(&gate, win.offers(id)) {
+                if !mailrs_client::offered::account_action_on(&gate, win.offers(id)) {
                     return;
                 }
                 if let Some(account) = win.account(id) {
@@ -4072,10 +4620,15 @@ impl MainWindow {
             Box::new(|win, account| win.show_preferences_for(Some(account.email))),
         );
         with_account(
+            "account-contacts-server",
+            Box::new(|win, account| win.show_contacts_server(account)),
+        );
+        with_account(
             "account-remove",
             Box::new(|win, account| win.confirm_remove(account)),
         );
 
+        shortcuts::apply(&self.settings());
         self.window.add_controller(shortcuts::main_chords());
 
         let weak_active = Rc::downgrade(self);
@@ -4097,16 +4650,52 @@ impl MainWindow {
 
         let weak = Rc::downgrade(self);
         self.window.connect_close_request(move |_| {
+            // A contact form with unsaved changes asks before the window
+            // takes it along, as it does for each other way out of it.
+            if let Some(win) = weak.upgrade()
+                && win.contacts.has_unsaved_form()
+            {
+                let window = win.window.clone();
+                win.contacts.leave_form(move |contacts| {
+                    contacts.form_dirty.set(false);
+                    glib::idle_add_local_once(move || window.close());
+                });
+                return glib::Propagation::Stop;
+            }
+            // So does an event open in a window of its own.
+            if let Some(win) = weak.upgrade()
+                && super::calendar::editor::any_open()
+            {
+                glib::spawn_future_local(async move {
+                    if may_leave_events().await {
+                        win.window.close();
+                    }
+                });
+                return glib::Propagation::Stop;
+            }
             if let (Some(win), Some(app)) =
                 (weak.upgrade(), weak.upgrade().and_then(|w| w.app.upgrade()))
             {
+                // A maximized window keeps its unmaximized default size,
+                // so the next start can come back from maximized too.
+                let (width, height) = win.window.default_size();
+                app.change_settings(mailrs_client::settings::Change::WindowSize(
+                    mailrs_client::settings::WindowSize {
+                        width,
+                        height,
+                        maximized: win.window.is_maximized(),
+                    },
+                ));
                 win.dock_assistant(false);
                 win.conversation.stop_rendering();
                 win.previews.forget_decrypted();
+                // Nobody is left to read how a message action went.
+                mailrs_client::message_actions::stop_all();
                 // A held calendar change whose Undo toast is still up
                 // must not vanish with the window: nothing else would
                 // queue it (AGENTS.md "Late answers", carried from Task 4).
                 win.calendar.commit_all_now();
+                win.contacts.send_held_deletes();
                 app.forget_window(&win);
             }
             glib::Propagation::Proceed
@@ -4137,6 +4726,7 @@ impl MainWindow {
         );
         first.append_item(&assistant);
         first.append(Some(&gettext("Check for Mail")), Some("win.check"));
+        first.append(Some(&gettext("Contacts")), Some("win.contacts"));
         first.append(Some(&gettext("Add Account…")), Some("win.add-account"));
         first.append(Some(&gettext("New Smart Mailbox…")), Some("win.smart-new"));
         first.append(Some(&gettext("Hide My Email…")), Some("win.hide-my-email"));
@@ -4167,7 +4757,9 @@ impl MainWindow {
             .build();
         crate::ui::name(&button, &gettext("Main Menu"));
         crate::ui::name_menu_items_of(&button);
-        self.sidebar.header.pack_end(&button);
+        button.set_has_frame(false);
+        button.set_valign(gtk::Align::Center);
+        self.sidebar.header.append(&button);
     }
 
     fn install_keys(self: &Rc<Self>) {
@@ -4193,7 +4785,13 @@ impl MainWindow {
 
     /// Whether Escape has a selection of several rows or a search to close.
     fn has_selection_to_clear(&self) -> bool {
-        self.list.selected_count() > 1 || self.list.search_open()
+        self.list.selected_count() > 1 || self.list.search_open() || self.reading_alone()
+    }
+
+    /// Whether the list has folded behind the open conversation, so Escape
+    /// can take the person back to it.
+    fn reading_alone(&self) -> bool {
+        self.nav.is_collapsed() && self.nav.shows_content()
     }
 
     /// Escape: drops a selection of several rows, or else closes the search.
@@ -4203,6 +4801,9 @@ impl MainWindow {
             self.conversation.leave();
         } else if self.list.search_open() {
             self.list.close_search();
+        } else if self.reading_alone() {
+            self.nav.set_show_content(false);
+            self.list.focus_selected();
         }
     }
 
@@ -4294,7 +4895,11 @@ impl MainWindow {
     /// Opens the assistant beside the mail if it is closed, and asks it to
     /// summarize the conversation on screen, as the suggestion in an empty
     /// chat does.
-    fn analyze(self: &Rc<Self>, view: &Rc<ConversationView>, action: crate::assistant::Analysis) {
+    fn analyze(
+        self: &Rc<Self>,
+        view: &Rc<ConversationView>,
+        action: mailrs_client::assistant::Analysis,
+    ) {
         if view.detached() {
             return;
         }
@@ -4304,7 +4909,7 @@ impl MainWindow {
         } else {
             self.assistant_split.set_show_sidebar(true);
         }
-        match view.read(crate::assistant::analysis_context) {
+        match view.read(mailrs_client::assistant::analysis_context) {
             Some(Ok(context)) => self.assistant.analyze(action, context),
             Some(Err(problem)) => self.toast(&problem),
             None => self.toast(&gettext("Open a conversation first.")),
@@ -4314,7 +4919,7 @@ impl MainWindow {
     /// Offers Summarize above the conversation while the assistant has a
     /// model to answer with.
     fn offer_summary(&self) {
-        let offered = self.settings_with(|s| crate::assistant::offers_summary(&s.ai));
+        let offered = self.settings_with(|s| mailrs_client::assistant::offers_summary(&s.ai));
         self.conversation.offer_summary(offered);
     }
 
@@ -4327,7 +4932,8 @@ impl MainWindow {
             self.assistant_split.shows_sidebar() && self.assistant_window.borrow().is_none();
         self.conversation.set_assistant_docked(docked);
         self.calendar.set_assistant_docked(docked);
-        let state = self.settings_with(|s| crate::assistant::assistant_toggle(&s.ai, panel_open));
+        let state =
+            self.settings_with(|s| mailrs_client::assistant::assistant_toggle(&s.ai, panel_open));
         for button in [
             &self.conversation.assistant_toggle,
             &self.calendar.assistant_toggle,
@@ -4342,13 +4948,10 @@ impl MainWindow {
         GtkWindowExt::focus(&self.window).is_some_and(|focus| crate::web::holds_focus(&focus))
     }
 
+    /// Whether a letter key may not act on the page: a dialog is up, or the
+    /// focus is in a text field or a popover.
     fn typing(&self) -> bool {
-        let Some(focus) = GtkWindowExt::focus(&self.window) else {
-            return false;
-        };
-        focus.is::<gtk::Text>()
-            || focus.is::<gtk::TextView>()
-            || focus.dynamic_cast_ref::<gtk::Editable>().is_some()
+        !super::letters_free(Some(self.window.clone().upcast()))
     }
 
     fn compose_new(self: &Rc<Self>) {
@@ -4412,12 +5015,15 @@ impl MainWindow {
     /// opens a thread by id, `MAILRS_DEMO_SEARCH` runs a search,
     /// `MAILRS_DEMO_COMPOSE=reply` opens a reply to the open thread,
     /// `MAILRS_DEMO_MESSAGE_MENU` right-clicks the message at that
-    /// position in the open thread, `MAILRS_DEMO_OFFLINE` shows the
+    /// position in the open thread, `MAILRS_DEMO_LOAD_IMAGES` presses the
+    /// remote-image banner's button for the open thread,
+    /// `MAILRS_DEMO_OFFLINE` shows the
     /// calendar's offline line as if a sync just failed,
     /// `MAILRS_DEMO_ADD_ACCOUNT` opens Add Account on one of its stages
     /// (see `ui::add_account::preview`), `MAILRS_DEMO_FIRST_RUN` shows the
     /// first-run page over the sample accounts, and
-    /// `MAILRS_DEMO_ACTION` activates a window action such as
+    /// `MAILRS_DEMO_PREFERENCES` opens Preferences on a page by name,
+    /// and `MAILRS_DEMO_ACTION` activates a window action such as
     /// `shortcuts`, or one with a target such as `account-rules(int64
     /// 1)`. With a thread to open, the action waits for it, so
     /// `toggle-vip` has a sender to add.
@@ -4436,6 +5042,19 @@ impl MainWindow {
             if std::env::var_os("MAILRS_DEMO_OFFLINE").is_some() {
                 this.calendar.synced(true);
                 this.calendar.synced(false);
+            }
+            if std::env::var_os("MAILRS_DEMO_ASSISTANT_CARD").is_some() {
+                this.assistant_split.set_show_sidebar(true);
+                this.assistant.demo_card();
+            }
+            if let Ok(page) = std::env::var("MAILRS_DEMO_PREFERENCES") {
+                this.show_preferences_page(&page);
+            }
+            if let Ok(mode) = std::env::var("MAILRS_DEMO_TASKS") {
+                let tasks = Rc::clone(&this.tasks);
+                glib::timeout_add_local_once(std::time::Duration::from_millis(1500), move || {
+                    tasks.demo_script(&mode);
+                });
             }
             if let Ok(query) = std::env::var("MAILRS_DEMO_SEARCH") {
                 this.list.open_search();
@@ -4464,6 +5083,9 @@ impl MainWindow {
                                 {
                                     replier.conversation.ask_message_menu(position);
                                 }
+                                if std::env::var_os("MAILRS_DEMO_LOAD_IMAGES").is_some() {
+                                    replier.load_images_once(&replier.conversation);
+                                }
                                 if let Ok(index) = std::env::var("MAILRS_DEMO_OPEN_ATTACHMENT")
                                     && let Ok(index) = index.parse::<usize>()
                                     && let Some(id) = replier
@@ -4477,12 +5099,63 @@ impl MainWindow {
                                         index,
                                     );
                                 }
+                                if let Ok(how) = std::env::var("MAILRS_DEMO_CARD") {
+                                    replier.demo_link_card(&how, 0);
+                                }
                                 replier.run_demo_action();
                             },
                         );
                     }
                 });
             }
+        });
+    }
+
+    /// `MAILRS_DEMO_CARD=linked|stale|report`: files a calendar link for the
+    /// open thread's first card, as if its events had been added from the
+    /// version it shows (`linked`) or from an older one (`stale`), or
+    /// presses Report a Mistake on it (`report`), once the card is on the
+    /// page.
+    fn demo_link_card(self: &Rc<Self>, how: &str, tries: u32) {
+        let (stale, how) = (how == "stale", how.to_string());
+        let this = Rc::clone(self);
+        glib::timeout_add_local_once(std::time::Duration::from_millis(500), move || {
+            let card = this
+                .conversation
+                .read(|open| open.first_card().map(|card| (open.account_id, card)))
+                .flatten();
+            let Some((account_id, (id, version))) = card else {
+                if tries < 40 {
+                    this.demo_link_card(&how, tries + 1);
+                }
+                return;
+            };
+            if how == "report" {
+                let view = Rc::clone(&this.conversation);
+                this.card_action(&view, mailrs_client::render::cards::Act::Report(id));
+                return;
+            }
+            let synced = if stale { 1 } else { version };
+            let filed = vec![mailrs_store::bookings::Filed {
+                part: String::new(),
+                calendar: "primary".into(),
+                uid: "booking-demo@penguin-mail".into(),
+                event_id: "demo".into(),
+                event_start: 0,
+            }];
+            let window = Rc::clone(&this);
+            glib::spawn_future_local(async move {
+                let Some(sync) = window.core.account(account_id) else {
+                    return;
+                };
+                let _ = window
+                    .core
+                    .call_for(account_id, async move {
+                        sync.booking_filed(id, synced, filed).await
+                    })
+                    .await;
+                window.conversation.card_synced(id, Some(synced));
+            });
         });
     }
 
@@ -4517,8 +5190,241 @@ impl MainWindow {
         }
     }
 
+    /// Shows the Contacts space.
+    fn show_contacts(self: &Rc<Self>) {
+        self.show_space(mailrs_client::settings::Space::Contacts);
+    }
+
+    /// A search key while Contacts shows: the contacts search takes it.
+    pub(super) fn contacts_page_key(self: &Rc<Self>, _name: &str) {
+        self.contacts.focus_search();
+    }
+
     fn show_preferences(self: &Rc<Self>) {
         self.show_preferences_for(None);
+    }
+
+    /// Says which tasks a reply just finished, with Undo.
+    pub(super) fn tasks_answered(self: &Rc<Self>, done: Vec<mailrs_client::tasks::Done>) {
+        let Some((first, _)) = done.first() else {
+            return;
+        };
+        let words = match done.len() {
+            1 => fill(
+                &gettext("Sent. Task done: {task}"),
+                &[("task", &first.title)],
+            ),
+            n => fill_plural(
+                "Sent. {count} task done",
+                "Sent. {count} tasks done",
+                n,
+                &[("count", &n.to_string())],
+            ),
+        };
+        let undo = done
+            .into_iter()
+            .map(|(task, next)| mailrs_client::tasks::Undo::Untick(task.id, next.map(Box::new)))
+            .collect();
+        self.offer_task_undo(&words, undo);
+    }
+
+    /// Reads the tasks again and says `words` in a toast with Undo, which
+    /// runs `undo` in order.
+    pub(super) fn offer_task_undo(
+        self: &Rc<Self>,
+        words: &str,
+        undo: Vec<mailrs_client::tasks::Undo>,
+    ) {
+        self.tasks.reload();
+        let toast = adw::Toast::builder()
+            .title(toast_title(words))
+            .button_label(gettext("Undo"))
+            .timeout(8)
+            .build();
+        let weak = Rc::downgrade(self);
+        toast.connect_button_clicked(move |_| {
+            let Some(win) = weak.upgrade() else { return };
+            let undo = undo.clone();
+            let core = Rc::clone(&win.core);
+            glib::spawn_future_local(async move {
+                let _ = core
+                    .write(move |c| undo.into_iter().try_for_each(|step| step.run(c)))
+                    .await;
+                win.tasks.reload();
+            });
+        });
+        self.toasts.add_toast(toast);
+    }
+
+    /// Ticks a task from its ring in the calendar's Tasks row, with Undo.
+    pub(super) fn tick_task_from_calendar(self: &Rc<Self>, id: i64) {
+        let this = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let today = chrono::Local::now().date_naive();
+            let ticked = this
+                .core
+                .write(move |c| {
+                    let Some(task) = mailrs_store::tasks::tasks(c)?
+                        .into_iter()
+                        .find(|t| t.id == id && !t.is_done())
+                    else {
+                        return Ok(None);
+                    };
+                    let next = mailrs_client::tasks::repeat::next_copy(&task, today);
+                    let made = mailrs_store::tasks::tick(c, id, mailrs_sync::now_millis(), next)?;
+                    Ok(Some((task, made.next)))
+                })
+                .await;
+            let Ok(Some((task, next))) = ticked else {
+                return;
+            };
+            let words = fill(&gettext("Done: “{title}”"), &[("title", &task.title)]);
+            let undo = mailrs_client::tasks::Undo::Untick(task.id, next.map(Box::new));
+            this.offer_task_undo(&words, vec![undo]);
+        });
+    }
+
+    /// Shows one task on the Tasks page, from a reminder.
+    pub fn show_task_by_id(self: &Rc<Self>, id: i64) {
+        self.show_space(mailrs_client::settings::Space::Tasks);
+        self.tasks.show_task(id);
+    }
+
+    /// Draws the strip of each open task made from the open conversation
+    /// above its first message, and takes them away when there is none. An
+    /// answer for a conversation the person has left is dropped.
+    pub(super) fn refresh_task_strips(self: &Rc<Self>) {
+        let strips = self.conversation.task_strips.clone();
+        let band = self.conversation.task_band.clone();
+        let Some((account_id, thread_id)) = self
+            .conversation
+            .read(|open| (open.account_id, open.thread_id.clone()))
+        else {
+            band.set_visible(false);
+            self.conversation.set_task_added(false);
+            return;
+        };
+        let target = mailrs_domain::Target::thread(account_id, thread_id.clone());
+        let this = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let key = thread_id.clone();
+            let found = this
+                .core
+                .read(move |c| {
+                    Ok((
+                        mailrs_store::tasks::for_thread(c, account_id, &key)?,
+                        mailrs_store::tasks::lists(c)?,
+                    ))
+                })
+                .await;
+            let Ok((tasks, lists)) = found else { return };
+            if !this.conversation.is_showing(&target) {
+                return;
+            }
+            while let Some(child) = strips.first_child() {
+                strips.remove(&child);
+            }
+            let today = chrono::Local::now().date_naive();
+            for task in tasks.into_iter().filter(|t| !t.is_done()) {
+                let list = lists.iter().find(|l| l.id == task.list_id);
+                strips.append(&crate::ui::tasks::strip(
+                    &this.tasks,
+                    &this,
+                    &task,
+                    list,
+                    today,
+                ));
+            }
+            let any = strips.first_child().is_some();
+            band.set_visible(any);
+            this.conversation.set_task_added(any);
+        });
+    }
+
+    /// Marks the list rows of conversations that have a task still open.
+    pub(super) fn refresh_task_marks(self: &Rc<Self>) {
+        let this = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let found = this.core.read(mailrs_store::tasks::open_threads).await;
+            if let Ok(found) = found {
+                this.list.set_tasked(found.into_iter().collect());
+            }
+        });
+    }
+
+    /// Opens the New Task popover for the newest message of `view`, filled
+    /// from what the message says. A bill or a deadline gives its date.
+    pub(super) fn add_task_from(self: &Rc<Self>, view: &Rc<ConversationView>) {
+        let Some((account_id, thread_id, meta)) = view
+            .read(|open| {
+                let meta = match &open.only_message {
+                    Some(id) => open.messages.iter().find(|m| &m.id == id),
+                    None => open.messages.last(),
+                };
+                meta.cloned()
+                    .map(|m| (open.account_id, open.thread_id.clone(), m))
+            })
+            .flatten()
+        else {
+            return;
+        };
+        let (this, view) = (Rc::clone(self), Rc::clone(view));
+        glib::spawn_future_local(async move {
+            let id = meta.id.clone();
+            let booking = this
+                .core
+                .read(move |c| mailrs_store::bookings::for_message(c, account_id, &id))
+                .await
+                .ok()
+                .and_then(|rows| rows.into_iter().next())
+                .map(|row| row.booking);
+            let suggested = mailrs_client::tasks::suggest::from_message(&meta, booking.as_ref());
+            let link = mailrs_store::tasks::Link {
+                account_id: Some(account_id),
+                thread_id,
+                ..mailrs_client::tasks::link_to(&meta)
+            };
+            let anchor = view.add_task_anchor();
+            this.tasks.new_task_popover(&anchor, link, suggested);
+        });
+    }
+
+    /// Replies to the conversation just opened, once its bodies have
+    /// arrived: the reply needs the newest message's text. It answers
+    /// only the conversation it was asked for, and drops the reply when
+    /// the person moves to another one.
+    fn reply_when_ready(self: &Rc<Self>, account_id: AccountId, thread_id: String) {
+        let target = mailrs_domain::Target::thread(account_id, thread_id);
+        let weak = Rc::downgrade(self);
+        let (looks, seen) = (std::cell::Cell::new(0), std::cell::Cell::new(false));
+        glib::timeout_add_local(std::time::Duration::from_millis(150), move || {
+            let Some(win) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            looks.set(looks.get() + 1);
+            let showing = win.conversation.is_showing(&target);
+            let ready = showing
+                && win
+                    .conversation
+                    .find(|open| open.answering(None, false))
+                    .is_some();
+            let next = reply_wait(looks.get(), showing, seen.get(), ready);
+            seen.set(seen.get() || showing);
+            match next {
+                ReplyWait::Keep => glib::ControlFlow::Continue,
+                ReplyWait::Stop => glib::ControlFlow::Break,
+                ReplyWait::Reply => {
+                    win.reply(&win.conversation, ReplyKind::Reply);
+                    glib::ControlFlow::Break
+                }
+                ReplyWait::GiveUp => {
+                    win.toast(&gettext(
+                        "The message did not load, so there is nothing to reply to yet",
+                    ));
+                    glib::ControlFlow::Break
+                }
+            }
+        });
     }
 
     /// Switches to Mail and opens thread `thread_id` wherever it is filed,
@@ -4528,7 +5434,7 @@ impl MainWindow {
     /// assistant does and leaves the list on the mailbox it showed. The
     /// row is selected only when the list holds it.
     fn open_invitation_mail(self: &Rc<Self>, account_id: AccountId, thread_id: String) {
-        self.show_space(crate::settings::Space::Mail);
+        self.show_space(mailrs_client::settings::Space::Mail);
         let this = Rc::clone(self);
         glib::spawn_future_local(async move {
             let key = thread_id.clone();
@@ -4671,9 +5577,9 @@ impl MainWindow {
     fn show_rules(self: &Rc<Self>, account: Account) {
         let labels = self.labels_of(account.id);
         let (grant, email) = (Rc::downgrade(self), account.email.clone());
-        let filing = crate::offered::Filing::of([self.offers(account.id)]);
+        let filing = mailrs_client::offered::Filing::of([self.offers(account.id)]);
         let route = self.route_of(account.id);
-        super::rules::present(
+        let rules = super::rules::present(
             &self.core,
             &account,
             route,
@@ -4686,6 +5592,17 @@ impl MainWindow {
                 }
             },
         );
+        self.hear_rule_runs(&rules);
+    }
+
+    /// Lets the keyboard's Undo reach what a run of `rules` did.
+    fn hear_rule_runs(self: &Rc<Self>, rules: &super::rules::Rules) {
+        let weak = Rc::downgrade(self);
+        rules.connect_recorded(move |recorded| {
+            if let Some(win) = weak.upgrade() {
+                win.in_flight.recorded_elsewhere(recorded);
+            }
+        });
     }
 
     /// Opens Preferences on one page, such as "assistant".
@@ -4752,6 +5669,48 @@ impl MainWindow {
         self.toast(&vip_message(added, sender.display()));
     }
 
+    /// Dresses the window for today's holiday, or strips it: the style
+    /// classes that carry the accent, the corner penguin and the empty panes.
+    fn dress_season(&self) {
+        let settings = self.settings();
+        let holiday = super::seasonal::current(&settings.seasonal);
+        let motion = settings.seasonal.motion;
+        super::seasonal::mark(&self.window, &settings.seasonal);
+        self.sidebar.next.corner.set(holiday, motion);
+        self.list.set_season(holiday, motion);
+        for view in self.views() {
+            view.set_season(holiday, motion);
+        }
+    }
+
+    /// The greeting toast on a holiday's first day, once per holiday and
+    /// year. Turn Off switches Seasonal Touches off.
+    fn greet_season(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        // After the window has settled, as the mockup's toast rises late.
+        glib::timeout_add_local_once(std::time::Duration::from_millis(900), move || {
+            let Some(win) = weak.upgrade() else { return };
+            let seasonal = win.settings().seasonal;
+            let today = super::seasonal::today();
+            let Some(holiday) = super::seasonal::current(&seasonal) else {
+                return;
+            };
+            if !seasonal.greeting_due(holiday, today) || !win.window.is_visible() {
+                return;
+            }
+            let Some(app) = win.app.upgrade() else { return };
+            if let Some(change) = mailrs_client::seasonal::Seasonal::greeted(holiday, today) {
+                app.change_settings(Change::Seasonal(change));
+            }
+            let toast = super::seasonal::greeting(holiday, move || {
+                app.change_settings(Change::Seasonal(
+                    mailrs_client::seasonal::SeasonalChange::Touches(false),
+                ));
+            });
+            win.toasts.add_toast(toast);
+        });
+    }
+
     /// Brings what is on screen back in line after a settings change.
     /// `Effects` comes in the order the window wants: the accounts first,
     /// because the rows and the smart mailbox on screen read what it sets.
@@ -4760,20 +5719,32 @@ impl MainWindow {
         match effect {
             Effect::ListShape => self.listing.change(|screen| Some(screen.list_shape())),
             Effect::PullToRefresh => self.list.set_pull_to_refresh(settings.pull_to_refresh),
+            Effect::Bookings => {
+                crate::booking_reader::apply(&settings, self.core.demo);
+                crate::ui::thread_row::show_booking_marks(settings.show_booking_cards);
+                self.list.rebind();
+            }
             Effect::Accounts => self.refresh_accounts(Reload::Yes),
             Effect::RowAppearance => {
+                if let Some(app) = self.app.upgrade() {
+                    app.logos().set_enabled(settings.show_logos);
+                }
+                self.reopen_for_photos();
                 self.list.set_appearance(
                     settings.preview_lines,
+                    settings.list_density,
                     settings.bold_unread,
                     settings.bold_senders,
                     settings.show_avatars.then_some(settings.avatar_layout),
+                    settings.show_protection,
                 );
                 self.list.rebind();
-                self.reopen_for_photos();
-                if settings.preview_lines == crate::settings::PreviewLines::None {
+                if settings.preview_lines == mailrs_client::settings::PreviewLines::None {
                     self.listing.previews(Vec::new());
                 }
             }
+            Effect::Shortcuts => shortcuts::apply(&settings),
+            Effect::MailLayout => self.rearrange_room(),
             Effect::RowColors => {
                 // Rows carry account colours, which come with the accounts
                 // read that Effect::Accounts started just before.
@@ -4828,24 +5799,47 @@ impl MainWindow {
                 }
                 self.refresh_counts();
             }
+            Effect::Seasonal => self.dress_season(),
+            Effect::ListNotices => {
+                for view in self.views() {
+                    view.set_hidden_lists(settings.hidden_list_notices.clone());
+                }
+            }
+            Effect::MessageActions => crate::ui::message_actions::list(&settings.message_actions),
             Effect::TextSize => {
                 for view in self.views() {
                     view.set_zoom(settings.text_size.zoom());
                 }
             }
             Effect::Contacts => {
+                if let Some(app) = self.app.upgrade() {
+                    self.accounts_for_calendar(&app.accounts());
+                }
+                self.contacts.reload();
+                self.calendar.contacts_changed();
                 self.list.photos_changed();
                 self.reopen_for_photos();
             }
-            // The app follows the light or dark choice by itself; the
-            // conversations redraw only for how they show colourful mail.
+            // The windows restyle themselves; an open message is a web page,
+            // which takes its colours when it is drawn.
             Effect::Theme => {
                 for view in self.views() {
                     view.set_mail_colors(settings.mail_colors);
+                    view.render(false);
                 }
             }
+            // The app swaps the icon theme; every icon redraws itself.
+            Effect::IconStyle => {}
             Effect::Language => self.offer_restart(),
             Effect::Calendar => {
+                // The View menu's check follows the Preferences switch.
+                if let Some(action) = self
+                    .actions
+                    .lookup_action("show-declined-events")
+                    .and_downcast::<gio::SimpleAction>()
+                {
+                    action.set_state(&self.settings().show_declined_events.to_variant());
+                }
                 self.calendar.preferences_changed();
                 self.refresh_next_event();
             }
@@ -4926,7 +5920,8 @@ impl MainWindow {
     /// Says the switch went through, with a way to the Rules when it
     /// turned some off, and reads the accounts again.
     fn switched_to_jmap(self: &Rc<Self>, switched: mailrs_sync::switch::Switched) {
-        let line = crate::offered::switched_line(&switched.account.email, switched.rules_off);
+        let line =
+            mailrs_client::offered::switched_line(&switched.account.email, switched.rules_off);
         let toast = crate::ui::toast(&line);
         toast.set_timeout(if switched.rules_off > 0 { 10 } else { 4 });
         if switched.rules_off > 0 {
@@ -4954,7 +5949,7 @@ impl MainWindow {
                     return tracing::warn!(account = id, %err, "could not read the messages that will not download");
                 }
             };
-            let lines = crate::offered::failing_lines(&failing).join("\n");
+            let lines = mailrs_client::offered::failing_lines(&failing).join("\n");
             let dialog = adw::AlertDialog::builder()
                 .heading(gettext("Messages That Will Not Download"))
                 .body(fill(
@@ -4995,9 +5990,14 @@ impl MainWindow {
         let Some(app) = self.app.upgrade() else {
             return;
         };
-        let kept_here = crate::offered::kept_here_lines(&self.accounts());
-        let about =
-            crate::ui::about::About::new(app.can_update(), &self.core.store_path, &kept_here);
+        let kept_here = mailrs_client::offered::kept_here_lines(&self.accounts());
+        let season = super::seasonal::current(&self.settings().seasonal);
+        let about = crate::ui::about::About::new(
+            app.can_update(),
+            &self.core.store_path,
+            &kept_here,
+            season,
+        );
         if let Some(state) = app.update_state() {
             about.show_update(&state);
         }
@@ -5026,7 +6026,7 @@ impl PressEffects for Pressing {
         &self,
         targets: Vec<Target>,
         from: MovedFrom,
-    ) -> crate::wanted::Answer<'_, Option<MovedFrom>> {
+    ) -> mailrs_client::wanted::Answer<'_, Option<MovedFrom>> {
         Box::pin(self.prepare_smart_trash(targets, from))
     }
 
@@ -5034,7 +6034,7 @@ impl PressEffects for Pressing {
         self.window.move_on(&self.view);
     }
 
-    fn confirm(&self, question: Question) -> crate::wanted::Answer<'_, bool> {
+    fn confirm(&self, question: Question) -> mailrs_client::wanted::Answer<'_, bool> {
         let asked = confirm(
             &question.heading,
             &question.body,
@@ -5043,10 +6043,7 @@ impl PressEffects for Pressing {
         );
         // The question belongs over the window it was asked in, which for
         // a detached conversation is not the main one.
-        let parent = self
-            .view
-            .window()
-            .unwrap_or_else(|| self.window.window.clone().upcast());
+        let parent = self.window.parent_of(&self.view);
         Box::pin(async move { asked.ask(&parent).await })
     }
 
@@ -5090,7 +6087,7 @@ impl PressEffects for Pressing {
 /// The main window as a reply from a notification waits on it.
 struct Replying(Rc<MainWindow>);
 
-impl crate::wanted::Screen for Replying {
+impl mailrs_client::wanted::Screen for Replying {
     fn is_showing(&self, target: &Target) -> bool {
         self.0.conversation.is_showing(target)
     }
@@ -5108,7 +6105,7 @@ impl reveal::Waiting for Replying {
             .unwrap_or(false)
     }
 
-    fn sleep(&self, step: std::time::Duration) -> crate::wanted::Answer<'_, ()> {
+    fn sleep(&self, step: std::time::Duration) -> mailrs_client::wanted::Answer<'_, ()> {
         Box::pin(glib::timeout_future(step))
     }
 
@@ -5125,10 +6122,10 @@ impl reveal::Waiting for Replying {
 /// sidebar shows, and where each count goes.
 struct ShownCounts(Weak<MainWindow>);
 
-impl crate::unread::Shows for ShownCounts {
-    fn wanted(&self) -> Option<crate::unread::Wanted> {
+impl mailrs_client::unread::Shows for ShownCounts {
+    fn wanted(&self) -> Option<mailrs_client::unread::Wanted> {
         let window = self.0.upgrade()?;
-        Some(crate::unread::Wanted {
+        Some(mailrs_client::unread::Wanted {
             mailboxes: window.sidebar.mailboxes(),
             shown: window.shown(),
             view: window.view(),
@@ -5159,16 +6156,74 @@ fn sender_is_vip(view: &ConversationView, settings: &Settings) -> bool {
         .unwrap_or(false)
 }
 
-/// An attachment name that stays within the chosen folder.
+/// An attachment name that stays within the chosen folder on every
+/// system. The sender picks the name, so anything a path or a Windows
+/// file name cannot hold becomes `_`, a reserved device name such as
+/// `CON.txt` gets a `_` in front, and trailing dots and spaces go.
 fn attachment_name(name: &str) -> String {
-    let clean: String = name
+    shortened(sanitized_name(name))
+}
+
+/// Longest attachment name kept, in bytes: file systems take 255, and
+/// `unique_path` may add " (2)" to it.
+const NAME_BYTES: usize = 240;
+
+/// Cuts `name` to [`NAME_BYTES`] at a character boundary of its stem and
+/// keeps its extension, so a long name still opens with the right program.
+fn shortened(name: String) -> String {
+    if name.len() <= NAME_BYTES {
+        return name;
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(at) if at > 0 && name.len() - at <= 32 => name.split_at(at),
+        _ => (name.as_str(), ""),
+    };
+    let mut end = NAME_BYTES - ext.len();
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{ext}", stem[..end].trim_end_matches([' ', '.']))
+}
+
+fn sanitized_name(name: &str) -> String {
+    if !cfg!(windows) {
+        let clean: String = name
+            .chars()
+            .map(|c| if c == '/' || c == '\0' { '_' } else { c })
+            .collect();
+        return if clean.trim().is_empty() || clean == "." || clean == ".." {
+            "attachment".into()
+        } else {
+            clean
+        };
+    }
+    // Windows reads a backslash and a drive colon as path, refuses the
+    // other five, drops trailing dots and spaces, and keeps device names.
+    let mapped: String = name
         .chars()
-        .map(|c| if c == '/' || c == '\0' { '_' } else { c })
+        .map(|c| {
+            if c.is_control() || "/\\:*?\"<>|".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
-    if clean.trim().is_empty() || clean == "." || clean == ".." {
-        "attachment".into()
+    let clean = mapped.trim_end_matches(['.', ' ']);
+    if clean.trim().is_empty() {
+        return "attachment".into();
+    }
+    let stem = clean.split('.').next().unwrap_or_default().trim_end();
+    let reserved = matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+    ) || matches!(stem.as_bytes(), [a, b, c, b'1'..=b'9']
+        if [a, b, c].map(u8::to_ascii_uppercase) == *b"COM"
+            || [a, b, c].map(u8::to_ascii_uppercase) == *b"LPT");
+    if reserved {
+        format!("_{clean}")
     } else {
-        clean
+        clean.to_string()
     }
 }
 
@@ -5220,7 +6275,9 @@ fn encode_mailbox(mailbox: &Mailbox) -> Option<String> {
             label_id,
             name,
         } => Some(format!("label:{account_id}:{label_id}:{name}")),
-        Mailbox::Plugin(plugin) => Some(format!("plugin:{}:{}", plugin.plugin_id, plugin.folder_id)),
+        Mailbox::Plugin(plugin) => {
+            Some(format!("plugin:{}:{}", plugin.plugin_id, plugin.folder_id))
+        }
         _ => None,
     }
 }
@@ -5283,6 +6340,45 @@ fn still_there(
     }
 }
 
+/// Whether the panel is still sliding out, or open: the content has not
+/// yet got the split's whole width. A pane the content leaves less than
+/// its minimum has nothing left to ease out of, so it counts as gone.
+fn panel_in_view(split: &adw::OverlaySplitView) -> bool {
+    let Some(page) = split.sidebar().filter(|page| page.is_mapped()) else {
+        return false;
+    };
+    page.width() >= page.measure(gtk::Orientation::Horizontal, -1).0
+        && split
+            .content()
+            .is_some_and(|content| content.width() < split.width())
+}
+
+/// Whether the person lets go of the events open in windows of their own,
+/// which save through the main window's calendar and so close before it
+/// does. Asks about each that holds something unsaved, and closes none
+/// unless the answer is Discard for all of them.
+pub(crate) async fn may_leave_events() -> bool {
+    for window in super::calendar::editor::unsaved() {
+        window.present();
+        // An earlier close or quit still waits for its answer.
+        if window.visible_dialog().is_some() {
+            return false;
+        }
+        let question = confirm(
+            &gettext("Discard Changes?"),
+            &gettext("What you wrote has not been saved."),
+            &gettext("Discard"),
+            Tone::Destructive,
+        )
+        .declining(&gettext("Keep Editing"));
+        if !question.ask(&window).await {
+            return false;
+        }
+    }
+    super::calendar::editor::close_all();
+    true
+}
+
 /// Wraps the assistant's split view in a [`room::Room`] that folds the
 /// mailboxes and lays the assistant over the space as the window's width
 /// requires, from what `needs` measures.
@@ -5292,9 +6388,38 @@ fn arranged_room(
     columns: &adw::NavigationSplitView,
     plan: impl Fn(i32, bool) -> room::Plan + 'static,
 ) -> room::Room {
+    // The panel eases out beside the space when closed, and goes over it
+    // only once it is out of sight: until then it counts as open, so the
+    // content keeps its room and the pane is never squeezed.
+    let closing = Rc::new(Cell::new(false));
+    assistant_split.connect_show_sidebar_notify({
+        let closing = Rc::clone(&closing);
+        move |split| {
+            if split.shows_sidebar() || split.is_collapsed() {
+                closing.set(false);
+                return;
+            }
+            closing.set(true);
+            let closing = Rc::clone(&closing);
+            split.add_tick_callback(move |split, _| {
+                if !closing.get() {
+                    return glib::ControlFlow::Break;
+                }
+                if !panel_in_view(split) {
+                    closing.set(false);
+                    if let Some(room) = split.parent().and_downcast::<room::Room>() {
+                        room.rearrange();
+                    }
+                    return glib::ControlFlow::Break;
+                }
+                glib::ControlFlow::Continue
+            });
+        }
+    });
     let open = assistant_split.downgrade();
+    let still_closing = Rc::clone(&closing);
     let decide = move |width: i32| {
-        let panel_open = open.upgrade().is_some_and(|s| s.shows_sidebar());
+        let panel_open = open.upgrade().is_some_and(|s| s.shows_sidebar()) || still_closing.get();
         plan(width, panel_open)
     };
     let (split_weak, assistant_weak) = (split.downgrade(), assistant_split.downgrade());
@@ -5338,6 +6463,27 @@ fn arranged_room(
     room::Room::new(assistant_split, decide, apply)
 }
 
+/// What a reply waiting for its conversation does at one look.
+#[derive(Debug, PartialEq, Eq)]
+enum ReplyWait {
+    Keep,
+    Reply,
+    /// The person moved to another conversation: the reply is not theirs to get.
+    Stop,
+    GiveUp,
+}
+
+/// `looks` counts looks so far; `seen` is whether the conversation was
+/// on screen at an earlier look.
+fn reply_wait(looks: u32, showing: bool, seen: bool, ready: bool) -> ReplyWait {
+    match (showing, seen) {
+        (false, true) => ReplyWait::Stop,
+        (true, _) if ready => ReplyWait::Reply,
+        _ if looks >= 20 => ReplyWait::GiveUp,
+        _ => ReplyWait::Keep,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5374,7 +6520,10 @@ mod tests {
         let mb = Mailbox::Plugin(plugin.clone());
         let saved = encode_mailbox(&mb).expect("plugin mailbox encodes");
         assert_eq!(saved, "plugin:auto-unsubscribe:queue");
-        assert_eq!(decode_mailbox(&saved, std::slice::from_ref(&plugin)), Some(mb.clone()));
+        assert_eq!(
+            decode_mailbox(&saved, std::slice::from_ref(&plugin)),
+            Some(mb.clone())
+        );
         assert_eq!(decode_mailbox(&saved, &[]), None);
         assert!(still_there(&mb, &[], std::slice::from_ref(&plugin)));
         assert!(!still_there(&mb, &[], &[]));
@@ -5386,6 +6535,61 @@ mod tests {
             None,
             "a search is not a place to resume"
         );
+    }
+
+    #[test]
+    fn a_reply_waits_for_its_own_conversation_and_drops_when_the_reader_leaves() {
+        // Another conversation is open and ready: this reply is not for it.
+        assert_eq!(reply_wait(1, false, false, false), ReplyWait::Keep);
+        assert_eq!(reply_wait(2, true, false, true), ReplyWait::Reply);
+        assert_eq!(reply_wait(3, false, true, false), ReplyWait::Stop);
+        assert_eq!(reply_wait(20, true, true, false), ReplyWait::GiveUp);
+    }
+
+    #[test]
+    fn a_long_attachment_name_is_cut_in_its_stem_and_keeps_its_extension() {
+        let name = format!("{}.pdf", "文".repeat(100));
+        let kept = attachment_name(&name);
+        assert!(kept.len() <= 240, "{} bytes", kept.len());
+        assert!(kept.ends_with(".pdf"));
+        assert!(kept.starts_with('文'));
+        assert_eq!(attachment_name("short.pdf"), "short.pdf");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn attachment_names_stay_inside_the_folder_on_unix() {
+        for (given, kept) in [
+            ("a/b", "a_b"),
+            ("..\\x:y?", "..\\x:y?"),
+            (".", "attachment"),
+            ("..", "attachment"),
+            ("", "attachment"),
+        ] {
+            assert_eq!(attachment_name(given), kept, "{given}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn attachment_names_stay_inside_the_folder() {
+        for (given, kept) in [
+            ("..\\..\\x.bat", ".._.._x.bat"),
+            ("C:\\Windows\\x.bat", "C__Windows_x.bat"),
+            ("CON.txt", "_CON.txt"),
+            ("com1", "_com1"),
+            ("Lpt9.tar.gz", "_Lpt9.tar.gz"),
+            ("COM0.txt", "COM0.txt"),
+            ("abé", "abé"),
+            ("Re: Invoice?", "Re_ Invoice_"),
+            ("a/b", "a_b"),
+            (".", "attachment"),
+            ("..", "attachment"),
+            ("name. ", "name"),
+            ("", "attachment"),
+        ] {
+            assert_eq!(attachment_name(given), kept, "{given}");
+        }
     }
 
     #[test]
@@ -5446,6 +6650,7 @@ mod tests {
     #[test]
     fn a_mailbox_of_a_removed_account_is_gone() {
         let account = |id| Account {
+            mail_off: false,
             id,
             email: format!("{id}@example.com"),
             state: AccountState::Ok,
@@ -5515,6 +6720,35 @@ mod tests {
         assert_eq!(label_row_name("Receipts", false), "Receipts");
         assert_eq!(label_row_name("Receipts", true), "Receipts, on this mail");
         assert_eq!(label_row_name("Work/Tax", false), "Work › Tax");
+    }
+
+    #[test]
+    fn move_to_on_a_label_account_puts_the_label_on_and_leaves_the_mailbox() {
+        let label = Mailbox::Label {
+            account_id: 3,
+            label_id: "Label_5".into(),
+            name: "Receipts".into(),
+        };
+        assert_eq!(
+            move_choice(Filing::Labels, 3, "Label_5", "Receipts", false),
+            Press::Drop(label.clone())
+        );
+        let inbox = Mailbox::Standard {
+            account_id: 3,
+            which: crate::ui::Standard::Inbox,
+        };
+        assert_eq!(
+            crate::ui::moving::move_action(&inbox, &label),
+            Ok(TriageAction::Relabel {
+                add: vec![mailrs_domain::MailSet::Mailbox("Label_5".into())],
+                remove: vec![mailrs_domain::MailSet::Role(mailrs_domain::Role::Inbox)],
+            })
+        );
+        // A label the mail carries already still comes off, as in the picker.
+        assert_eq!(
+            move_choice(Filing::Labels, 3, "Label_5", "Receipts", true),
+            Press::Label(TriageAction::RemoveLabel("Label_5".into()))
+        );
     }
 
     #[test]

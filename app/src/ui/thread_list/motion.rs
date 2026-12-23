@@ -16,8 +16,8 @@ use adw::prelude::*;
 use gtk::{glib, graphene};
 
 use super::{Row, ThreadList};
-use crate::diff::Splice;
 use crate::ui::thread_row::{Ghost, Piece, ThreadRow};
+use mailrs_client::diff::Splice;
 
 pub(super) const MOTION_MS: u32 = 180;
 /// More rows than this leaving at once just change.
@@ -83,6 +83,56 @@ pub(super) fn runs(leaving: &[usize], len: usize) -> Vec<(usize, usize)> {
             (under < len).then_some((run[0], under))
         })
         .collect()
+}
+
+/// Names the row GTK holds still through the next change: the first whole
+/// one on screen that `stays`, a position in the rows held now. What the
+/// person reads then keeps its place when a row above it comes or goes.
+/// Left to itself GTK holds the row selected last, or one that depends on
+/// how the person scrolled there, and the list jumps by the row that left.
+///
+/// The row at `filled` leaves and the rows below come up to it. It is held
+/// itself, since GTK puts the next row in its place. Nothing is held while
+/// GTK has yet to bring the row at `coming` into view.
+pub(super) fn hold(
+    list: &ThreadList,
+    filled: Option<usize>,
+    coming: Option<usize>,
+    stays: impl Fn(usize) -> bool,
+) {
+    let page = list.scroller.vadjustment().page_size() as f32;
+    let mut shown: Vec<(usize, f32, f32)> = list
+        .made
+        .borrow()
+        .iter()
+        .filter_map(|row| row.upgrade())
+        .filter(|row| row.is_mapped())
+        .filter_map(|row| {
+            let bounds = row.parent()?.compute_bounds(&list.view)?;
+            let (top, bottom) = (bounds.y(), bounds.y() + bounds.height());
+            (bottom > 0.0).then_some((row.position()? as usize, top, bottom))
+        })
+        .collect();
+    shown.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let (mut opens, mut held, mut in_view) = (None, None, coming.is_none());
+    for (at, top, bottom) in shown {
+        let (whole, stays) = (top >= 0.0 && bottom <= page, stays(at));
+        if !stays {
+            opens.get_or_insert(top >= 0.0);
+        }
+        // The row under a run that leaves opens its gap, which closes
+        // upward, so it is not the one to hold. A run the top edge cuts
+        // off opens none.
+        let comes_up = stays && opens.take().unwrap_or(false);
+        in_view |= coming == Some(at) && (whole || comes_up);
+        if held.is_none() && whole && !comes_up && (stays || filled == Some(at)) {
+            held = Some(at);
+        }
+    }
+    if let Some(at) = held.filter(|_| in_view) {
+        list.view
+            .scroll_to(at as u32, gtk::ListScrollFlags::NONE, None);
+    }
 }
 
 /// The motion for removing the rows at `leaving` (sorted positions in
@@ -241,6 +291,7 @@ pub(super) fn play(list: &ThreadList) {
         .target(&target)
         .build();
     let (motion, made) = (Rc::downgrade(&list.motion), Rc::downgrade(&list.made));
+    let pointed = Rc::clone(&list.pointed);
     // libadwaita skips a playing animation when the view unmaps, which
     // ends here too.
     animation.connect_done(move |done| {
@@ -252,6 +303,8 @@ pub(super) fn play(list: &ThreadList) {
         }
         motion.replace(Motion::default());
         dress_all(&motion, &made);
+        // Another row may have stopped under a pointer that rests.
+        pointed.look_again();
     });
     list.motion.borrow_mut().animation = Some(animation.clone());
     // Playing sets the first value at once, and finishes at once when the

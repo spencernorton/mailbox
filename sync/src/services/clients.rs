@@ -13,7 +13,7 @@ use std::time::Duration;
 use futures::future::Either;
 
 use mailrs_dav::{
-    Collection, CollectionState, DavApi, DavClient, DavError, Fetched, Homes, Kind, Member,
+    Collection, CollectionState, DavApi, DavClient, DavError, Fetch, Fetched, Homes, Kind, Member,
     Precondition, Synced,
 };
 use mailrs_domain::calendar;
@@ -139,6 +139,7 @@ either_client! {
         fn batch_modify(ids: &[String], add: &[String], remove: &[String]) -> Gmail<()>;
         fn delete_messages(ids: &[String]) -> Gmail<()>;
         fn send(raw: &[u8], thread_id: Option<&str>) -> Gmail<String>;
+        fn insert(raw: &[u8], label_ids: &[String], at: Option<i64>) -> Gmail<String>;
         fn save_draft(draft_id: Option<&str>, raw: &[u8], thread_id: Option<&str>) -> Gmail<SavedDraft>;
         fn send_draft(draft_id: &str) -> Gmail<String>;
         fn delete_draft(draft_id: &str) -> Gmail<()>;
@@ -158,6 +159,7 @@ either_client! {
         fn set_vacation(vacation: &Vacation) -> Gmail<()>;
         fn connections(page_token: Option<&str>, sync_token: Option<&str>) -> Gmail<ConnectionsPage>;
         fn contact_photo(url: &str) -> Gmail<Vec<u8>>;
+        fn delete_contact(resource: &str, revision: Option<&str>) -> Gmail<()>;
         fn create_contact(fields: &ContactFields) -> Gmail<Person>;
         fn update_contact(resource: &str, fields: &ContactFields) -> Gmail<Person>;
         fn calendars() -> Gmail<Vec<calendar::Calendar>>;
@@ -168,6 +170,7 @@ either_client! {
         fn import_event(event: &calendar::Event) -> Gmail<calendar::Event>;
         fn upload_to_drive(path: &std::path::Path, name: &str, mime_type: &str, sent: std::sync::Arc<std::sync::atomic::AtomicU64>) -> Gmail<calendar::Attachment>;
         fn share_file(file_id: &str, email: &str) -> Gmail<()>;
+        fn delete_file(file_id: &str) -> Gmail<()>;
         fn drive_storage() -> Gmail<mailrs_gmail::DriveStorage>;
         fn move_event(event: &calendar::Event, destination: &str, notify: calendar::Notify) -> Gmail<calendar::Event>;
         fn answer_event(calendar: &str, id: &str, me: &str, answer: Answer, note: Option<&str>) -> Gmail<calendar::Event>;
@@ -230,9 +233,13 @@ either_client! {
         fn contact_photo(id: &str, limit: usize) -> Graphed<Option<Vec<u8>>>;
         fn create_contact(body: &Value) -> Graphed<GraphContact>;
         fn contact_name(id: &str) -> Graphed<GraphContact>;
-        fn update_contact(id: &str, body: &Value) -> Graphed<GraphContact>;
+        fn contact_extras(id: &str) -> Graphed<Option<String>>;
+        fn set_contact_photo(id: &str, bytes: Vec<u8>) -> Graphed<()>;
+        fn delete_contact(id: &str, etag: Option<&str>) -> Graphed<()>;
+        fn update_contact(id: &str, body: &Value, etag: Option<&str>) -> Graphed<GraphContact>;
         fn rules() -> Graphed<Vec<MessageRule>>;
         fn create_rule(rule: &MessageRule) -> Graphed<MessageRule>;
+        fn update_rule(id: &str, rule: &MessageRule) -> Graphed<MessageRule>;
         fn delete_rule(id: &str) -> Graphed<()>;
         fn automatic_replies() -> Graphed<AutomaticReplies>;
         fn set_automatic_replies(replies: &AutomaticReplies) -> Graphed<AutomaticReplies>;
@@ -247,7 +254,9 @@ type Imapped<T> = Result<T, ImapError>;
 either_client! {
     /// An IMAP server: the client, or the in-memory server.
     AnyImap(ImapClient, FakeImap): ImapApi;
-    now {}
+    now {
+        fn reset() -> ();
+    }
     later {
         fn unread(mailbox: &str) -> Result<u32, ImapError>;
         fn quota_root(mailbox: &str) -> Imapped<Vec<mailrs_imap::QuotaUse>>;
@@ -268,7 +277,7 @@ either_client! {
         fn move_to(mailbox: &str, uids: &UidSet, to: &str) -> Imapped<Option<CopyUid>>;
         fn copy_to(mailbox: &str, uids: &UidSet, to: &str) -> Imapped<Option<CopyUid>>;
         fn expunge(mailbox: &str, uids: &UidSet) -> Imapped<()>;
-        fn append(mailbox: &str, flags: &[String], raw: &[u8]) -> Imapped<Option<AppendUid>>;
+        fn append(mailbox: &str, flags: &[String], at: Option<i64>, raw: &[u8]) -> Imapped<Option<AppendUid>>;
         fn create(mailbox: &str) -> Imapped<()>;
         fn rename(from: &str, to: &str) -> Imapped<()>;
         fn delete(mailbox: &str) -> Imapped<()>;
@@ -315,9 +324,10 @@ either_client! {
         fn state(collection: &str) -> Result<CollectionState, DavError>;
         fn sync(collection: &str, token: &str) -> Result<Synced, DavError>;
         fn members(collection: &str, kind: Kind, range: Option<(EpochMillis, EpochMillis)>) -> Result<Vec<Member>, DavError>;
-        fn fetch(collection: &str, kind: Kind, hrefs: &[String]) -> Result<Vec<Fetched>, DavError>;
+        fn fetch(collection: &str, kind: Kind, hrefs: &[String]) -> Result<Fetch, DavError>;
         fn get(href: &str) -> Result<Fetched, DavError>;
         fn put(href: &str, body: &str, kind: Kind, when: Precondition) -> Result<Option<String>, DavError>;
+        fn put_at(href: &str, body: &str, kind: Kind, when: Precondition) -> Result<(Option<String>, Option<String>), DavError>;
         fn delete(href: &str, etag: Option<&str>) -> Result<(), DavError>;
         fn find_uid(collection: &str, uid: &str) -> Result<Option<Fetched>, DavError>;
         fn auto_schedule(at: Option<&str>) -> Result<bool, DavError>;
@@ -363,7 +373,7 @@ either_client! {
         fn set_mailbox(write: &MailboxWrite) -> Jmapped<String>;
         fn download(blob_id: &str, limit: usize) -> Jmapped<Vec<u8>>;
         fn upload(bytes: Vec<u8>) -> Jmapped<String>;
-        fn import(blob_id: &str, mailbox_ids: &[String], keywords: &[&str], destroy: Option<&str>) -> Jmapped<Saved>;
+        fn import(blob_id: &str, mailbox_ids: &[String], keywords: &[&str], destroy: Option<&str>, received_at: Option<&str>) -> Jmapped<Saved>;
         fn submit(submission: &Submission) -> Jmapped<Imported>;
         fn identities() -> Jmapped<Vec<Identity>>;
         fn vacation() -> Jmapped<mailrs_jmap::VacationResponse>;

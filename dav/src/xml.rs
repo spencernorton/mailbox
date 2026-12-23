@@ -46,7 +46,7 @@ pub struct Props {
     pub can_write: bool,
     pub getctag: Option<String>,
     pub sync_token: Option<String>,
-    /// As the server wrote it, quotes and all, since If-Match sends it back.
+    /// Quoted, as `If-Match` sends it, even when the server lists it bare.
     pub etag: Option<String>,
     pub calendar_data: Option<String>,
     pub address_data: Option<String>,
@@ -179,7 +179,7 @@ fn read_props(prop: Node, props: &mut Props) {
             }
             (CS, "getctag") => props.getctag = text(p),
             (DAV, "sync-token") => props.sync_token = text(p),
-            (DAV, "getetag") => props.etag = text(p),
+            (DAV, "getetag") => props.etag = text(p).map(|e| crate::client::entity_tag(&e)),
             (CALDAV, "calendar-data") => props.calendar_data = text(p),
             (CARDDAV, "address-data") => props.address_data = text(p),
             (DAV, "current-user-principal") => props.principal = href_in(p),
@@ -327,10 +327,14 @@ pub mod body {
         )
     }
 
+    /// Each href goes as a path, the form other clients send, since a
+    /// server behind a redirect to another host (iCloud) may not match a
+    /// full URL to its own resources.
     fn multiget(element: &str, namespace: &str, data: &str, hrefs: &[String]) -> String {
+        use crate::ids::{path_of, wire_href};
         let listed: String = hrefs
             .iter()
-            .map(|h| format!("<D:href>{}</D:href>", escape(&crate::ids::wire_href(h))))
+            .map(|h| format!("<D:href>{}</D:href>", escape(&wire_href(&path_of(h)))))
             .collect();
         format!(
             r#"<?xml version="1.0" encoding="utf-8"?>

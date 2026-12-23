@@ -1,12 +1,13 @@
 # Mailbox privacy policy
 
-Last updated: 17 December 2026
+Last updated: 23 December 2026
 
 Mailbox is a mail and calendar app for Ubuntu, published by NorviTech
 (https://norvitech.com/mailbox/). It is NorviTech's build of Penguin Mail.
 It works with Microsoft accounts through Microsoft Graph, with Gmail
 accounts through Google's APIs, GNOME Online Accounts or an app password,
-and with other mail providers over IMAP, POP3, SMTP and JMAP. It runs on
+with an Exchange server a company runs itself, and with other mail
+providers over IMAP, POP3, SMTP and JMAP. It runs on
 your own computer. NorviTech runs no server for Mailbox and receives none
 of your mail, calendars, contacts or sign-in details. This policy explains
 what Mailbox accesses, where that data goes, and how it is protected.
@@ -30,8 +31,9 @@ uses, in one visit:
   Focused Inbox choices and your automatic reply, when you change them in
   Mailbox.
 - `Calendars.ReadWrite`, to read your calendars and show your events; to
-  make, change and delete events and calendars when you do so in Mailbox;
-  to answer a meeting invitation; and to let the assistant read and change
+  make, change and delete events and calendars when you do so in Mailbox,
+  with a Teams meeting where you ask for one; to answer a meeting
+  invitation; and to let the assistant read and change
   events when you ask it.
 - `Contacts.ReadWrite`, to show your contacts' names and suggest
   recipients, once you turn contacts on in Preferences, and to add or
@@ -126,8 +128,9 @@ feature, with a Grant Access button that asks Google again.
   sign-in service and its Gmail, People, Calendar and Drive APIs, or
   Gmail's IMAP and SMTP servers, for a Google account; Microsoft Graph and
   Microsoft's sign-in service for a Microsoft account; and the IMAP, POP3,
-  SMTP, JMAP, CalDAV, CardDAV and ManageSieve servers of any other account
-  you add.
+  SMTP, JMAP, CalDAV, CardDAV, ManageSieve or Exchange servers of any other
+  account you add. When you subscribe to a calendar by its link, it fetches
+  that link every few hours.
 - **Search by Meaning** is on by default. The first time Mailbox starts
   with it on, Mailbox downloads its search model, BAAI's
   bge-small-en-v1.5 (about 130 MB), once from Hugging Face
@@ -146,6 +149,11 @@ feature, with a Grant Access button that asks Google again.
   those images from wherever the sender hosted them. When you click
   Unsubscribe, Mailbox contacts the address the mailing list gave for that
   purpose.
+- When **Show Sender Logos** is on under Preferences → Appearance, Mailbox
+  looks up the logo a sender's domain publishes for itself (a BIMI record in
+  DNS, and the picture at the address it names), once for each domain and
+  only for mail that passed your own mail server's checks of the sender. The
+  request names the domain and nothing about your mail.
 - When **Automatic Company Logos** is on under Preferences → Appearance, your
   computer looks up a brand mark automatically as messages appear in the
   message list, open conversations, or contact cards, independent of the
@@ -175,11 +183,23 @@ feature, with a Grant Access button that asks Google again.
   domain's DNS records and web server, and the mail server's own name. It
   signs in to one inside your address's domain with the account's login,
   and to one outside it only after you agree.
-- Mailbox has three AI features: the assistant, translation, and help with
-  unsubscribe pages. Each is off until you choose a model for it, and each
-  sends what it reads to the model chosen for it, which may run on your own
-  computer or at Anthropic. The assistant sends the messages it reads to
-  answer your request, and only when you ask it something. Translation
+- Mailbox reads booking and order details that a sender builds into a message
+  in the schema.org format, such as a flight's times or an order's tracking
+  number, to show them in a card. It does this on your computer, without any
+  AI model.
+- Tasks and message actions stay on your computer. A message action hands the
+  message you choose to a program you added yourself, and what that program
+  does with it is up to that program.
+- Mailbox has four AI features: the assistant, translation, help with
+  unsubscribe pages, and reading bookings. Each is off until you choose a
+  model for it, and each sends what it reads to the model chosen for it,
+  which may run on your own computer or at the provider you chose. The
+  assistant sends the messages it reads to answer your request, and only
+  when you ask it something. **Read Bookings With the Assistant** is off
+  until you turn it on under Bookings and Orders in Preferences: it then
+  reads arriving messages that look like a booking and carry no details of
+  their own, at most 30 a day, and sends the sender, the subject, the date,
+  the message's text and its link addresses to that model. Translation
   sends the message you asked to translate, and only when you press
   Translate. Unsubscribe help sends a newsletter's unsubscribe page, its
   address, title, visible text and form fields, together with the address
@@ -187,18 +207,41 @@ feature, with a Grant Access button that asks Google again.
   Mailbox's own rules cannot read that page. It never sends the message
   itself. With a model running on your own computer, your mail stays on
   your computer. With the Anthropic API or Claude Code, it goes to
-  Anthropic, under Anthropic's terms. Mailbox does not use your data to
-  train or improve any AI model.
+  Anthropic, under Anthropic's terms. The other connections on the AI page
+  send it to the provider behind each one, under that provider's own terms:
+  - Grok, through your Grok login, sends it to xAI.
+  - GitHub Copilot, through your GitHub login, sends it to GitHub and the
+    company whose model you use there.
+  - OpenCode sends it to the provider of the model you pick in it.
+  - API Key sends it to the provider you pick on the AI page: OpenAI, xAI,
+    Google Gemini, Mistral, OpenRouter, Groq, DeepSeek, Together, Fireworks
+    or Cerebras. OpenRouter passes it on to the company whose model you
+    choose. Mailbox keeps each provider's key in your desktop's keyring and
+    sends it only to that provider. It can also read the key from the
+    provider's usual environment variable, such as `OPENAI_API_KEY`.
+
+  Grok, Copilot and OpenCode run on your computer as the programs you
+  installed, signed in as you. Mailbox starts each one for a single answer
+  with only its own mail tools turned on: no shell, no file access, no web
+  fetch, and none of your other servers, plugins or hooks. Copilot and
+  OpenCode keep their own record of each conversation in their own folders
+  on your computer, which Mailbox does not read, change or delete. Mailbox
+  does not use your data to train or improve any AI model.
+- **Let Other AI Apps Use Mailbox**, on the AI page, is off until you turn it
+  on. Programs you run on this computer can then read, search, send, move and
+  delete your mail and change your calendar, contacts and tasks through
+  Mailbox, and nothing asks you first. What such a program sends on is up to
+  that program.
 - The assistant can search the web and read web pages. This is on for
   Claude and can be turned off under Web Search on the AI page. Each search
   sends its words to the search engine in use: Anthropic, when the
-  assistant runs on Claude; Brave, when you chose Brave Search for a local
-  model; the SearXNG server you named; or Keenable, when you chose Keenable
-  for a local model. The words of a search come from your request and can
-  include what the assistant read in your mail. The assistant asks you
-  before it reads a page and shows the whole address. When you allow it,
-  the site that serves the page sees a request from your computer, with
-  everything in the address.
+  assistant runs on Claude; Brave, when you chose Brave Search for a model
+  other than Claude; the SearXNG server you named; or Keenable, when you
+  chose Keenable for a model other than Claude. The words of a search come
+  from your request and can include what the assistant read in your mail.
+  The assistant asks you before it reads a page and shows the whole address.
+  When you allow it, the site that serves the page sees a request from your
+  computer, with everything in the address.
 - On the AI page you can add MCP servers: programs on your computer or
   services on the web that give the assistant more tools. Mailbox adds none
   by itself. A server you add receives what the assistant sends it in each
@@ -215,9 +258,11 @@ feature, with a Grant Access button that asks Google again.
 
 - **In transit.** Every connection to Google or Microsoft uses HTTPS with
   TLS. Sign-in uses OAuth 2.0 with PKCE through your web browser, so
-  Mailbox never sees your Google or Microsoft password.
+  Mailbox never sees your Google or Microsoft password. When another mail
+  server shows a certificate your computer does not trust, Mailbox stops and
+  shows it to you; it goes on only if you accept that one certificate.
 - **Sign-in tokens.** Google's and Microsoft's refresh tokens, the key of
-  your own Google project, an IMAP account's password, any assistant API
+  your own Google project, an IMAP or Exchange account's password, any AI
   keys, and the tokens of MCP servers you add are stored in your desktop's
   keyring (GNOME Keyring or another Secret Service). Short-lived access
   tokens are kept in memory only and never written to disk.

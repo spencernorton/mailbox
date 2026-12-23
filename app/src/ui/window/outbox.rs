@@ -12,17 +12,16 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
-use mailrs_sync::{Mailbox, Posted, outbox_id};
+use mailrs_sync::{Posted, outbox_id};
 
 use super::MainWindow;
-use crate::compose::Draft;
 use crate::ui::conversation::ConversationView;
+use mailrs_client::compose::Draft;
+use mailrs_domain::Target;
 use mailrs_domain::translate::gettext;
 
 /// What one of the Outbox's actions runs.
 struct OutboxAction(fn(&Rc<MainWindow>, &Rc<ConversationView>));
-
-const NAMES: [&str; 3] = ["outbox-send", "outbox-edit", "outbox-delete"];
 
 impl MainWindow {
     /// Adds the Outbox's actions to `group`, acting on what `view`
@@ -40,8 +39,8 @@ impl MainWindow {
             OutboxAction(MainWindow::edit_queued),
             OutboxAction(MainWindow::drop_queued),
         ];
-        let on = view.detached() && self.mailbox_of(view) == Mailbox::Outbox;
-        for (name, OutboxAction(run)) in NAMES.into_iter().zip(each) {
+        let on = view.detached() && super::gates::outbox(&self.mailbox_of(view));
+        for (name, OutboxAction(run)) in super::gates::OUTBOX.into_iter().zip(each) {
             let action = gio::SimpleAction::new(name, None);
             action.set_enabled(on);
             let (win, target) = (Rc::downgrade(self), Rc::downgrade(view));
@@ -54,19 +53,6 @@ impl MainWindow {
         }
     }
 
-    /// Turns the Outbox's own actions on while it is the mailbox on screen.
-    pub(super) fn follow_outbox(self: &Rc<Self>) {
-        let showing = self.shown() == Mailbox::Outbox;
-        for name in NAMES {
-            if let Some(action) = self.actions.lookup_action(name) {
-                action
-                    .downcast_ref::<gio::SimpleAction>()
-                    .expect("the outbox actions are simple actions")
-                    .set_enabled(showing);
-            }
-        }
-    }
-
     /// The waiting messages an action on `view` reaches.
     fn queued_in(&self, view: &ConversationView) -> Vec<i64> {
         self.reach(view)
@@ -76,12 +62,23 @@ impl MainWindow {
             .collect()
     }
 
-    /// Puts away what `view` showed once it has left the queue. A window
-    /// of its own has nothing else to show, so it closes.
-    pub(super) fn left_queue(&self, view: &ConversationView) {
+    /// The conversation `view` shows, to hand to [`Self::left_queue`]
+    /// before an await.
+    pub(super) fn shown_in(view: &ConversationView) -> Option<Target> {
+        view.read(|open| open.target())
+    }
+
+    /// Puts away what `view` showed (`was`, noted before the wait) once it
+    /// has left the queue. A window of its own has nothing else to show,
+    /// so it closes. The main view is left alone when the person has
+    /// opened something else since.
+    pub(super) fn left_queue(&self, view: &ConversationView, was: &Option<Target>) {
         match view.detached() {
             true => view.close_detached(),
-            false => self.conversation.leave(),
+            false if was.as_ref().is_none_or(|t| self.conversation.is_showing(t)) => {
+                self.conversation.leave()
+            }
+            false => {}
         }
     }
 
@@ -92,6 +89,7 @@ impl MainWindow {
             return;
         }
         let (this, view) = (Rc::clone(self), Rc::clone(view));
+        let was = Self::shown_in(&view);
         glib::spawn_future_local(async move {
             for id in waiting {
                 // Read before it goes, since a sent message leaves the
@@ -108,20 +106,23 @@ impl MainWindow {
                         Ok(Some(message)) => this.sent(
                             gettext("Message sent"),
                             message.account_id,
-                            crate::contacts::queued_recipients(&message),
+                            mailrs_client::contacts::queued_recipients(&message),
                         ),
                         _ => this.toast(&gettext("Message sent")),
                     },
                     Ok(Posted::Waiting(_)) => {
                         this.toast(&gettext("Still not sent. It stays in the Outbox."))
                     }
+                    Ok(Posted::Unsure(_, said)) => this.toast(&said),
+                    // Another try sent it first.
+                    Ok(Posted::Gone) => this.toast(&gettext("That message is no longer waiting.")),
                     Ok(Posted::Refused(problem)) => {
                         this.failed(&gettext("Not sent: {reason}"), &problem)
                     }
                     Err(err) => this.failed(&gettext("Not sent: {reason}"), &err),
                 }
             }
-            this.left_queue(&view);
+            this.left_queue(&view, &was);
             this.scheduled_changed();
         });
     }
@@ -133,12 +134,20 @@ impl MainWindow {
             return;
         };
         let (this, view) = (Rc::clone(self), Rc::clone(view));
+        let was = Self::shown_in(&view);
         glib::spawn_future_local(async move {
             let outbox = this.core.outbox();
             let found = this.core.call(async move { outbox.find(id).await }).await;
             let Ok(Some(message)) = found else {
                 return this.toast(&gettext("That message is no longer waiting."));
             };
+            // An encrypted message is stored without its text, which stays
+            // out of the file in the clear, so it cannot be opened again.
+            if message.composer.is_empty() {
+                return this.toast(&gettext(
+                    "This message is encrypted, so it can be sent or deleted, but not edited.",
+                ));
+            }
             let Ok(draft) = serde_json::from_str::<Draft>(&message.composer) else {
                 return this.toast(&gettext(
                     "Penguin Mail cannot reopen this message. Send it as it is.",
@@ -147,12 +156,12 @@ impl MainWindow {
             let outbox = this.core.outbox();
             if let Err(err) = this
                 .core
-                .call(async move { outbox.drop_one(id).await })
+                .call(async move { outbox.take_for_edit(id).await })
                 .await
             {
                 return this.failed(&gettext("Could not open it: {reason}"), &err);
             }
-            this.left_queue(&view);
+            this.left_queue(&view, &was);
             this.scheduled_changed();
             this.open_unsent(draft);
         });
@@ -165,6 +174,7 @@ impl MainWindow {
             return;
         }
         let (this, view) = (Rc::clone(self), Rc::clone(view));
+        let was = Self::shown_in(&view);
         glib::spawn_future_local(async move {
             let count = waiting.len();
             for id in waiting {
@@ -179,7 +189,7 @@ impl MainWindow {
                     return this.failed(&gettext("Could not delete: {reason}"), &err);
                 }
             }
-            this.left_queue(&view);
+            this.left_queue(&view, &was);
             this.scheduled_changed();
             this.toast(&if count == 1 {
                 gettext("Deleted. It will not be sent.")

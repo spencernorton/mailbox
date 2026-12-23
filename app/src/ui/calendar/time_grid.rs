@@ -20,9 +20,9 @@ use mailrs_domain::{AccountId, EpochMillis};
 
 use super::block::{self, EventBlock, EventKey};
 use super::drag::{self, Grab, Handle};
-use super::layout;
 use super::motion::{self, Motion};
 use super::range::{Range, ViewKind};
+use mailrs_client::calendar_layout as layout;
 
 /// A drag of a card, or across empty time, in progress: the card being
 /// dragged (`None` for empty time), where the pointer or the settle
@@ -274,7 +274,7 @@ fn hour_label_clear_of_now(hour: u32, now_y: Option<f32>) -> bool {
 /// "10:17" or "10:17 AM" for `now` in `zone`, in the active clock format.
 fn now_text<Z: TimeZone>(now: EpochMillis, zone: &Z) -> Option<String> {
     let dt = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now)?.with_timezone(zone);
-    Some(crate::clock_format::time_text(dt.time()))
+    Some(mailrs_client::clock_format::time_text(dt.time()))
 }
 
 /// How far to scroll the grid to open at `hour`: one pixel past the
@@ -442,10 +442,10 @@ fn shade(text: &gtk::gdk::RGBA) -> gtk::gdk::RGBA {
 }
 
 /// "09:00" or "9:00 AM" at `hour`, in the clock
-/// [`crate::clock_format::current`] names.
+/// [`mailrs_client::clock_format::current`] names.
 fn hour_text(hour: u32) -> String {
     chrono::NaiveTime::from_hms_opt(hour, 0, 0)
-        .map(crate::clock_format::time_text)
+        .map(mailrs_client::clock_format::time_text)
         .unwrap_or_default()
 }
 
@@ -687,8 +687,13 @@ mod imp {
                     && reach > bottom
                 {
                     let room = (reach - top) as f32 * HOUR - CARD_INSET;
-                    let (_, wanted, _, _) =
-                        child.measure(gtk::Orientation::Vertical, w.round().max(0.0) as i32);
+                    // At the width allocate_at will give it, which is never
+                    // under its own minimum.
+                    let least = child.measure(gtk::Orientation::Horizontal, -1).0;
+                    let (_, wanted, _, _) = child.measure(
+                        gtk::Orientation::Vertical,
+                        (w.round().max(0.0) as i32).max(least),
+                    );
                     h = h.max((wanted as f32).min(room));
                 }
                 self.motion.allocate(child, (x, y, w, h), baseline);
@@ -873,8 +878,8 @@ mod imp {
                 .date_naive();
             let column = days.iter().position(|&d| d == day)?;
             let midnight = day.and_hms_opt(0, 0, 0)?;
-            let top = super::layout::wall_offset(start, midnight, &chrono::Local);
-            let bottom = super::layout::wall_offset(end, midnight, &chrono::Local);
+            let top = mailrs_client::calendar_layout::wall_offset(start, midnight, &chrono::Local);
+            let bottom = mailrs_client::calendar_layout::wall_offset(end, midnight, &chrono::Local);
             Some((column, top, bottom))
         }
     }
@@ -1085,8 +1090,12 @@ fn placement_pixels(placement: imp::Placement, width: f32, gutter: f32) -> (f32,
 }
 
 fn allocate_at(child: &gtk::Widget, x: f32, y: f32, w: f32, h: f32, baseline: i32) {
+    // A lane narrower than the card's own padding overlaps its neighbour
+    // by the difference, rather than asking GTK to measure below the
+    // minimum, which it warns about on every pass.
+    let least = child.measure(gtk::Orientation::Horizontal, -1).0;
     child.allocate(
-        w.round().max(0.0) as i32,
+        (w.round().max(0.0) as i32).max(least),
         h.round().max(0.0) as i32,
         baseline,
         Some(gsk::Transform::new().translate(&graphene::Point::new(x, y))),
@@ -1486,9 +1495,8 @@ impl TimeGrid {
                 let named_day = (days.len() > 1).then_some(day);
                 let on_edit = edit_closure(self, o.clone());
                 let on_menu = menu_closure(self, o.clone());
-                let event_block = EventBlock::new(
-                    o, colour, name, compact, named_day, zone, on_edit, on_menu,
-                );
+                let event_block =
+                    EventBlock::new(o, colour, name, compact, named_day, zone, on_edit, on_menu);
                 let next = starts
                     .iter()
                     .filter(|&&(lane, start)| lane == p.lane && start > top)
@@ -1836,8 +1844,9 @@ impl TimeGrid {
         let (x, y) = (f64::from(point.x()), f64::from(point.y()));
         let top = self.imp().scroll_top.get();
         let shown = top..top + self.imp().view_height.get();
-        let inside =
-            x >= f64::from(self.gutter_width()) && x < f64::from(self.width()) && shown.contains(&y);
+        let inside = x >= f64::from(self.gutter_width())
+            && x < f64::from(self.width())
+            && shown.contains(&y);
         inside.then(|| self.time_at(self.column_at(x), y))
     }
 
@@ -2449,7 +2458,11 @@ impl TimeGrid {
             drag::GridKey::Start(steps) => drag::stretch_start(span.0, span.1, steps),
             drag::GridKey::End(steps) => drag::stretch(span.0, span.1, steps),
             drag::GridKey::Days(steps) => {
-                let zone: Tz = o.event.zone.parse().unwrap_or_else(|_| super::draft::local_zone());
+                let zone: Tz = o
+                    .event
+                    .zone
+                    .parse()
+                    .unwrap_or_else(|_| super::draft::local_zone());
                 drag::nudge_days(span.0, span.1, steps, zone)
             }
         };
@@ -3069,7 +3082,11 @@ impl AllDayStrip {
                 let days = self.column_at(x) as i64 - press_column as i64;
                 // A timed entry that covers whole days sits here too, and
                 // moves as a timed one in its own zone.
-                let zone: Tz = o.event.zone.parse().unwrap_or_else(|_| super::draft::local_zone());
+                let zone: Tz = o
+                    .event
+                    .zone
+                    .parse()
+                    .unwrap_or_else(|_| super::draft::local_zone());
                 let landing =
                     drag::strip_landing(o.start, o.end, o.event.all_day, edge, days, zone);
                 let columns = strip_columns(
@@ -3157,7 +3174,7 @@ impl AllDayStrip {
             for &day in days {
                 let name = fill(
                     &gettext("New all-day event on {date}"),
-                    &[("date", &super::words::full_date_words(day))],
+                    &[("date", &mailrs_client::calendar_words::full_date_words(day))],
                 );
                 let button = gtk::Button::builder()
                     .css_classes(["flat", "all-day-slot"])
@@ -3876,6 +3893,7 @@ mod tests {
     #[test]
     fn an_hour_label_reads_the_clock() {
         mailrs_domain::translate::set_date_locale("en_US");
+        mailrs_client::locale_time::set_prefers_12_hour_for_test(false);
         assert_eq!(hour_text(9), "09:00");
     }
 

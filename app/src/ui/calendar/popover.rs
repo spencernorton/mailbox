@@ -17,7 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gtk::{gdk, glib, pango};
+use gtk::{gdk, gio, glib, pango};
 use mailrs_domain::AccountId;
 use mailrs_domain::calendar::{Event, Guest, Occurrence};
 use mailrs_domain::invitation::Answer;
@@ -29,7 +29,8 @@ use super::draft;
 use super::kinds;
 use super::shown::{self, Refocus};
 use super::tint;
-use super::words;
+use crate::ui::safe_popover::{PopoverResult, safe_popup};
+use mailrs_client::calendar_words as words;
 
 /// Guests past this many collapse behind "Show all", so a meeting of
 /// forty does not fill the popover.
@@ -551,13 +552,15 @@ impl EventPopover {
         let weak = Rc::downgrade(&this);
         this.place_row.connect_clicked(move |button| {
             let Some(this) = weak.upgrade() else { return };
-            crate::ui::open_https(&this.place_url.borrow(), button);
+            open(&this.place_url.borrow(), button, this.closer());
         });
         // A link in the notes opens the same way the place and Join
         // rows do, not through GTK's own URI opener, which would skip
         // the `https:` check every other link in the popover keeps to.
-        this.notes_label.connect_activate_link(|label, link| {
-            crate::ui::open_https(link, label);
+        let closer = this.closer_handle();
+        this.notes_label.connect_activate_link(move |label, link| {
+            let closer = closer.clone();
+            open(link, label, move || closer.close());
             glib::Propagation::Stop
         });
         let weak = Rc::downgrade(&this);
@@ -588,7 +591,7 @@ impl EventPopover {
         this.join.connect_clicked(move |button| {
             let Some(this) = weak.upgrade() else { return };
             if let Some(link) = this.conference_url.borrow().as_deref() {
-                crate::ui::open_https(link, button);
+                open(link, button, this.closer());
             }
         });
         for (answer, button) in &this.answer_buttons {
@@ -627,10 +630,7 @@ impl EventPopover {
         let weak = Rc::downgrade(&this);
         this.more_button.connect_clicked(move |_| {
             let Some(this) = weak.upgrade() else { return };
-            let anchor = this
-                .anchor
-                .upgrade()
-                .unwrap_or_else(|| this.parent.clone());
+            let anchor = this.anchor.upgrade().unwrap_or_else(|| this.parent.clone());
             this.popover.popdown();
             let f = this.on_more.borrow_mut().take();
             if let Some(f) = f {
@@ -813,7 +813,13 @@ impl EventPopover {
         self.status_label.set_visible(status.is_some());
         self.status_label
             .set_label(status.as_deref().unwrap_or_default());
-        let kind = kinds::popover_words(&event.kind);
+        let kind = if event.calendar == mailrs_sync::calendar_copy::birthdays::ID {
+            Some(gettext(
+                "Birthday from your contacts. Edit the contact to change it.",
+            ))
+        } else {
+            kinds::popover_words(&event.kind)
+        };
         self.kind_label.set_visible(kind.is_some());
         self.kind_label
             .set_label(kind.as_deref().unwrap_or_default());
@@ -861,7 +867,7 @@ impl EventPopover {
         let people = words::people_words(organizer.as_deref(), &event.guests);
         self.people_row.set_visible(!people.is_empty());
         self.people_label.set_label(&people);
-        let join = crate::meeting::join(event);
+        let join = mailrs_client::meeting::join(event);
         self.join.set_visible(join.is_some());
         if let Some(join) = &join {
             self.join.set_label(&words::join_words(join));
@@ -928,7 +934,10 @@ impl EventPopover {
             );
             self.popover.set_pointing_to(Some(&rect));
         }
-        self.popover.popup();
+        if safe_popup(&self.popover) == PopoverResult::NoMonitors {
+            self.give_tooltip_back();
+            return;
+        }
         // A guest opens the popover to answer, so the focus starts on the
         // current answer; anyone else starts on the first row they can
         // press.
@@ -1009,10 +1018,26 @@ impl EventPopover {
                 .build();
             crate::ui::name(&button, &attachments::open_words(file));
             let opened = file.clone();
-            button.connect_clicked(move |button| attachments::open(&opened, button));
+            let closer = self.closer_handle();
+            button.connect_clicked(move |button| {
+                let closer = closer.clone();
+                attachments::open(&opened, button, move || closer.close());
+            });
             self.files_box.append(&button);
         }
         self.files_box.set_visible(!files.is_empty());
+    }
+
+    fn closer_handle(&self) -> Closer {
+        Closer {
+            popover: self.popover.downgrade(),
+            note: self.note.downgrade(),
+        }
+    }
+
+    fn closer(&self) -> impl FnOnce() + 'static {
+        let closer = self.closer_handle();
+        move || closer.close()
     }
 
     /// Closes the popover, such as when the view's range changes under
@@ -1032,6 +1057,46 @@ impl EventPopover {
         }
         self.mail_row.set_visible(open.is_some());
         self.on_mail.replace(open);
+    }
+}
+
+/// Opens `link` in the browser, only when it is `https:`: a calendar
+/// event's link is whatever the organizer typed, and a `file:` or
+/// custom scheme must not open from a click on a meeting. `opened` runs
+/// once the desktop has taken the link.
+fn open(link: &str, from: &impl IsA<gtk::Widget>, opened: impl FnOnce() + 'static) {
+    if !link.starts_with("https://") {
+        return;
+    }
+    let window = from.as_ref().root().and_downcast::<gtk::Window>();
+    gtk::UriLauncher::new(link).launch(window.as_ref(), gio::Cancellable::NONE, move |done| {
+        if done.is_ok() {
+            opened();
+        }
+    });
+}
+
+/// Closes the event popover after one of its links left for the browser
+/// or the meeting app. The popover has no autohide, so it stayed over
+/// the calendar once the other app took the screen. A note typed for the
+/// answer keeps it open, so the words are not lost.
+#[derive(Clone)]
+struct Closer {
+    popover: glib::WeakRef<gtk::Popover>,
+    note: glib::WeakRef<gtk::Entry>,
+}
+
+impl Closer {
+    fn close(&self) {
+        let typed = self
+            .note
+            .upgrade()
+            .is_some_and(|n| !n.text().trim().is_empty());
+        if let Some(popover) = self.popover.upgrade()
+            && !typed
+        {
+            popover.popdown();
+        }
     }
 }
 
@@ -1094,6 +1159,7 @@ pub(crate) mod checks {
         an_answer_nobody_will_hear_says_so();
         the_join_button_finds_a_call_in_the_place();
         more_button_and_status_reflect_the_event();
+        a_link_closes_the_popover_unless_a_note_is_typed();
     }
 
     /// The More options button tracks whether a menu callback was wired,
@@ -1169,12 +1235,54 @@ pub(crate) mod checks {
             None,
         );
         assert!(popover.join.is_visible());
-        assert_eq!(popover.join.label().as_deref(), Some("Join with Zoom"));
+        assert_eq!(popover.join.label().as_deref(), Some("Join Zoom"));
         assert_eq!(
             popover.conference_url.borrow().as_deref(),
             Some("https://zoom.us/j/5550100200")
         );
         popover.popover.popdown();
+        window.destroy();
+    }
+
+    /// A link that left for the browser closes the popover, except when
+    /// a note for the answer is typed, which would be lost.
+    fn a_link_closes_the_popover_unless_a_note_is_typed() {
+        let window = gtk::Window::new();
+        let parent = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let anchor = gtk::Button::new();
+        parent.append(&anchor);
+        window.set_child(Some(&parent));
+        window.present();
+        let popover = EventPopover::new(&parent, &parent);
+        let o = Occurrence {
+            account_id: 1,
+            event: Arc::new(Event::default()),
+            start: 0,
+            end: 3_600_000,
+        };
+        let show = || {
+            popover.show(
+                anchor.upcast_ref(),
+                &o,
+                &Calendar::default(),
+                true,
+                |_, _| {},
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        show();
+        assert!(popover.popover.is_visible());
+        popover.closer()();
+        assert!(!popover.popover.is_visible(), "the link closes the popover");
+
+        show();
+        popover.note.set_text("Running late");
+        popover.closer()();
+        assert!(popover.popover.is_visible(), "a typed note keeps it open");
+        popover.hide();
         window.destroy();
     }
 
@@ -1367,6 +1475,9 @@ pub(crate) mod checks {
         let anchor = gtk::Button::new();
         parent.append(&anchor);
         window.set_child(Some(&parent));
+        // GDK win32 faults on a popup in a window never realized, and
+        // the popover only ever opens from a click in a shown one.
+        window.present();
         let popover = EventPopover::new(&parent, &parent);
         let event = Event {
             title: "Client workshop".to_string(),
@@ -1413,6 +1524,8 @@ pub(crate) mod checks {
         let anchor = gtk::Button::new();
         parent.append(&anchor);
         window.set_child(Some(&parent));
+        // See show_more_keeps_the_popover_short_enough_to_place.
+        window.present();
         let popover = EventPopover::new(&parent, &parent);
         let event = Event {
             title: "Client workshop".to_string(),
@@ -1470,6 +1583,8 @@ pub(crate) mod checks {
         let anchor = gtk::Button::new();
         parent.append(&anchor);
         window.set_child(Some(&parent));
+        // See show_more_keeps_the_popover_short_enough_to_place.
+        window.present();
         let popover = EventPopover::new(&parent, &parent);
         let guests = (0..7)
             .map(|n| super::tests::guest(&format!("{n}@example.com")))

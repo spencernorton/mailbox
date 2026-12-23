@@ -84,6 +84,7 @@ pub fn present(
                 .map_or(0, |i| i as u32 + 1),
         )
         .build();
+    crate::ui::combo_value::widen_value(&scope);
     let folder_names = folder_names(&folders, mailbox.folder.as_deref());
     let none = gettext("None");
     let folder_refs: Vec<&str> = std::iter::once(none.as_str())
@@ -119,6 +120,7 @@ pub fn present(
         ]))
         .selected(if mailbox.match_all { 0 } else { 1 })
         .build();
+    crate::ui::combo_value::widen_value(&matching);
     let unread = adw::ComboRow::builder()
         .title(gettext("Unread count"))
         .model(&gtk::StringList::new(&[
@@ -132,6 +134,7 @@ pub fn present(
             UnreadCount::Server => 2,
         })
         .build();
+    crate::ui::combo_value::widen_value(&unread);
     let explain = |row: &adw::ComboRow| {
         row.set_subtitle(&match row.selected() {
             1 => gettext("Counts downloaded unread messages. Older mail may be missing."),
@@ -381,11 +384,13 @@ pub fn present(
         .content_height(660)
         .child(&toolbar)
         .build();
-    let closer = dialog.clone();
+    let closer = dialog.downgrade();
     cancel.connect_clicked(move |_| {
-        closer.close();
+        if let Some(closer) = closer.upgrade() {
+            closer.close();
+        }
     });
-    let closer = dialog.clone();
+    let closer = dialog.downgrade();
     save.connect_clicked(move |_| {
         let result = SmartMailbox {
             folder: (folder_row.selected() > 0)
@@ -424,7 +429,9 @@ pub fn present(
             toasts.add_toast(crate::ui::toast(&gettext("Add a condition with a value")));
             return;
         }
-        closer.close();
+        if let Some(closer) = closer.upgrade() {
+            closer.close();
+        }
         on_save(result);
     });
     dialog.present(Some(parent));
@@ -480,7 +487,7 @@ mod tests {
     use mailrs_domain::{AccountState, Provider};
 
     use super::*;
-    use crate::plugins::without_hidden;
+    use mailrs_client::plugins::without_hidden;
 
     /// A hidden folder stays a choice for a folder condition, whose search
     /// still reaches it, but is no folder in every account, which a smart
@@ -488,6 +495,7 @@ mod tests {
     #[test]
     fn a_hidden_folder_is_offered_to_a_condition_but_not_as_every_accounts_folder() {
         let account = Account {
+            mail_off: false,
             id: 1,
             email: "ana@example.com".into(),
             state: AccountState::Ok,

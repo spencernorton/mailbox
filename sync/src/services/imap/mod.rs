@@ -23,6 +23,7 @@ mod writes;
 pub use api::{ImapApi, Submit};
 pub use gmail::GmailImap;
 pub use mailboxes::FolderSubscription;
+use outgoing::landing_flags;
 pub(crate) use outgoing::{envelope_of, submit_over, without_bcc};
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -38,9 +39,9 @@ use mailrs_mime::Parts;
 use tokio::time::Instant;
 
 use super::{
-    Backfill, Changes, Found, IdentityService, KeywordsPage, MailBackend, MailCapabilities,
-    RawMessage, Relocated, RemoteRef, SearchQuery, SendAsAddress, Storage, SyncState, Unapplied,
-    Want,
+    Backfill, Changes, Found, IdentityService, KeywordsPage, Landing, MailBackend,
+    MailCapabilities, RawMessage, Relocated, RemoteRef, SearchQuery, SendAsAddress, Storage,
+    SyncState, Unapplied, Want,
 };
 use crate::api::{DraftRef, SavedDraft};
 use crate::{BackendError, MailOp};
@@ -98,6 +99,10 @@ struct Known {
     /// is selected. Bounded by how many mailboxes the account has, not by
     /// their size.
     keywords: HashMap<String, &'static [&'static str]>,
+    /// How many messages each mailbox held when it was last selected, so
+    /// a search over a long UID span can tell a sparse mailbox from a big
+    /// one. Bounded like `keywords`.
+    exists: HashMap<String, u32>,
     /// Messages whose text the client's guard refused this session, the
     /// latest [`UNREADABLE_KEPT`], so opening one again does not ask for
     /// the part and lose the connection each time.
@@ -106,6 +111,9 @@ struct Known {
     /// always keeps in step. Bounded by how many mailboxes a person opens,
     /// not by their size; a restart rebuilds it from the sync state.
     followed: BTreeSet<String>,
+    /// Followed mailboxes the server refused to open at the last look, so
+    /// the log names each once.
+    refused: BTreeSet<String>,
     /// Foreground loads started this run. A saved feed cursor follows a
     /// mailbox without proving its headers reached the store, so restoring
     /// that cursor never adds it here. Failed tentative loads are removed.
@@ -289,6 +297,9 @@ impl<I: ImapApi, S: Submit> Imap<I, S> {
     /// server store there. Every mailbox can differ, so a look or a write
     /// in one never decides for another.
     fn note_keywords(&self, mailbox: &str, selected: &Selected) {
+        self.known()
+            .exists
+            .insert(mailbox.to_string(), selected.exists);
         self.known().keywords.insert(
             mailbox.to_string(),
             keywords::stored_keywords(&selected.permanent_flags),
@@ -333,8 +344,10 @@ impl From<ImapError> for BackendError {
             ImapError::Auth { .. } | ImapError::ImapDisabled { .. } => BackendError::NeedsReauth,
             ImapError::TooManyConnections { .. } => BackendError::RateLimited(None),
             ImapError::BandwidthLimit { .. } => BackendError::DownloadLimit,
+            ImapError::Certificate(issue) => BackendError::Certificate(issue),
             ImapError::NoMailbox(_) => BackendError::NotFound,
             ImapError::Unsupported(_) => BackendError::Unsupported,
+            ImapError::Unconfirmed(detail) => BackendError::Unconfirmed(detail),
             other @ (ImapError::Tls { .. }
             | ImapError::Protocol(_)
             | ImapError::Refused(_)
@@ -377,6 +390,13 @@ impl<I: ImapApi, S: Submit> MailBackend for Imap<I, S> {
     /// waits on it.
     fn person_waiting(&self) -> bool {
         false
+    }
+
+    /// No quota to spare: a page costs one search, one fetch and one
+    /// write, so the pause only keeps the loop from starving the store's
+    /// other readers.
+    fn backfill_pause(&self) -> Option<Duration> {
+        Some(Duration::from_millis(10))
     }
 
     async fn stand_by(&self, wait: Duration) {
@@ -458,7 +478,7 @@ impl<I: ImapApi, S: Submit> MailBackend for Imap<I, S> {
         self.remove_mailbox(id).await
     }
 
-    /// IMAP keeps no colour for a mailbox.
+    /// IMAP keeps no colour for a mailbox; this computer does.
     async fn set_mailbox_color(
         &self,
         _id: &str,
@@ -501,6 +521,10 @@ impl<I: ImapApi, S: Submit> MailBackend for Imap<I, S> {
     fn check_now(&self) {
         let mut known = self.known();
         known.full_check_requested = known.full_check_requested.wrapping_add(1);
+    }
+
+    fn reset_connections(&self) {
+        self.api.reset();
     }
 
     fn poll_interval(&self) -> Option<Duration> {
@@ -620,6 +644,25 @@ impl<I: ImapApi, S: Submit> MailBackend for Imap<I, S> {
     /// would have filed it.
     async fn append(&self, raw: &[u8], mailbox: &str) -> Result<String, BackendError> {
         self.file(raw, mailbox, &["\\Seen".to_string()]).await
+    }
+
+    fn lands_copies(&self) -> bool {
+        true
+    }
+
+    /// An APPEND with the message's marks and its arrival hour, which is
+    /// what a move from another account asks a server to take. Several
+    /// mailboxes get one copy each, as a message filed in more than one
+    /// folder is; the answer names the first copy, which is all a single
+    /// landing ever needs.
+    async fn land_copy(&self, raw: &[u8], at: &Landing<'_>) -> Result<String, BackendError> {
+        let flags = landing_flags(at.keywords);
+        let mut landed: Option<String> = None;
+        for mailbox in at.mailboxes {
+            let name = self.file_at(raw, mailbox, &flags, at.at).await?;
+            landed.get_or_insert(name);
+        }
+        landed.ok_or(BackendError::Unsupported)
     }
 
     async fn fetch_structure(&self, id: &str) -> Result<Parts, BackendError> {

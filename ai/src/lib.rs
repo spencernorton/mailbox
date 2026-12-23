@@ -9,8 +9,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+mod api;
 pub mod bridge;
 mod detect;
+pub mod guard;
 mod history;
 pub mod mcp;
 mod providers;
@@ -18,7 +20,11 @@ mod sse;
 #[cfg(test)]
 mod tests;
 
-pub use detect::{Detected, detect};
+pub use api::ApiProvider;
+pub use detect::{Detected, detect, find_program};
+mod file;
+pub use file::ToolFile;
+pub use providers::CliTool;
 
 /// A boxed future, so [`ToolHost`] stays object-safe.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
@@ -35,6 +41,7 @@ pub struct ToolSpec {
 /// What a tool call produced.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToolOutcome {
+    File(ToolFile),
     Ok(serde_json::Value),
     /// Shown to the model as a failed tool result.
     Err(String),
@@ -75,7 +82,7 @@ impl ToolHost for NoTools {
 pub const DEFAULT_ROUNDS: usize = 25;
 
 /// Where the model runs. Chosen in Preferences.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum ProviderConfig {
     /// Any server speaking OpenAI's chat completions API: LM Studio, Ollama,
@@ -92,6 +99,59 @@ pub enum ProviderConfig {
         command: PathBuf,
         model: Option<String>,
     },
+    /// The user's login on another coding-agent CLI.
+    Cli {
+        tool: CliTool,
+        command: PathBuf,
+        model: Option<String>,
+    },
+    /// A hosted API with the user's key, under "API Key".
+    Api {
+        provider: ApiProvider,
+        api_key: String,
+        model: String,
+    },
+}
+
+/// Leaves the keys out, so a config can go in a log line or a failed check.
+impl std::fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProviderConfig::OpenAiCompatible {
+                base_url, model, ..
+            } => f
+                .debug_struct("OpenAiCompatible")
+                .field("base_url", base_url)
+                .field("model", model)
+                .finish_non_exhaustive(),
+            ProviderConfig::Anthropic { model, .. } => f
+                .debug_struct("Anthropic")
+                .field("model", model)
+                .finish_non_exhaustive(),
+            ProviderConfig::ClaudeCode { command, model } => f
+                .debug_struct("ClaudeCode")
+                .field("command", command)
+                .field("model", model)
+                .finish(),
+            ProviderConfig::Cli {
+                tool,
+                command,
+                model,
+            } => f
+                .debug_struct("Cli")
+                .field("tool", tool)
+                .field("command", command)
+                .field("model", model)
+                .finish(),
+            ProviderConfig::Api {
+                provider, model, ..
+            } => f
+                .debug_struct("Api")
+                .field("provider", provider)
+                .field("model", model)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// Progress of one turn, streamed to the UI.
@@ -174,7 +234,7 @@ impl Conversation {
     }
 
     /// Changes the next turn's reasoning preference without clearing history.
-    /// Claude Code follows its own settings; other providers may only reduce it.
+    /// Claude Code follows its own settings when on; other providers may only reduce it.
     pub fn set_thinking(&mut self, on: bool) {
         self.thinking = on;
         self.inner.set_thinking(on);
@@ -214,7 +274,8 @@ impl Conversation {
         events: async_channel::Sender<AgentEvent>,
     ) -> Result<String, AiError> {
         host.prepare().await;
-        self.inner.send(text, host, events).await
+        let host = file::Limited::new(host, self.inner.supports_original_documents());
+        self.inner.send(text, Arc::new(host), events).await
     }
 }
 

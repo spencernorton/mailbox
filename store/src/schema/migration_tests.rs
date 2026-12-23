@@ -10,21 +10,22 @@ use mailrs_gmail::labels as gmail;
 use rusqlite::Connection;
 
 use super::{
-    MIGRATIONS, configure, copy_path, forget_old_copies, has_table, migrate, open_with,
-    schema_version,
+    MIGRATIONS, add_own_tables, configure, copy_path, forget_old_copies, has_table, migrate,
+    missing, needs_update, open_connection, open_with, repair_dates, restore, schema_version,
 };
 use crate::StoreError;
 
 const TO_MAILBOXES: &str = include_str!("26-mailboxes.sql");
 
-/// `put_body` writes the receipt columns migration 57 adds, which a store
-/// held back to an older version lacks. This gives it the columns for the
-/// write, then takes them away so the migration finds the store as it was.
+/// `put_body` writes the receipt columns migration 57 adds and the wrapper
+/// column the last migration adds, which a store held back to an older
+/// version lacks. This gives it the columns for the write, then takes them
+/// away so the migration finds the store as it was.
 fn put_body_before_57(conn: &Connection, message_id: &str, body: &mailrs_domain::MessageBody) {
-    conn.execute_batch("ALTER TABLE bodies ADD COLUMN receipt_to TEXT; ALTER TABLE bodies ADD COLUMN read_report TEXT;").unwrap();
+    conn.execute_batch("ALTER TABLE bodies ADD COLUMN receipt_to TEXT; ALTER TABLE bodies ADD COLUMN read_report TEXT; ALTER TABLE messages ADD COLUMN protection TEXT;").unwrap();
     crate::bodies::put_body(conn, 1, message_id, body, 1).unwrap();
     conn.execute_batch(
-        "ALTER TABLE bodies DROP COLUMN receipt_to; ALTER TABLE bodies DROP COLUMN read_report;",
+        "ALTER TABLE bodies DROP COLUMN receipt_to; ALTER TABLE bodies DROP COLUMN read_report; ALTER TABLE messages DROP COLUMN protection;",
     )
     .unwrap();
 }
@@ -321,6 +322,47 @@ fn a_failed_migration_puts_the_copy_back_and_says_where_it_is() {
     assert_eq!(halfway, 0);
 }
 
+/// On a full disk the copy cannot be written. The log can hold the only
+/// copy of the last commits, so it has to stay.
+#[test]
+fn a_copy_that_cannot_be_put_back_leaves_the_log_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mailrs.db");
+    let log = dir.path().join("mailrs.db-wal");
+    std::fs::write(&path, "store").unwrap();
+    std::fs::write(&log, "log").unwrap();
+
+    restore(&path, &dir.path().join("missing")).unwrap_err();
+
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "log");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "store");
+}
+
+/// The app stopped after the log went and before the copy took the store's
+/// place. The next start puts the copy back before it takes a new one.
+#[test]
+fn a_copy_cut_off_while_going_back_goes_back_at_the_next_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mailrs.db");
+    drop(open_with(&path, &MIGRATIONS[..25]).unwrap());
+    let whole = open_with(&dir.path().join("mailrs.db.restored"), &MIGRATIONS[..25]).unwrap();
+    whole
+        .execute(
+            "INSERT INTO accounts (email, added_at) VALUES ('me@example.com', 0)",
+            [],
+        )
+        .unwrap();
+    drop(whole);
+
+    let back = open_with(&path, &MIGRATIONS[..25]).unwrap();
+
+    assert_eq!(
+        strings(&back, "SELECT email FROM accounts", []),
+        ["me@example.com"]
+    );
+    assert!(!dir.path().join("mailrs.db.restored").exists());
+}
+
 #[test]
 fn an_empty_store_beside_a_copy_is_not_taken_for_a_new_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -329,13 +371,132 @@ fn an_empty_store_beside_a_copy_is_not_taken_for_a_new_one() {
     let mut next = MIGRATIONS[..25].to_vec();
     next.push("CREATE TABLE later (x INTEGER);");
     drop(open_with(&path, &next).unwrap());
-    // A power cut left the store file empty.
+    // A power cut left the store file empty. What else lies there is older
+    // or no copy.
     std::fs::write(&path, "").unwrap();
+    for other in ["mailrs.db.before-9", "mailrs.db.before-26-journal"] {
+        std::fs::write(dir.path().join(other), "").unwrap();
+    }
 
     let err = open_with(&path, &next).unwrap_err();
 
-    assert!(err.to_string().contains("mailrs.db.before-26"), "{err}");
-    assert!(dir.path().join("mailrs.db.before-26").exists());
+    let copy = dir.path().join("mailrs.db.before-26");
+    assert!(
+        matches!(&err, StoreError::EmptyBesideCopy { copy: named } if *named == copy),
+        "{err}"
+    );
+    assert!(copy.exists());
+}
+
+/// Another program has the store open, as an older Mailbox does when the
+/// command line of a newer one opens it. It would go on writing into the
+/// file replaced, so the store stays, with the steps that went through.
+#[test]
+fn a_failed_update_leaves_another_program_the_store_it_has_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mailrs.db");
+    let running = open_with(&path, &MIGRATIONS[..25]).unwrap();
+    let mut failing = MIGRATIONS[..25].to_vec();
+    failing.push("CREATE TABLE whole (x INTEGER);");
+    failing.push("INSERT INTO nowhere VALUES (1);");
+
+    open_with(&path, &failing).unwrap_err();
+    running
+        .execute(
+            "INSERT INTO accounts (email, added_at) VALUES ('me@example.com', 0)",
+            [],
+        )
+        .unwrap();
+    drop(running);
+
+    failing[26] = "CREATE TABLE later (x INTEGER);";
+    let conn = open_with(&path, &failing).unwrap();
+    assert_eq!(rows(&conn, "accounts"), 1);
+    assert_eq!(schema_version(&conn).unwrap(), 27);
+}
+
+/// Penguin Mail can use the copy from before Mailbox's tables and no later
+/// one, so an update that goes on from where one was cut off keeps it.
+#[test]
+fn an_update_that_goes_on_keeps_the_copy_from_before_it_began() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mailrs.db");
+    let penguin_mail = store_from_penguin_mail(&path, 83);
+    let copy = copy_path(&path, MIGRATIONS.len());
+    let mut cut_off = MIGRATIONS.to_vec();
+    cut_off[90] = "INSERT INTO nowhere VALUES (1);";
+    // The other connection keeps the copy from going back, as a stop does.
+    open_with(&path, &cut_off).unwrap_err();
+    drop(penguin_mail);
+    assert!(has_table(&Connection::open(&path).unwrap(), "search_docs").unwrap());
+
+    drop(open_connection(&path).unwrap());
+
+    let copy = Connection::open(copy).unwrap();
+    assert_eq!(schema_version(&copy).unwrap(), 83);
+    assert!(!has_table(&copy, "search_docs").unwrap());
+}
+
+/// A row that names an account that is gone, as an edit from outside the
+/// app leaves one, is not the rebuild's doing and keeps nobody out.
+#[test]
+fn a_row_that_points_nowhere_does_not_stop_the_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mailrs.db");
+    let conn = open_with(&path, &MIGRATIONS[..73]).unwrap();
+    conn.execute_batch(HELD).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         INSERT INTO calendars (account_id, id, name, color, access, zone, is_primary)
+             VALUES (9, 'gone', 'Gone', '#fff', 'owner', 'UTC', 1);",
+    )
+    .unwrap();
+    drop(conn);
+    let conn = open_connection(&path).unwrap();
+    assert_eq!(rows(&conn, "messages"), 1);
+    assert_eq!(schema_version(&conn).unwrap(), MIGRATIONS.len() as i64);
+}
+
+/// Penguin Mail stopped after its step 72, and Mailbox 1.1.1 then ran its
+/// own 73 on a store without the tables of its 71 and 72.
+#[test]
+fn a_store_with_only_the_last_of_mailboxs_own_tables_gains_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mailrs.db");
+    let conn = store_from_penguin_mail(&path, 72);
+    conn.execute_batch(MIGRATIONS[72]).unwrap();
+    conn.pragma_update(None, "user_version", 73).unwrap();
+    drop(conn);
+    let conn = open_connection(&path).unwrap();
+    assert_eq!(shape(&conn), shape(&crate::open_in_memory().unwrap()));
+    assert_eq!(rows(&conn, "messages"), 1);
+}
+
+/// In a store numbered past 75, step 75 passes for done once 74's column is
+/// there, so it runs before it: an app may stop between the two.
+#[test]
+fn the_contacts_are_marked_to_be_read_before_their_column_comes() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    configure(&conn).unwrap();
+    migrate(&mut conn, &MIGRATIONS[..73]).unwrap();
+    conn.pragma_update(None, "user_version", 76).unwrap();
+    let steps = missing(&conn, MIGRATIONS.len()).unwrap();
+    let at = |version: usize| steps.iter().position(|step| *step == version - 1);
+    assert!(at(75).unwrap() < at(74).unwrap(), "{steps:?}");
+}
+
+#[test]
+fn only_an_older_store_needs_an_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mailrs.db");
+    assert!(!needs_update(&path).unwrap(), "no store yet");
+    drop(open_with(&path, &MIGRATIONS[..73]).unwrap());
+    assert!(needs_update(&path).unwrap());
+    drop(open_connection(&path).unwrap());
+    assert!(!needs_update(&path).unwrap());
+    let other = dir.path().join("penguin.db");
+    drop(store_from_penguin_mail(&other, 87));
+    assert!(needs_update(&other).unwrap());
 }
 
 #[test]
@@ -345,11 +506,12 @@ fn copies_go_once_they_are_a_week_old() {
     let old = dir.path().join("mailrs.db.before-20");
     let new = dir.path().join("mailrs.db.before-26");
     let other = dir.path().join("notes.before-20");
-    for file in [&old, &new, &other] {
+    let own = dir.path().join("mailrs.db.before-holiday-backup");
+    for file in [&old, &new, &other, &own] {
         std::fs::write(file, "copy").unwrap();
     }
     let eight_days_ago = SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
-    for file in [&old, &other] {
+    for file in [&old, &other, &own] {
         std::fs::File::options()
             .write(true)
             .open(file)
@@ -363,6 +525,7 @@ fn copies_go_once_they_are_a_week_old() {
     assert!(!old.exists());
     assert!(new.exists(), "a copy younger than a week stays");
     assert!(other.exists(), "only the store's own copies go");
+    assert!(own.exists(), "a copy a person made stays");
 }
 
 #[test]
@@ -377,7 +540,13 @@ fn an_account_from_before_the_migration_keeps_its_own_client() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mail.db");
     let conn = open_with(&path, &MIGRATIONS[..24]).unwrap();
-    let id = crate::accounts::insert_account(&conn, "me@example.com", 0).unwrap();
+    // By hand: `insert_account` reads a column a store this old lacks.
+    conn.execute(
+        "INSERT INTO accounts (email, added_at) VALUES ('me@example.com', 0)",
+        [],
+    )
+    .unwrap();
+    let id = conn.last_insert_rowid();
     drop(conn);
 
     let conn = open_with(&path, MIGRATIONS).unwrap();
@@ -1489,6 +1658,462 @@ fn an_old_store_reads_every_account_as_holding_no_online_accounts_id() {
     assert_eq!(sign_in.goa_id(), None);
 }
 
+/// The eleventh to last migration copies the wrapper of each cached body onto
+/// its message, so the list can mark mail whose body is no longer cached.
+#[test]
+fn the_wrapper_of_a_cached_body_moves_onto_its_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mail.db");
+    let conn = open_with(&path, &MIGRATIONS[..MIGRATIONS.len() - 13]).unwrap();
+    conn.execute_batch(
+        "INSERT INTO accounts (id, email, added_at, provider) VALUES (1, 'me@example.com', 0, 'gmail');
+         INSERT INTO messages (account_id, id, thread_id, from_addr, to_addrs, cc_addrs, subject, date, snippet, size, has_attachments, sync_gen)
+             VALUES (1, 'm1', 't1', 'a@example.org', '[]', '[]', 'Hi', 1, '', 1, 0, 1),
+                    (1, 'm2', 't2', 'a@example.org', '[]', '[]', 'Hi', 2, '', 1, 0, 1);
+         INSERT INTO bodies (account_id, message_id, size, fetched_at, accessed_at, protection)
+             VALUES (1, 'm1', 1, 1, 1, 'smime-signed'), (1, 'm2', 1, 1, 1, NULL);",
+    )
+    .unwrap();
+    drop(conn);
+    let conn = open_with(&path, MIGRATIONS).unwrap();
+    let kept: Vec<Option<String>> = conn
+        .prepare("SELECT protection FROM messages ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(kept, [Some("smime-signed".to_string()), None]);
+    // Only a body read judges the headers, against the account's server.
+    let security: i64 = conn
+        .query_row("SELECT COUNT(security) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(security, 0);
+}
+
+/// The ninth to last migration marks the events a booking already filed as filed
+/// from no version, so a changed booking offers Update Calendar.
+#[test]
+fn events_filed_before_the_sync_mark_count_as_filed_from_version_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mail.db");
+    let conn = open_with(&path, &MIGRATIONS[..MIGRATIONS.len() - 11]).unwrap();
+    conn.execute_batch(
+        "INSERT INTO accounts (id, email, added_at, provider) VALUES (1, 'me@example.com', 0, 'gmail');
+         INSERT INTO bookings (id, account_id, kind, sender, reference, state, source, verified, body, brief, version_at)
+             VALUES (1, 1, 'stay', 'a.example', 'R', 'confirmed', 'markup', 1, '{}', '{}', 5);
+         INSERT INTO booking_events (booking_id, part, account_id, calendar, uid)
+             VALUES (1, '', 1, 'primary', 'booking-ab@penguin-mail');",
+    )
+    .unwrap();
+    drop(conn);
+    let conn = open_with(&path, MIGRATIONS).unwrap();
+    let synced: i64 = conn
+        .query_row("SELECT synced_at FROM booking_events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(synced, 0);
+}
+
+/// A thread's `sent_at` starts as the date of its newest message in a Sent
+/// mailbox, and 0 for a thread with none.
+#[test]
+fn threads_get_the_date_of_their_newest_sent_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mail.db");
+    let conn = open_with(&path, &MIGRATIONS[..MIGRATIONS.len() - 7]).unwrap();
+    conn.execute_batch(
+        "INSERT INTO accounts (id, email, added_at, provider) VALUES (1, 'me@example.com', 0, 'gmail');
+         INSERT INTO mailboxes (key, account_id, id, name, kind, role) VALUES
+             (1, 1, 'SENT', 'Sent', 'folder', 'sent'), (2, 1, 'INBOX', 'Inbox', 'folder', 'inbox');
+         INSERT INTO messages (account_id, id, thread_id, from_addr, to_addrs, cc_addrs, subject, date, snippet, size, has_attachments, sync_gen)
+             VALUES (1, 'm1', 't1', 'a@example.org', '[]', '[]', 'Hi', 10, '', 1, 0, 1),
+                    (1, 'm2', 't1', 'a@example.org', '[]', '[]', 'Hi', 90, '', 1, 0, 1),
+                    (1, 'm3', 't2', 'a@example.org', '[]', '[]', 'Hi', 50, '', 1, 0, 1);
+         INSERT INTO message_mailboxes (account_id, message_id, mailbox) VALUES
+             (1, 'm1', 1), (1, 'm2', 2), (1, 'm3', 2);
+         INSERT INTO threads (account_id, id, last_message_at, subject, snippet, from_display, message_count, unread, starred, has_attachments) VALUES
+             (1, 't1', 90, 'Hi', '', '', 2, 0, 0, 0), (1, 't2', 50, 'Hi', '', '', 1, 0, 0, 0);",
+    )
+    .unwrap();
+    drop(conn);
+    let conn = open_with(&path, MIGRATIONS).unwrap();
+    let sent: Vec<i64> = conn
+        .prepare("SELECT sent_at FROM threads ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(sent, [10, 0]);
+}
+
+/// Threads a 1.1.1 run synced into a store that has `sent_at` carry 0, and
+/// opening the store gives the ones with Sent mail their date again.
+#[test]
+fn opening_repairs_the_sent_date_of_threads_a_downgrade_left_at_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mail.db");
+    let conn = open_connection(&path).unwrap();
+    conn.execute_batch(
+        "INSERT INTO accounts (id, email, added_at, provider) VALUES (1, 'me@example.com', 0, 'gmail');
+         INSERT INTO mailboxes (key, account_id, id, name, kind, role) VALUES
+             (1, 1, 'SENT', 'Sent', 'folder', 'sent'), (2, 1, 'INBOX', 'Inbox', 'folder', 'inbox');
+         INSERT INTO messages (account_id, id, thread_id, from_addr, to_addrs, cc_addrs, subject, date, snippet, size, has_attachments, sync_gen)
+             VALUES (1, 'm1', 't1', 'a@example.org', '[]', '[]', 'Hi', 10, '', 1, 0, 1),
+                    (1, 'm2', 't1', 'a@example.org', '[]', '[]', 'Hi', 90, '', 1, 0, 1),
+                    (1, 'm3', 't2', 'a@example.org', '[]', '[]', 'Hi', 50, '', 1, 0, 1);
+         INSERT INTO message_mailboxes (account_id, message_id, mailbox) VALUES
+             (1, 'm1', 1), (1, 'm2', 2), (1, 'm3', 2);
+         INSERT INTO threads (account_id, id, last_message_at, subject, snippet, from_display, message_count, unread, starred, has_attachments, sent_at) VALUES
+             (1, 't1', 90, 'Hi', '', '', 2, 0, 0, 0, 0), (1, 't2', 50, 'Hi', '', '', 1, 0, 0, 0, 0);",
+    )
+    .unwrap();
+    drop(conn);
+    let conn = open_connection(&path).unwrap();
+    let sent: Vec<i64> = conn
+        .prepare("SELECT sent_at FROM threads ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(sent, [10, 0]);
+}
+
+/// The subscriptions migration touches nothing else: a store held back one
+/// version keeps its account, calendar and events, and a subscription's
+/// events go with it when it is removed.
+#[test]
+fn the_subscriptions_migration_keeps_existing_calendars_and_cascades_a_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mail.db");
+    let conn = open_with(&path, &MIGRATIONS[..MIGRATIONS.len() - 6]).unwrap();
+    conn.execute_batch(
+        "INSERT INTO accounts (id, email, added_at, provider) VALUES (1, 'me@example.com', 0, 'gmail');
+         INSERT INTO calendars (account_id, id, name, color, access, zone, is_primary)
+             VALUES (1, 'primary', 'Me', '#fff', 'owner', 'UTC', 1);",
+    )
+    .unwrap();
+    drop(conn);
+    let conn = open_with(&path, MIGRATIONS).unwrap();
+    let kept: i64 = conn
+        .query_row("SELECT COUNT(*) FROM calendars", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, 1);
+    let holder = crate::feeds::holder(&conn, 5).unwrap();
+    assert_eq!(holder.provider, mailrs_domain::Provider::Feeds);
+    assert_eq!(crate::feeds::holder(&conn, 9).unwrap().id, holder.id);
+    crate::feeds::add(
+        &conn,
+        holder.id,
+        "feed:a",
+        "A",
+        false,
+        "https://x.test/a.ics",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO events (account_id, calendar, id, uid, etag, starts_at, ends_at, zone, all_day, title, place, description, busy, status, private)
+         VALUES (?1, 'feed:a', 'e', 'e', '', 0, 1, 'UTC', 1, 'T', '', '', 0, 'confirmed', 0)",
+        [holder.id],
+    )
+    .unwrap();
+    crate::calendar_list::remove_calendar(&conn, holder.id, "feed:a").unwrap();
+    for table in ["events", "feeds"] {
+        let left: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0, "{table}");
+    }
+}
+
+/// Every column of `accounts` as a person's store holds it at version 80,
+/// set away from its default, plus a mail row each in two accounts, a
+/// shared mailbox that points at its owner, and a message the first
+/// account's cascade would take with it.
+const BEFORE_MAIL_OFF: &str = "
+INSERT INTO accounts (id, email, state, backfill_cursor, backfill_done, sync_gen, added_at,
+    checked_at, oauth_client, provider, sync_state, provider_name, granted_scopes, asked_scopes,
+    rules_ran_until, pop3_remove, pop3_remove_days, pop3_first_check_done, window_days,
+    backfill_extends, mail_route, goa_id, microsoft_session, all_folders)
+VALUES
+    (1, 'me@example.com', 'ok', 'cur', 1, 7, 11, 12, 'own', 'gmail', 'st', NULL, 'g', 'a', 13,
+     'never', NULL, 0, 30, 1, 'imap', 'account_1_0', NULL, 0),
+    (2, 'pop@example.com', 'ok', NULL, 0, 2, 21, NULL, 'built_in', 'pop3', NULL, 'Posteo', NULL,
+     NULL, NULL, 'days', 9, 1, NULL, 0, 'gmail_api', NULL, NULL, 1),
+    (3, 'owner@corp.example', 'ok', NULL, 0, 1, 31, NULL, 'built_in', 'microsoft', NULL,
+     'Microsoft 365', NULL, NULL, NULL, 'never', NULL, 0, NULL, 0, 'gmail_api', NULL, 'sess', 0),
+    (4, 'shared@corp.example', 'ok', NULL, 0, 1, 41, NULL, 'built_in', 'microsoft', NULL,
+     'Microsoft 365', NULL, NULL, NULL, 'never', NULL, 0, NULL, 0, 'gmail_api', NULL, NULL, 0);
+INSERT INTO microsoft_shared (account_id, owner_id) VALUES (4, 3);
+INSERT INTO messages (account_id, id, thread_id, to_addrs, cc_addrs, subject, date, snippet, size, has_attachments, sync_gen)
+VALUES (1, 'm1', 't1', '[]', '[]', 'One', 100, '', 1, 0, 1),
+       (2, 'p1', 'q1', '[]', '[]', 'Only copy', 200, '', 1, 0, 1);
+";
+
+fn accounts_dump(conn: &Connection) -> Vec<String> {
+    let mut stmt = conn.prepare("SELECT * FROM accounts ORDER BY id").unwrap();
+    let columns = stmt.column_count();
+    stmt.query_map([], |row| {
+        (0..columns)
+            .map(|i| {
+                row.get::<_, rusqlite::types::Value>(i)
+                    .map(|v| format!("{v:?}"))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(|cells| cells.join("|"))
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+fn rows(conn: &Connection, table: &str) -> i64 {
+    conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn migration_83_lets_two_accounts_share_an_address_and_keeps_everything_else() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    configure(&conn).unwrap();
+    migrate(&mut conn, &MIGRATIONS[..MIGRATIONS.len() - 5]).unwrap();
+    conn.execute_batch(BEFORE_MAIL_OFF).unwrap();
+    let before = accounts_dump(&conn);
+    let columns_before: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('accounts')")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+
+    migrate(&mut conn, MIGRATIONS).unwrap();
+
+    assert_eq!(schema_version(&conn).unwrap(), MIGRATIONS.len() as i64);
+    // Foreign keys are back on, and nothing the rebuild touched was cascaded away.
+    let on: i64 = conn
+        .pragma_query_value(None, "foreign_keys", |r| r.get(0))
+        .unwrap();
+    assert_eq!(on, 1);
+    assert_eq!(rows(&conn, "messages"), 2);
+    assert_eq!(rows(&conn, "microsoft_shared"), 1);
+    // Each old row reads the same, with the new columns at their defaults after it.
+    let after = accounts_dump(&conn);
+    assert_eq!(after.len(), before.len());
+    for (old, new) in before.iter().zip(&after) {
+        assert!(new.starts_with(old.as_str()), "{old} became {new}");
+    }
+    let columns_after: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('accounts')")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        &columns_after[..columns_before.len()],
+        columns_before.as_slice()
+    );
+    let new_columns: Vec<_> = columns_after[columns_before.len()..].to_vec();
+    assert_eq!(
+        new_columns,
+        [
+            "mail_off",
+            "invitation_calendar_account",
+            "invitation_calendar",
+            "contacts_account"
+        ]
+    );
+    // Children still follow their account: the cascade works on the new table.
+    let check: Vec<String> = conn
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(check.is_empty(), "{check:?}");
+    conn.execute("DELETE FROM accounts WHERE id = 2", [])
+        .unwrap();
+    assert_eq!(rows(&conn, "messages"), 1);
+    // The owner of a shared mailbox still cannot go first.
+    assert!(
+        conn.execute("DELETE FROM accounts WHERE id = 3", [])
+            .is_err()
+    );
+}
+
+#[test]
+fn an_address_may_repeat_only_while_one_of_its_accounts_has_no_mail() {
+    let conn = crate::open_in_memory().unwrap();
+    conn.execute(
+        "INSERT INTO accounts (id, email, added_at, provider) VALUES (1, 'me@example.com', 0, 'imap')",
+        [],
+    )
+    .unwrap();
+    // A second account with mail on is refused by the index itself.
+    assert!(
+        conn.execute(
+            "INSERT INTO accounts (id, email, added_at) VALUES (2, 'me@example.com', 0)",
+            []
+        )
+        .is_err()
+    );
+    conn.execute(
+        "INSERT INTO accounts (id, email, added_at, mail_off) VALUES (2, 'me@example.com', 0, 1)",
+        [],
+    )
+    .unwrap();
+    // Turning mail on for it would make two mail accounts of one address.
+    assert!(
+        conn.execute("UPDATE accounts SET mail_off = 0 WHERE id = 2", [])
+            .is_err()
+    );
+}
+
+#[test]
+fn deleting_the_account_a_choice_names_clears_the_choice() {
+    let conn = crate::open_in_memory().unwrap();
+    conn.execute_batch(
+        "INSERT INTO accounts (id, email, added_at) VALUES (1, 'a@example.com', 0), (2, 'b@example.com', 0);
+         UPDATE accounts SET invitation_calendar_account = 2, invitation_calendar = 'work', contacts_account = 2 WHERE id = 1;
+         DELETE FROM accounts WHERE id = 2;",
+    )
+    .unwrap();
+    let (account, calendar, contacts): (Option<i64>, Option<String>, Option<i64>) = conn
+        .query_row(
+            "SELECT invitation_calendar_account, invitation_calendar, contacts_account FROM accounts WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (account, calendar, contacts),
+        (None, Some("work".into()), None)
+    );
+}
+
+/// The second to last migration adds the task tables to a store that already holds
+/// accounts and mail, and leaves them alone.
+#[test]
+fn the_task_tables_arrive_beside_the_mail_already_stored() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    configure(&conn).unwrap();
+    migrate(&mut conn, &MIGRATIONS[..MIGRATIONS.len() - 3]).unwrap();
+    conn.execute_batch(
+        "INSERT INTO accounts (id, email, added_at, provider) VALUES (1, 'me@example.com', 0, 'gmail');",
+    )
+    .unwrap();
+    migrate(&mut conn, MIGRATIONS).unwrap();
+    assert_eq!(schema_version(&conn).unwrap(), MIGRATIONS.len() as i64);
+    assert_eq!(rows(&conn, "accounts"), 1);
+    for table in ["task_lists", "tasks", "task_steps"] {
+        assert_eq!(rows(&conn, table), 0, "{table}");
+    }
+}
+
+/// A reply still being written stops counting as its thread's newest
+/// message, and every thread learns when mail last came in.
+#[test]
+fn threads_get_the_dates_of_their_newest_draft_and_received_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mail.db");
+    let conn = open_with(&path, &MIGRATIONS[..MIGRATIONS.len() - 1]).unwrap();
+    conn.execute_batch(
+        "INSERT INTO accounts (id, email, added_at, provider) VALUES (1, 'me@example.com', 0, 'gmail');
+         INSERT INTO mailboxes (key, account_id, id, name, kind, role) VALUES
+             (1, 1, 'SENT', 'Sent', 'folder', 'sent'), (2, 1, 'INBOX', 'Inbox', 'folder', 'inbox'),
+             (3, 1, 'DRAFT', 'Drafts', 'folder', 'drafts');
+         INSERT INTO messages (account_id, id, thread_id, from_addr, to_addrs, cc_addrs, subject, date, snippet, size, has_attachments, sync_gen)
+             VALUES (1, 'in', 't1', 'ana@example.org', '[]', '[]', 'Hi', 10, 'from Ana', 1, 0, 1),
+                    (1, 'out', 't1', 'me@example.com', '[]', '[]', 'Hi', 50, 'from me', 1, 0, 1),
+                    (1, 'draft', 't1', 'me@example.com', '[]', '[]', 'Hi', 90, 'half a', 1, 0, 1),
+                    (1, 'alone', 't2', 'me@example.com', '[]', '[]', 'Hi', 70, 'new', 1, 0, 1);
+         INSERT INTO message_mailboxes (account_id, message_id, mailbox) VALUES
+             (1, 'in', 2), (1, 'out', 1), (1, 'draft', 3), (1, 'alone', 3);
+         INSERT INTO threads (account_id, id, last_message_at, subject, snippet, from_display, message_count, unread, starred, has_attachments) VALUES
+             (1, 't1', 90, 'Hi', 'half a', 'me@example.com', 3, 0, 0, 0), (1, 't2', 70, 'Hi', 'new', 'me@example.com', 1, 0, 0, 0);",
+    )
+    .unwrap();
+    drop(conn);
+    let dates = |conn: &Connection| -> Vec<(i64, i64, i64, String)> {
+        conn.prepare(
+            "SELECT last_message_at, draft_at, received_at, snippet FROM threads ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    };
+    let wanted = vec![(50, 90, 10, "from me".into()), (70, 70, 70, "new".into())];
+    let conn = open_connection(&path).unwrap();
+    assert_eq!(dates(&conn), wanted);
+    // An older version leaves the columns it does not know at 0, and the
+    // next opening fills them again.
+    conn.execute("UPDATE threads SET draft_at = 0, received_at = 0", [])
+        .unwrap();
+    drop(conn);
+    let conn = open_connection(&path).unwrap();
+    assert_eq!(dates(&conn), wanted);
+}
+
+/// An older version that adds a message to a thread moves its newest date
+/// and none of the three it does not know, which left the thread at the
+/// bottom of the list the message belongs in.
+#[test]
+fn a_thread_answered_on_an_older_version_gets_its_dates_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mail.db");
+    let conn = open_connection(&path).unwrap();
+    conn.execute_batch(HELD).unwrap();
+    conn.execute_batch(
+        "INSERT INTO messages (account_id, id, thread_id, from_addr, to_addrs, cc_addrs, subject, date, snippet, size, has_attachments, sync_gen)
+             VALUES (1, 'm2', 't1', 'ann@example.com', '[]', '[]', 'Re: Kite plans', 200, 'mine', 1, 0, 1),
+                    (1, 'm3', 't1', 'bo@example.org', '[]', '[]', 'Re: Kite plans', 300, 'theirs', 1, 0, 1);
+         INSERT INTO message_mailboxes (account_id, message_id, mailbox) VALUES (1, 'm2', 1), (1, 'm3', 2);
+         UPDATE threads SET last_message_at = 300, sent_at = 100, received_at = 100;",
+    )
+    .unwrap();
+    drop(conn);
+    let conn = open_connection(&path).unwrap();
+    let dates = conn
+        .query_row("SELECT sent_at, received_at FROM threads", [], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })
+        .unwrap();
+    assert_eq!(dates, (200, 300));
+}
+
+/// A person's own mail in a folder of theirs is neither sent, received nor
+/// a draft, so its thread looks to an opening like one an older version
+/// wrote. Nothing is wrong with it, and no opening writes it again.
+#[test]
+fn own_mail_filed_in_a_folder_is_not_written_at_every_opening() {
+    let conn = crate::open_in_memory().unwrap();
+    conn.execute_batch(HELD).unwrap();
+    conn.execute_batch(
+        "INSERT INTO mailboxes (key, account_id, id, name, kind) VALUES (3, 1, 'Kites', 'Kites', 'folder');
+         INSERT INTO messages (account_id, id, thread_id, from_addr, to_addrs, cc_addrs, subject, date, snippet, size, has_attachments, sync_gen)
+             VALUES (1, 'm2', 't1', 'ann@example.com', '[]', '[]', 'Re: Kite plans', 200, 'mine', 1, 0, 1);
+         INSERT INTO message_mailboxes (account_id, message_id, mailbox) VALUES (1, 'm2', 3);
+         UPDATE message_mailboxes SET mailbox = 2 WHERE message_id = 'm1';",
+    )
+    .unwrap();
+    crate::messages::refresh_thread(&conn, 1, "t1").unwrap();
+    assert_eq!(
+        rows(
+            &conn,
+            "threads INDEXED BY threads_behind WHERE received_at = 0 OR last_message_at > max(sent_at, draft_at, received_at)"
+        ),
+        1
+    );
+    let before = conn.total_changes();
+    repair_dates(&conn).unwrap();
+    assert_eq!(conn.total_changes(), before);
+}
+
 #[test]
 fn norvi_and_upstream_v69_stores_both_converge_at_v70() {
     // 1. Existing Norvi v69 store (has embeddings, lacks accounts.all_folders)
@@ -1531,32 +2156,201 @@ fn norvi_and_upstream_v69_stores_both_converge_at_v70() {
     assert!(has_embeddings);
 }
 
-/// A store as Penguin Mail 1.1.2 leaves it, with one message.
-fn store_from_penguin_mail_1_1(path: &Path) {
+/// The steps Penguin Mail runs past 68, by its own numbers. It counted its
+/// 69 to 87 while Mailbox counted steps of its own from 69 on, so here they
+/// are 70 and 74 to 91.
+fn penguin_mail_step(version: usize) -> &'static str {
+    if version == 69 {
+        MIGRATIONS[69]
+    } else {
+        MIGRATIONS[version + 3]
+    }
+}
+
+fn penguin_mail_steps(conn: &Connection, versions: std::ops::RangeInclusive<usize>) {
+    for version in versions {
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute_batch(penguin_mail_step(version)).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        conn.pragma_update(None, "user_version", version as i64)
+            .unwrap();
+    }
+}
+
+/// Some of everything the steps past 68 touch, in a store at 68.
+const HELD: &str = "
+INSERT INTO accounts (id, email, added_at, provider) VALUES (1, 'ann@example.com', 0, 'gmail');
+INSERT INTO mailboxes (key, account_id, id, name, kind, role) VALUES
+    (1, 1, 'SENT', 'Sent', 'folder', 'sent'), (2, 1, 'INBOX', 'Inbox', 'folder', 'inbox');
+INSERT INTO messages (account_id, id, thread_id, from_addr, to_addrs, cc_addrs, subject, date, snippet, size, has_attachments, sync_gen)
+    VALUES (1, 'm1', 't1', 'bo@example.org', '[]', '[]', 'Kite plans', 100, '', 1, 0, 1);
+INSERT INTO bodies (account_id, message_id, text, size, fetched_at, accessed_at, protection)
+    VALUES (1, 'm1', 'Bring the long string', 0, 0, 0, 'smime-signed');
+INSERT INTO message_mailboxes (account_id, message_id, mailbox) VALUES (1, 'm1', 1);
+INSERT INTO threads (account_id, id, last_message_at, subject, snippet, from_display, message_count, unread, starred, has_attachments)
+    VALUES (1, 't1', 100, 'Kite plans', '', '', 1, 0, 0, 0);
+INSERT INTO contact_books (account_id, sync_token, synced_at) VALUES (1, 'token', 9);
+INSERT INTO calendars (account_id, id, name, color, access, zone, is_primary)
+    VALUES (1, 'primary', 'Ann', '#fff', 'owner', 'UTC', 1);
+";
+
+/// A store as Penguin Mail leaves it at its `version`, 69 or later.
+fn store_from_penguin_mail(path: &Path, version: usize) -> Connection {
     let conn = open_with(path, &MIGRATIONS[..68]).unwrap();
-    conn.execute_batch(
-        "ALTER TABLE accounts ADD COLUMN all_folders INTEGER NOT NULL DEFAULT 0;
-         INSERT INTO accounts (id, email, added_at) VALUES (1, 'ann@example.com', 0);
-         INSERT INTO messages (account_id, id, thread_id, to_addrs, cc_addrs, subject, date, snippet, size, has_attachments, sync_gen)
-             VALUES (1, 'm1', 't1', '[]', '[]', 'Kite plans', 100, '', 1, 0, 1);
-         PRAGMA user_version = 83;",
-    )
-    .unwrap();
+    conn.execute_batch(HELD).unwrap();
+    penguin_mail_steps(&conn, 69..=version);
+    conn
+}
+
+/// Every table with its columns and foreign keys, every index and every
+/// trigger, in an order that does not depend on when each came.
+fn shape(conn: &Connection) -> Vec<String> {
+    let mut shape = strings(
+        conn,
+        "SELECT type || ' ' || name || ' ' || coalesce(sql, '') FROM sqlite_master WHERE type <> 'table'",
+        [],
+    );
+    for table in strings(
+        conn,
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        [],
+    ) {
+        shape.extend(strings(
+            conn,
+            "SELECT ?1 || '.' || name || ' ' || type || ' ' || \"notnull\" || ' ' || coalesce(dflt_value, '') || ' ' || pk
+             FROM pragma_table_info(?1)",
+            [&table],
+        ));
+        shape.extend(strings(
+            conn,
+            "SELECT ?1 || '.' || \"from\" || ' -> ' || \"table\" || ' ' || on_delete FROM pragma_foreign_key_list(?1)",
+            [&table],
+        ));
+    }
+    shape.sort();
+    shape
+}
+
+/// A name for the message of a failure, and what leaves a store at a path.
+type Road = (String, Box<dyn Fn(&Path)>);
+
+/// Whatever road a store took here, it ends with the tables a new one has,
+/// its mail is still there and in the search index, and the contacts are
+/// read again for the fields they gained.
+#[test]
+fn a_store_ends_the_same_by_every_road() {
+    let fresh = shape(&crate::open_in_memory().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let mut roads: Vec<Road> = Vec::new();
+    for version in 68..=MIGRATIONS.len() {
+        roads.push((
+            format!("Mailbox at {version}"),
+            Box::new(move |path| {
+                let mut conn = open_with(path, &MIGRATIONS[..68]).unwrap();
+                conn.execute_batch(HELD).unwrap();
+                migrate(&mut conn, &MIGRATIONS[..version]).unwrap();
+            }),
+        ));
+    }
+    for version in 69..=87 {
+        roads.push((
+            format!("Penguin Mail at {version}"),
+            Box::new(move |path| drop(store_from_penguin_mail(path, version))),
+        ));
+    }
+    // Mailbox before this list took such a store in, and left its number.
+    for version in 70..=87 {
+        roads.push((
+            format!("Penguin Mail at {version}, then an older Mailbox"),
+            Box::new(move |path| {
+                let mut conn = store_from_penguin_mail(path, version);
+                add_own_tables(&mut conn).unwrap();
+                assert_eq!(schema_version(&conn).unwrap(), version.max(73) as i64);
+            }),
+        ));
+    }
+    // Penguin Mail takes a store of Mailbox's for one that had its own steps,
+    // also one whose update stopped on the way to 73. From 69 it cannot get
+    // past 82, since its step 83 wants the column Mailbox adds at 70.
+    for came in 69..=73 {
+        for version in came + 1..=if came == 69 { 82 } else { 87 } {
+            roads.push((
+                format!("Mailbox at {came}, then Penguin Mail to {version}"),
+                Box::new(move |path| {
+                    let mut conn = open_with(path, &MIGRATIONS[..68]).unwrap();
+                    conn.execute_batch(HELD).unwrap();
+                    migrate(&mut conn, &MIGRATIONS[..came]).unwrap();
+                    penguin_mail_steps(&conn, came + 1..=version);
+                }),
+            ));
+        }
+    }
+    for (n, (road, take)) in roads.iter().enumerate() {
+        let path = dir.path().join(format!("{n}.db"));
+        take(&path);
+        // The second opening finds nothing left to do.
+        for _ in 0..2 {
+            let conn = open_connection(&path).unwrap_or_else(|err| panic!("{road}: {err}"));
+            assert_eq!(shape(&conn), fresh, "{road}");
+            assert_eq!(schema_version(&conn).unwrap(), MIGRATIONS.len() as i64);
+            for word in ["kite", "string"] {
+                let found = crate::search::lexical(&conn, 1, &[word.into()], None, 10).unwrap();
+                assert_eq!(found.len(), 1, "{road}: {word}");
+            }
+            assert_eq!(
+                strings(
+                    &conn,
+                    "SELECT m.protection || ' ' || t.sent_at || ' ' || a.mail_off || ' ' || c.name
+                     FROM messages m, threads t, accounts a, calendars c",
+                    [],
+                ),
+                ["smime-signed 100 0 Ann"],
+                "{road}"
+            );
+            assert_eq!(rows(&conn, "contact_books WHERE sync_token IS NULL"), 1);
+            assert_eq!(rows(&conn, "pragma_foreign_key_check"), 0, "{road}");
+        }
+    }
+}
+
+/// The app may stop after any step. The next start takes up the rest,
+/// whichever side the store came from.
+#[test]
+fn a_store_stopped_after_any_step_goes_on_from_there() {
+    let fresh = shape(&crate::open_in_memory().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    for came in [68, 73, 83] {
+        for stop in 73..MIGRATIONS.len() {
+            let path = dir.path().join(format!("{came}-{stop}.db"));
+            let mut conn = if came == 83 {
+                store_from_penguin_mail(&path, came)
+            } else {
+                let mut conn = open_with(&path, &MIGRATIONS[..68]).unwrap();
+                conn.execute_batch(HELD).unwrap();
+                migrate(&mut conn, &MIGRATIONS[..came]).unwrap();
+                conn
+            };
+            migrate(&mut conn, &MIGRATIONS[..stop]).unwrap();
+            drop(conn);
+            let conn = open_connection(&path).unwrap();
+            assert_eq!(shape(&conn), fresh, "from {came}, stopped after {stop}");
+            assert_eq!(rows(&conn, "contact_books WHERE sync_token IS NULL"), 1);
+        }
+    }
 }
 
 /// Penguin Mail 1.1 took its stores past 73 with steps of its own, so they
 /// pass for up to date. They still get Mailbox's tables, their mail is in
-/// the search index, their version stays, and a copy from before is there
-/// for going back.
+/// the search index, and a copy from before is there for going back.
 #[test]
 fn a_store_from_penguin_mail_1_1_gains_mailboxs_own_tables() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mailrs.db");
-    store_from_penguin_mail_1_1(&path);
+    drop(store_from_penguin_mail(&path, 83));
     // The second time there is nothing left to add.
     for _ in 0..2 {
         let conn = open_with(&path, MIGRATIONS).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), 83);
+        assert_eq!(schema_version(&conn).unwrap(), MIGRATIONS.len() as i64);
         let found = crate::search::lexical(&conn, 1, &["kite".into()], None, 10).unwrap();
         assert_eq!(found.len(), 1);
         conn.query_row(
@@ -1571,24 +2365,49 @@ fn a_store_from_penguin_mail_1_1_gains_mailboxs_own_tables() {
     assert!(!has_table(&copy, "search_docs").unwrap());
 }
 
+/// Once Mailbox's own tables are in, Penguin Mail can save no mail in the
+/// store, so a later step that fails puts the copy from before them back.
+#[test]
+fn a_store_from_penguin_mail_goes_back_whole_when_a_later_step_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mailrs.db");
+    let store = store_from_penguin_mail(&path, 83);
+    // The task tables find their name taken, by a view so that `missing`
+    // still wants them.
+    store
+        .execute_batch("CREATE VIEW task_lists AS SELECT 1 AS id;")
+        .unwrap();
+    drop(store);
+
+    let err = open_with(&path, MIGRATIONS).unwrap_err();
+
+    assert!(matches!(err, StoreError::Migration { .. }), "{err:?}");
+    let store = Connection::open(&path).unwrap();
+    assert_eq!(schema_version(&store).unwrap(), 83);
+    assert!(!has_table(&store, "search_docs").unwrap());
+    assert_eq!(rows(&store, "messages"), 1);
+}
+
 /// When the tables cannot be added, the app hears it as a failed update,
 /// and what Penguin Mail saves in the store it still has open is kept.
 #[test]
 fn a_store_from_penguin_mail_1_1_that_cannot_gain_them_stays_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mailrs.db");
-    store_from_penguin_mail_1_1(&path);
-    let penguin_mail = Connection::open(&path).unwrap();
-    // The last step finds its table's name taken.
+    let penguin_mail = store_from_penguin_mail(&path, 83);
+    // The last step finds its table's name taken, by a view so that
+    // `missing` still wants it.
     penguin_mail
-        .execute_batch("CREATE TABLE search_words (x INTEGER);")
+        .execute_batch(
+            "CREATE TABLE later (x INTEGER); CREATE VIEW search_words AS SELECT x FROM later;",
+        )
         .unwrap();
 
     let err = open_with(&path, MIGRATIONS).unwrap_err();
 
     assert!(matches!(err, StoreError::Migration { .. }), "{err:?}");
     penguin_mail
-        .execute("INSERT INTO search_words VALUES (1)", [])
+        .execute("INSERT INTO later VALUES (1)", [])
         .unwrap();
     drop(penguin_mail);
     let store = Connection::open(&path).unwrap();

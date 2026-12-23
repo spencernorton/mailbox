@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::APP_ID;
-use crate::packaging::{BUILT_FOR, Packaging};
+use mailrs_client::packaging::{BUILT_FOR, Packaging};
 
 const OLD_ID: &str = "dev.penguinmail.PenguinMail";
 /// The upstream ID a NorviTech OS copy replaces.
@@ -249,8 +249,14 @@ mod tests {
             Icon=dev.penguinmail.PenguinMail-waves-round\n\
             StartupWMClass=dev.penguinmail.PenguinMail\r\n";
         let moved = renamed_launcher(old, OLD_ID);
-        assert!(moved.contains("Icon=dev.penguinmail.PenguinMail-waves-round\n"), "{moved}");
-        assert!(moved.contains(&format!("StartupWMClass={APP_ID}\r\n")), "{moved}");
+        assert!(
+            moved.contains("Icon=dev.penguinmail.PenguinMail-waves-round\n"),
+            "{moved}"
+        );
+        assert!(
+            moved.contains(&format!("StartupWMClass={APP_ID}\r\n")),
+            "{moved}"
+        );
         let data = installed();
         let apps = data.path().join("applications");
         std::fs::write(apps.join(format!("{OLD_ID}.desktop")), old).unwrap();
@@ -270,21 +276,39 @@ mod tests {
         std::fs::write(apps.join(format!("{APP_ID}.desktop")), "new").unwrap();
         own_launcher(data.path(), OLD_ID).unwrap();
         assert!(!apps.join(format!("{OLD_ID}.desktop")).exists());
-        assert_eq!(std::fs::read_to_string(apps.join(format!("{APP_ID}.desktop"))).unwrap(), "new");
+        assert_eq!(
+            std::fs::read_to_string(apps.join(format!("{APP_ID}.desktop"))).unwrap(),
+            "new"
+        );
     }
 
     #[test]
     fn the_dock_keeps_its_place_for_the_new_name() {
         let old = format!("{OLD_ID}.desktop");
         let new = format!("{APP_ID}.desktop");
-        let dock = vec!["files.desktop".to_string(), old.clone(), "web.desktop".to_string()];
+        let dock = vec![
+            "files.desktop".to_string(),
+            old.clone(),
+            "web.desktop".to_string(),
+        ];
         assert_eq!(
             renamed_favourites(&dock, OLD_ID),
-            Some(vec!["files.desktop".to_string(), new.clone(), "web.desktop".to_string()])
+            Some(vec![
+                "files.desktop".to_string(),
+                new.clone(),
+                "web.desktop".to_string()
+            ])
         );
         let both = vec![new.clone(), old.clone()];
-        assert_eq!(renamed_favourites(&both, OLD_ID), Some(vec![new]), "no second launcher");
-        assert_eq!(renamed_favourites(&["files.desktop".to_string()], OLD_ID), None);
+        assert_eq!(
+            renamed_favourites(&both, OLD_ID),
+            Some(vec![new]),
+            "no second launcher"
+        );
+        assert_eq!(
+            renamed_favourites(&["files.desktop".to_string()], OLD_ID),
+            None
+        );
     }
 
     #[test]
@@ -299,8 +323,7 @@ mod tests {
         .unwrap();
         run(config.path(), &installed());
         assert!(!folder.join("dev.penguinmail.PenguinMail.desktop").exists());
-        let moved =
-            std::fs::read_to_string(folder.join(format!("{APP_ID}.desktop"))).unwrap();
+        let moved = std::fs::read_to_string(folder.join(format!("{APP_ID}.desktop"))).unwrap();
         assert!(moved.contains(&format!("Icon={APP_ID}\n")), "{moved}");
         assert!(moved.contains("X-GNOME-Autostart-enabled=false"), "{moved}");
         assert!(
@@ -382,6 +405,7 @@ mod tests {
         assert!(!folder.join(format!("{APP_ID}.desktop")).exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_mail_handler_list_stays_a_symlink() {
         let config = tempfile::tempdir().unwrap();
@@ -428,7 +452,10 @@ mod tests {
             std::fs::create_dir_all(&folder).unwrap();
             std::fs::write(
                 folder.join(format!("{old_id}.desktop")),
-                LOGIN_ITEM.replace("Icon=dev.penguinmail.PenguinMail", &format!("Icon={old_id}")),
+                LOGIN_ITEM.replace(
+                    "Icon=dev.penguinmail.PenguinMail",
+                    &format!("Icon={old_id}"),
+                ),
             )
             .unwrap();
             let list = config.path().join("mimeapps.list");
@@ -453,15 +480,22 @@ mod tests {
                 old_id,
             ));
             assert!(!folder.join(format!("{old_id}.desktop")).exists());
-            let moved = std::fs::read_to_string(folder.join("com.norvitech.Mailbox.desktop")).unwrap();
+            let moved =
+                std::fs::read_to_string(folder.join("com.norvitech.Mailbox.desktop")).unwrap();
             assert!(moved.contains("Icon=com.norvitech.Mailbox\n"), "{moved}");
             assert_eq!(
                 std::fs::read_to_string(&list).unwrap(),
                 "[Default Applications]\nx-scheme-handler/mailto=com.norvitech.Mailbox.desktop\n"
             );
             let own = std::fs::read_to_string(apps.join("com.norvitech.Mailbox.desktop")).unwrap();
-            assert!(own.contains(&format!("Icon={old_id}-waves-round\n")), "{own}");
-            assert!(own.contains("StartupWMClass=com.norvitech.Mailbox\n"), "{own}");
+            assert!(
+                own.contains(&format!("Icon={old_id}-waves-round\n")),
+                "{own}"
+            );
+            assert!(
+                own.contains("StartupWMClass=com.norvitech.Mailbox\n"),
+                "{own}"
+            );
         }
     }
 }

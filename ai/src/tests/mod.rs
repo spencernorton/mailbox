@@ -1,7 +1,11 @@
 mod anthropic;
+mod api;
 mod bridge;
 mod claude_code;
+#[cfg(unix)]
+mod cli;
 mod detect;
+mod guard;
 mod mcp;
 mod openai;
 
@@ -159,5 +163,19 @@ pub(crate) fn no_orphans(messages: &[Value]) {
                 _ => {}
             }
         }
+    }
+}
+
+struct FileHost;
+impl crate::ToolHost for FileHost {
+    fn specs(&self) -> Vec<crate::ToolSpec> {
+        FakeHost::default().specs()
+    }
+    fn call(&self, _: String, _: Value) -> crate::BoxFuture<crate::ToolOutcome> {
+        Box::pin(async {
+            crate::ToolOutcome::File(
+                crate::ToolFile::new("photo.png", "image/png", b"fixture image").unwrap(),
+            )
+        })
     }
 }
