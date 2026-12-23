@@ -303,26 +303,39 @@ pub(crate) async fn check_panes() {
     let app = crate::app::App::new(&gio, core, true, None, None);
     app.reload_accounts().await.unwrap();
     let win = super::MainWindow::new(&app);
-    let settled = || glib::timeout_future(std::time::Duration::from_millis(800));
+    // At low priority, every frame and arrangement that is due goes first,
+    // so a busy machine takes longer and does not fail.
+    let wait = |ms| {
+        let time = std::time::Duration::from_millis(ms);
+        glib::timeout_future_with_priority(glib::Priority::LOW, time)
+    };
+    let until = async |state: &dyn Fn() -> bool| {
+        for _ in 0..1000 {
+            if state() {
+                break;
+            }
+            wait(10).await;
+        }
+    };
+    // Waits for `state`, then for what it set moving.
+    let settled = async |state: &dyn Fn() -> bool| {
+        until(state).await;
+        wait(800).await;
+    };
     let cursor_on_screen =
         || GtkWindowExt::focus(&win.window).is_some_and(|widget| widget.is_mapped());
     win.window.set_default_size(1200, 800);
     win.window.present();
-    settled().await;
+    settled(&|| win.split.is_pin_sidebar()).await;
     win.toggle_assistant();
-    settled().await;
+    settled(&|| win.split.is_collapsed()).await;
     assert!(win.split.is_collapsed(), "the assistant took the room");
     assert!(cursor_on_screen(), "keys reach the assistant");
 
     win.toggle_assistant();
-    for _ in 0..100 {
-        if !win.split.is_collapsed() {
-            break;
-        }
-        glib::timeout_future(std::time::Duration::from_millis(10)).await;
-    }
+    until(&|| !win.split.is_collapsed()).await;
     win.toggle_assistant();
-    settled().await;
+    settled(&|| win.split.is_collapsed()).await;
     let page = &win.list.page;
     let middle = Point::new(page.width() as f32 / 2.0, page.height() as f32 / 2.0);
     let middle = page
@@ -331,33 +344,31 @@ pub(crate) async fn check_panes() {
     let (x, y) = (f64::from(middle.x()), f64::from(middle.y()));
     let under = win.window.pick(x, y, gtk::PickFlags::DEFAULT);
     assert!(
-        under.is_some_and(|widget| widget.is_ancestor(page)),
-        "something covers the mail"
+        under.as_ref().is_some_and(|w| w.is_ancestor(page)),
+        "something covers the mail: {under:?}"
     );
 
-    let starts = Rc::new(RefCell::new(Vec::new()));
-    let (seen, window) = (Rc::clone(&starts), win.window.clone());
-    win.list.page.add_tick_callback(move |page, _| {
-        seen.borrow_mut()
-            .extend(page.compute_bounds(&window).map(|bounds| bounds.x()));
-        glib::ControlFlow::Continue
-    });
+    // The panes ask for the mailboxes' width as far as they have slid in,
+    // so for none of it the moment they unfold.
+    let least = |split: &adw::OverlaySplitView| split.measure(gtk::Orientation::Horizontal, -1).0;
+    let unfolding = Rc::new(Cell::new(0));
+    let seen = Rc::clone(&unfolding);
+    win.split
+        .connect_collapsed_notify(move |split| seen.set(least(split)));
     win.toggle_assistant();
-    settled().await;
-    let starts = starts.take();
-    let last = *starts.last().expect("frames were drawn");
+    settled(&|| !win.split.is_collapsed()).await;
     assert!(
-        starts.iter().any(|x| (1.0..last - 1.0).contains(x)),
-        "the mailboxes jumped in: {starts:?}"
+        unfolding.get() < least(&win.split),
+        "the mailboxes jumped in"
     );
 
     win.window.set_default_size(760, 800);
-    settled().await;
+    settled(&|| win.nav.is_collapsed()).await;
     assert!(win.nav.is_collapsed(), "the conversation covers the list");
     win.nav.set_show_content(true);
-    settled().await;
+    settled(&|| win.nav.shows_content()).await;
     win.open_search();
-    settled().await;
+    settled(&cursor_on_screen).await;
     assert!(cursor_on_screen(), "keys reach the search box");
     win.window.destroy();
 }
