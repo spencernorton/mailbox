@@ -1,3 +1,22 @@
+mailbox (1.1.2) resolute; urgency=medium
+
+  * A message can only style itself, and opens your browser only when you
+    click a link in it. A list's page on the internet cannot lead Mailbox to
+    a device on your network.
+  * A message goes out once when the connection drops or the computer sleeps
+    in the middle, and a calendar change is kept and tried again when the
+    server has a bad moment.
+  * An idle Mailbox no longer reads its search index again at every check
+    for mail, and gives memory back after indexing and reading.
+  * A store from Penguin Mail 1.1 or later opens with search and plugins
+    working.
+  * The assistant's questions name everyone and everything a step reaches,
+    and Stop ends what was still waiting.
+  * Fixes for replies, drafts, the Outbox, reminders, rules, notifications
+    and the calendar; CHANGELOG.md has the full list.
+
+ -- NorviTech <apt@globalentry.systems>  Wed, 23 Dec 2026 18:38:47 +0000
+
 mailbox (1.1.1) resolute; urgency=medium
 
   * Gmail accounts added through Online Accounts or an app password bring
