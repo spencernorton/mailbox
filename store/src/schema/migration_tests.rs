@@ -2,13 +2,17 @@
 //! Gmail mapping names, and the safety copy around every migration.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use mailrs_domain::{MailRoute, Memberships};
 use mailrs_gmail::labels as gmail;
 use rusqlite::Connection;
 
-use super::{MIGRATIONS, configure, forget_old_copies, migrate, open_with, schema_version};
+use super::{
+    MIGRATIONS, configure, copy_path, forget_old_copies, has_table, migrate, open_with,
+    schema_version,
+};
 use crate::StoreError;
 
 const TO_MAILBOXES: &str = include_str!("26-mailboxes.sql");
@@ -1527,6 +1531,85 @@ fn norvi_and_upstream_v69_stores_both_converge_at_v70() {
     assert!(has_embeddings);
 }
 
+/// A store as Penguin Mail 1.1.2 leaves it, with one message.
+fn store_from_penguin_mail_1_1(path: &Path) {
+    let conn = open_with(path, &MIGRATIONS[..68]).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE accounts ADD COLUMN all_folders INTEGER NOT NULL DEFAULT 0;
+         INSERT INTO accounts (id, email, added_at) VALUES (1, 'ann@example.com', 0);
+         INSERT INTO messages (account_id, id, thread_id, to_addrs, cc_addrs, subject, date, snippet, size, has_attachments, sync_gen)
+             VALUES (1, 'm1', 't1', '[]', '[]', 'Kite plans', 100, '', 1, 0, 1);
+         PRAGMA user_version = 83;",
+    )
+    .unwrap();
+}
+
+/// Penguin Mail 1.1 took its stores past 73 with steps of its own, so they
+/// pass for up to date. They still get Mailbox's tables, their mail is in
+/// the search index, their version stays, and a copy from before is there
+/// for going back.
+#[test]
+fn a_store_from_penguin_mail_1_1_gains_mailboxs_own_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mailrs.db");
+    store_from_penguin_mail_1_1(&path);
+    // The second time there is nothing left to add.
+    for _ in 0..2 {
+        let conn = open_with(&path, MIGRATIONS).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), 83);
+        let found = crate::search::lexical(&conn, 1, &["kite".into()], None, 10).unwrap();
+        assert_eq!(found.len(), 1);
+        conn.query_row(
+            "SELECT count(*) FROM plugin_items, plugin_kv, search_words",
+            [],
+            |_| Ok(()),
+        )
+        .unwrap();
+    }
+    let copy = Connection::open(copy_path(&path, MIGRATIONS.len())).unwrap();
+    assert_eq!(schema_version(&copy).unwrap(), 83);
+    assert!(!has_table(&copy, "search_docs").unwrap());
+}
+
+/// When the tables cannot be added, the store is put back as it was and
+/// the app hears it as a failed update.
+#[test]
+fn a_store_from_penguin_mail_1_1_that_cannot_gain_them_is_put_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mailrs.db");
+    store_from_penguin_mail_1_1(&path);
+    // The last step finds its table's name taken.
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE search_words (x INTEGER);")
+        .unwrap();
+    drop(conn);
+
+    let err = open_with(&path, MIGRATIONS).unwrap_err();
+
+    assert!(matches!(err, StoreError::Migration { .. }), "{err:?}");
+    let back = Connection::open(&path).unwrap();
+    assert!(!has_table(&back, "search_docs").unwrap());
+    let kept: i64 = back
+        .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, 1);
+}
+
+/// The app and the command line may both find an old store. Each opens it,
+/// and neither puts its copy back under the other.
+#[test]
+fn openers_of_an_old_store_take_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mailrs.db");
+    drop(open_with(&path, &MIGRATIONS[..60]).unwrap());
+    std::thread::scope(|scope| {
+        let openers = [(); 4].map(|()| scope.spawn(|| open_with(&path, MIGRATIONS).map(drop)));
+        for opener in openers {
+            opener.join().unwrap().unwrap();
+        }
+    });
+}
+
 #[test]
 fn migration_71_creates_plugin_tables() {
     let mut conn = Connection::open_in_memory().unwrap();
@@ -1579,7 +1662,11 @@ fn migration_72_indexes_stored_mail_and_moves_its_vectors() {
     };
     assert_eq!(found("hanauma"), ["m1"]);
     assert_eq!(found("aloha"), ["m1"]);
-    assert_eq!(found("kept"), ["m2"], "a message with no body is indexed by its preview");
+    assert_eq!(
+        found("kept"),
+        ["m2"],
+        "a message with no body is indexed by its preview"
+    );
     let vectors: i64 = conn
         .query_row("SELECT count(*) FROM search_vectors", [], |r| r.get(0))
         .unwrap();

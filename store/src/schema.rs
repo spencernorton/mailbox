@@ -1312,11 +1312,18 @@ pub fn open_connection(path: &Path) -> Result<Connection> {
 /// `open_connection` up to the end of `migrations`, so a test can hand it
 /// one that fails.
 fn open_with(path: &Path, migrations: &[&str]) -> Result<Connection> {
+    // The app and the command line may find an old store at the same time.
+    // The second waits here until the first has brought it up to date: it
+    // would fail on a step already taken, and put its copy back over a
+    // store in use. A folder that takes no lock file opens without one.
+    let mut turn = path.as_os_str().to_os_string();
+    turn.push(".opening");
+    let _turn = std::fs::File::create(turn).and_then(|file| file.lock().map(|()| file));
     let mut conn = Connection::open(path)?;
     configure(&conn)?;
     conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))?;
     let current = usize::try_from(schema_version(&conn)?).unwrap_or(0);
-    if current == 0 || current >= migrations.len() {
+    if current == 0 || (current >= migrations.len() && !lacks_own_tables(&conn)?) {
         // A store file cut to nothing by a power cut while a copy was put
         // back reads as version 0. The copy beside it is the mail.
         if current == 0
@@ -1409,12 +1416,7 @@ fn restore(path: &Path, copy: &Path) -> io::Result<()> {
 /// nothing.
 fn mark_tally_stale(path: &Path) -> rusqlite::Result<()> {
     let conn = Connection::open(path)?;
-    let has_tally: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'contact_marks')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_tally {
+    if has_table(&conn, "contact_marks")? {
         conn.execute("UPDATE contact_marks SET stale = 1, counted_row = 0", [])?;
     }
     Ok(())
@@ -1540,6 +1542,14 @@ pub(crate) fn configure(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn has_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )
+}
+
 fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let mut rows = stmt.query([])?;
@@ -1551,7 +1561,34 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     Ok(false)
 }
 
+/// Whether Penguin Mail 1.1 or later upgraded this store. It numbers other
+/// steps 70 and up, so its stores pass for up to date here, but hold none
+/// of Mailbox's own tables.
+fn lacks_own_tables(conn: &Connection) -> Result<bool> {
+    Ok(schema_version(conn)? >= 70
+        && !has_table(conn, "embeddings")?
+        && !has_table(conn, "search_docs")?)
+}
+
+/// Adds Mailbox's own tables to a store from Penguin Mail 1.1 or later,
+/// which keeps its version and what Penguin Mail's steps did. There is no
+/// way back but the copy: Penguin Mail lacks the functions the search
+/// index's triggers call, so it can save no new mail in the store after.
+fn add_own_tables(conn: &mut Connection) -> Result<()> {
+    let current = schema_version(conn)?;
+    let tx = conn.transaction()?;
+    for version in [69, 71, 72, 73] {
+        tx.execute_batch(MIGRATIONS[version - 1])?;
+    }
+    tx.pragma_update(None, "user_version", current.max(73))?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
+    if lacks_own_tables(conn)? {
+        add_own_tables(conn)?;
+    }
     let current = usize::try_from(schema_version(conn)?).unwrap_or(0);
     for (index, sql) in migrations.iter().enumerate().skip(current) {
         let tx = conn.transaction()?;
