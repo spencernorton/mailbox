@@ -856,7 +856,7 @@ pub(super) type ViewRun = fn(&Rc<MainWindow>, &Rc<ConversationView>);
 /// The main window's own actions without an argument, by name.
 pub(super) static MAIN_ACTIONS: &[(&str, WindowRun)] = &[
     ("compose", |win| win.compose_new()),
-    ("search", |win| win.list.open_search()),
+    ("search", |win| win.open_search()),
     ("show-mail", |win| win.show_space(Space::Mail)),
     ("show-calendar", |win| win.show_space(Space::Calendar)),
     ("hide-my-email", |win| win.show_hide_my_email(None)),

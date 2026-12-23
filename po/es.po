@@ -2714,15 +2714,15 @@ msgstr ""
 "  ARCHIVO.ics    abre un archivo de calendario para añadir sus eventos a un "
 "calendario"
 
-#: app/src/main.rs:231
+#: app/src/main.rs:233
 msgid "penguin-mail: unknown option {option}"
 msgstr "penguin-mail: opción desconocida {option}"
 
-#: app/src/main.rs:536
+#: app/src/main.rs:538
 msgid "Penguin Mail Could Not Start"
 msgstr "Penguin Mail no se ha podido iniciar"
 
-#: app/src/main.rs:541 app/src/ui/about.rs:190
+#: app/src/main.rs:543 app/src/ui/about.rs:190
 msgid "Report a Problem"
 msgstr "Informar de un problema"
 
@@ -5906,7 +5906,7 @@ msgstr ""
 "clasificar, redactar y cambiar la configuración."
 
 #: app/src/ui/assistant.rs:183 app/src/ui/assistant.rs:188
-#: app/src/ui/assistant.rs:589 app/src/ui/calendar/scope.rs:152
+#: app/src/ui/assistant.rs:596 app/src/ui/calendar/scope.rs:152
 #: app/src/ui/composer/mod.rs:392 app/src/ui/composer/mod.rs:1990
 #: app/src/ui/window/shortcuts.rs:496
 msgid "Send"
@@ -5938,7 +5938,7 @@ msgstr "Esta conversación"
 msgid "Your mail"
 msgstr "Tu correo"
 
-#: app/src/ui/assistant.rs:487
+#: app/src/ui/assistant.rs:494
 msgid ""
 "Some conversation text was left out because it is too long. This answer "
 "covers only the included text."
@@ -5946,7 +5946,7 @@ msgstr ""
 "Se ha omitido parte de la conversación porque es demasiado larga. Esta "
 "respuesta solo cubre el texto incluido."
 
-#: app/src/ui/assistant.rs:490
+#: app/src/ui/assistant.rs:497
 msgid ""
 "Tools are off for this conversation and its follow-up questions. Choose New "
 "Chat to use tools again."
@@ -5954,70 +5954,70 @@ msgstr ""
 "Las herramientas están desactivadas para esta conversación y sus preguntas "
 "de seguimiento. Elige Nuevo chat para volver a usarlas."
 
-#: app/src/ui/assistant.rs:588
+#: app/src/ui/assistant.rs:595
 msgid "Stop"
 msgstr "Detener"
 
-#: app/src/ui/assistant.rs:609 app/src/ui/assistant.rs:610
+#: app/src/ui/assistant.rs:616 app/src/ui/assistant.rs:617
 msgid "What it did"
 msgstr "Acciones realizadas"
 
-#: app/src/ui/assistant.rs:682 app/src/ui/calendar/editor.rs:2759
+#: app/src/ui/assistant.rs:689 app/src/ui/calendar/editor.rs:2759
 #: app/src/ui/calendar/schedule.rs:467 app/src/ui/calendar/words.rs:612
 #: app/src/ui/invitation.rs:1379
 msgid "You"
 msgstr "Tú"
 
-#: app/src/ui/assistant.rs:751
+#: app/src/ui/assistant.rs:758
 msgid "Don't Allow"
 msgstr "No permitir"
 
-#: app/src/ui/assistant.rs:753
+#: app/src/ui/assistant.rs:760
 msgid "Allow"
 msgstr "Permitir"
 
-#: app/src/ui/assistant.rs:757
+#: app/src/ui/assistant.rs:764
 msgid "Always Allow"
 msgstr "Permitir siempre"
 
-#: app/src/ui/assistant.rs:797
+#: app/src/ui/assistant.rs:804
 msgid "Allowed"
 msgstr "Permitido"
 
-#: app/src/ui/assistant.rs:798
+#: app/src/ui/assistant.rs:805
 msgid "Always allowed"
 msgstr "Permitido siempre"
 
-#: app/src/ui/assistant.rs:799
+#: app/src/ui/assistant.rs:806
 msgid "Not allowed"
 msgstr "No permitido"
 
-#: app/src/ui/assistant.rs:884
+#: app/src/ui/assistant.rs:894
 msgid "Ask Penguin Mail…"
 msgstr "Pregunta a Penguin Mail…"
 
-#: app/src/ui/assistant.rs:893
+#: app/src/ui/assistant.rs:903
 msgid "Ask Penguin Mail"
 msgstr "Preguntar a Penguin Mail"
 
-#: app/src/ui/assistant.rs:1107 app/src/ui/assistant.rs:1270
+#: app/src/ui/assistant.rs:1120 app/src/ui/assistant.rs:1288
 msgid "Running"
 msgstr "En curso"
 
-#: app/src/ui/assistant.rs:1108 app/src/ui/assistant.rs:1271
+#: app/src/ui/assistant.rs:1121 app/src/ui/assistant.rs:1289
 #: app/src/ui/calendar/editor.rs:515 app/src/ui/hide_my_email.rs:851
 msgid "Done"
 msgstr "Hecho"
 
-#: app/src/ui/assistant.rs:1109 app/src/ui/assistant.rs:1272
+#: app/src/ui/assistant.rs:1122 app/src/ui/assistant.rs:1290
 msgid "Failed"
 msgstr "Fallido"
 
-#: app/src/ui/assistant.rs:1178
+#: app/src/ui/assistant.rs:1196
 msgid "Result"
 msgstr "Resultado"
 
-#: app/src/ui/assistant.rs:1187
+#: app/src/ui/assistant.rs:1205
 msgid "Input"
 msgstr "Entrada"
 
@@ -6764,7 +6764,7 @@ msgstr ""
 msgid "Busy"
 msgstr ""
 
-#: app/src/ui/calendar/draft.rs:73 app/src/ui/calendar/mod.rs:3183
+#: app/src/ui/calendar/draft.rs:73 app/src/ui/calendar/mod.rs:3209
 #: app/src/ui/calendar/quick.rs:118
 msgid "Out of Office"
 msgstr "Fuera de la oficina"
@@ -7083,7 +7083,7 @@ msgstr "el enlace de la reunión"
 msgid "Plugin failed: {reason}"
 msgstr "gpg ha fallado: {reason}"
 
-#: app/src/ui/calendar/editor.rs:3046 app/src/ui/calendar/mod.rs:3181
+#: app/src/ui/calendar/editor.rs:3046 app/src/ui/calendar/mod.rs:3207
 #: app/src/ui/calendar/quick.rs:116 app/src/ui/calendar/quick.rs:474
 #: app/src/ui/calendar/quick.rs:502
 msgid "Event"
@@ -7756,124 +7756,124 @@ msgstr "Abrir el correo"
 msgid "Time Options…"
 msgstr "Zona horaria"
 
-#: app/src/ui/calendar/mod.rs:367 app/src/ui/calendar/mod.rs:387
+#: app/src/ui/calendar/mod.rs:371 app/src/ui/calendar/mod.rs:391
 msgid "View"
 msgstr "Vista"
 
-#: app/src/ui/calendar/mod.rs:402 app/src/ui/calendar/mod.rs:410
-#: app/src/ui/calendar/mod.rs:3166
+#: app/src/ui/calendar/mod.rs:406 app/src/ui/calendar/mod.rs:414
+#: app/src/ui/calendar/mod.rs:3192
 msgid "New Event (N)"
 msgstr "Evento nuevo (N)"
 
-#: app/src/ui/calendar/mod.rs:407
+#: app/src/ui/calendar/mod.rs:411
 msgid "New Focus Time or Out of Office"
 msgstr "Tiempo de concentración o fuera de la oficina nuevo"
 
-#: app/src/ui/calendar/mod.rs:416 app/src/ui/calendar/mod.rs:418
+#: app/src/ui/calendar/mod.rs:420 app/src/ui/calendar/mod.rs:422
 msgid "Search the Calendar (Ctrl+F)"
 msgstr "Buscar en el calendario (Ctrl+F)"
 
-#: app/src/ui/calendar/mod.rs:421 app/src/ui/calendar/mod.rs:424
+#: app/src/ui/calendar/mod.rs:425 app/src/ui/calendar/mod.rs:428
 msgid "Show Calendars"
 msgstr "Mostrar calendarios"
 
-#: app/src/ui/calendar/mod.rs:430 app/src/ui/calendar/mod.rs:434
+#: app/src/ui/calendar/mod.rs:434 app/src/ui/calendar/mod.rs:438
 #: app/src/ui/conversation.rs:615 app/src/ui/conversation.rs:619
 msgid "Assistant (Ctrl+J)"
 msgstr "Asistente (Ctrl+J)"
 
-#: app/src/ui/calendar/mod.rs:467 app/src/ui/calendar/mod.rs:469
+#: app/src/ui/calendar/mod.rs:471 app/src/ui/calendar/mod.rs:473
 msgid "Search the Calendar"
 msgstr "Buscar en el calendario"
 
-#: app/src/ui/calendar/mod.rs:536 app/src/ui/calendar/ports.rs:479
+#: app/src/ui/calendar/mod.rs:540 app/src/ui/calendar/ports.rs:479
 msgid "Loading older events"
 msgstr "Cargando eventos anteriores"
 
-#: app/src/ui/calendar/mod.rs:1119 app/src/ui/window/shortcuts.rs:585
+#: app/src/ui/calendar/mod.rs:1124 app/src/ui/window/shortcuts.rs:585
 msgid "Go to date"
 msgstr "Ir a una fecha"
 
-#: app/src/ui/calendar/mod.rs:1616
+#: app/src/ui/calendar/mod.rs:1624
 msgid "Moved “{title}”"
 msgstr "Se ha movido «{title}»"
 
-#: app/src/ui/calendar/mod.rs:1617
+#: app/src/ui/calendar/mod.rs:1625
 msgid "Could not move the event: {reason}"
 msgstr "No se ha podido mover el evento: {reason}"
 
-#: app/src/ui/calendar/mod.rs:1796
+#: app/src/ui/calendar/mod.rs:1817
 msgid "All-day events"
 msgstr "Eventos de todo el día"
 
-#: app/src/ui/calendar/mod.rs:1798
+#: app/src/ui/calendar/mod.rs:1819
 msgid "All-day"
 msgstr "Todo el día"
 
-#: app/src/ui/calendar/mod.rs:2174 app/src/ui/calendar/mod.rs:3908
+#: app/src/ui/calendar/mod.rs:2200 app/src/ui/calendar/mod.rs:3934
 #: app/src/ui/calendar/sidebar.rs:353 app/src/ui/calendar/words.rs:390
 #: app/src/ui/preferences.rs:1448 app/src/ui/preferences.rs:1636
 msgid "%a"
 msgstr "%a"
 
-#: app/src/ui/calendar/mod.rs:2501
+#: app/src/ui/calendar/mod.rs:2527
 #, fuzzy
 #| msgid "the meeting link"
 msgid "Copied meeting link"
 msgstr "el enlace de la reunión"
 
-#: app/src/ui/calendar/mod.rs:2521 app/src/ui/calendar/mod.rs:2539
-#: app/src/ui/calendar/mod.rs:2552
+#: app/src/ui/calendar/mod.rs:2547 app/src/ui/calendar/mod.rs:2565
+#: app/src/ui/calendar/mod.rs:2578
 #, fuzzy
 #| msgid "Deleted “{title}”"
 msgid "Updated “{title}”"
 msgstr "Se ha eliminado «{title}»"
 
-#: app/src/ui/calendar/mod.rs:2580
+#: app/src/ui/calendar/mod.rs:2606
 msgid "Fwd:"
 msgstr ""
 
-#: app/src/ui/calendar/mod.rs:2582
+#: app/src/ui/calendar/mod.rs:2608
 #, fuzzy
 #| msgid "(no title)"
 msgid "Fwd: {title}"
 msgstr "(sin título)"
 
-#: app/src/ui/calendar/mod.rs:2596
+#: app/src/ui/calendar/mod.rs:2622
 msgid "Copied event details"
 msgstr ""
 
-#: app/src/ui/calendar/mod.rs:2633 app/src/ui/calendar/mod.rs:3646
+#: app/src/ui/calendar/mod.rs:2659 app/src/ui/calendar/mod.rs:3672
 msgid "Could not save the event: {reason}"
 msgstr "No se ha podido guardar el evento: {reason}"
 
-#: app/src/ui/calendar/mod.rs:2873
+#: app/src/ui/calendar/mod.rs:2899
 msgid "Removed “{title}” from your calendar"
 msgstr "Se ha quitado «{title}» de tu calendario"
 
-#: app/src/ui/calendar/mod.rs:2874
+#: app/src/ui/calendar/mod.rs:2900
 msgid "Deleted “{title}”"
 msgstr "Se ha eliminado «{title}»"
 
-#: app/src/ui/calendar/mod.rs:2887
+#: app/src/ui/calendar/mod.rs:2913
 msgid "Could not delete the event: {reason}"
 msgstr "No se ha podido eliminar el evento: {reason}"
 
-#: app/src/ui/calendar/mod.rs:2940 app/src/ui/composer/mod.rs:1443
+#: app/src/ui/calendar/mod.rs:2966 app/src/ui/composer/mod.rs:1443
 #: app/src/ui/window/in_flight.rs:325 app/src/ui/window/scheduled.rs:98
 #: app/src/ui/window/shortcuts.rs:462
 msgid "Undo"
 msgstr "Deshacer"
 
-#: app/src/ui/calendar/mod.rs:3107
+#: app/src/ui/calendar/mod.rs:3133
 msgid "Could not send your answer: {reason}"
 msgstr "No se ha podido enviar tu respuesta: {reason}"
 
-#: app/src/ui/calendar/mod.rs:3170
+#: app/src/ui/calendar/mod.rs:3196
 msgid "None of your calendars take new events"
 msgstr "Ninguno de tus calendarios admite eventos nuevos"
 
-#: app/src/ui/calendar/mod.rs:3182 app/src/ui/calendar/quick.rs:117
+#: app/src/ui/calendar/mod.rs:3208 app/src/ui/calendar/quick.rs:117
 msgid "Focus Time"
 msgstr "Tiempo de concentración"
 
@@ -8574,7 +8574,7 @@ msgstr ""
 msgid "{base} {hint}"
 msgstr "{base} {hint}"
 
-#: app/src/ui/calendar/time_grid.rs:3155
+#: app/src/ui/calendar/time_grid.rs:3159
 #, fuzzy
 #| msgid "{count} more event on {date}"
 #| msgid_plural "{count} more events on {date}"
@@ -14543,81 +14543,81 @@ msgid_plural "{count} items"
 msgstr[0] "{count} vez"
 msgstr[1] "{count} veces"
 
-#: sync/src/mailbox.rs:2146
+#: sync/src/mailbox.rs:2148
 msgid "Results for {account} come from the mail on this computer alone"
 msgstr "Los resultados de {account} salen solo del correo de este equipo"
 
-#: sync/src/mailbox.rs:2366
+#: sync/src/mailbox.rs:2368
 msgid "Returns {when}"
 msgstr "Vuelve {when}"
 
-#: sync/src/mailbox.rs:2409 sync/src/mailbox.rs:2512
+#: sync/src/mailbox.rs:2411 sync/src/mailbox.rs:2514
 msgid "No recipients"
 msgstr "Sin destinatarios"
 
-#: sync/src/mailbox.rs:2412 sync/src/mailbox.rs:2515
+#: sync/src/mailbox.rs:2414 sync/src/mailbox.rs:2517
 msgid "To {recipients}"
 msgstr "Para {recipients}"
 
-#: sync/src/mailbox.rs:2455
+#: sync/src/mailbox.rs:2457
 msgid "{count} unread · {category}"
 msgid_plural "{count} unread · {category}"
 msgstr[0] "{count} sin leer · {category}"
 msgstr[1] "{count} sin leer · {category}"
 
-#: sync/src/mailbox.rs:2460
+#: sync/src/mailbox.rs:2462
 msgid "{count} unread"
 msgid_plural "{count} unread"
 msgstr[0] "{count} sin leer"
 msgstr[1] "{count} sin leer"
 
-#: sync/src/mailbox.rs:2467
+#: sync/src/mailbox.rs:2469
 msgid "Sent yesterday, no reply yet"
 msgstr "Enviado ayer, sin respuesta todavía"
 
-#: sync/src/mailbox.rs:2469
+#: sync/src/mailbox.rs:2471
 msgid "Sent {days} day ago, no reply yet"
 msgid_plural "Sent {days} days ago, no reply yet"
 msgstr[0] "Enviado hace {days} día, sin respuesta todavía"
 msgstr[1] "Enviado hace {days} días, sin respuesta todavía"
 
-#: sync/src/mailbox.rs:2553
+#: sync/src/mailbox.rs:2555
 msgid "The server has not sent this message yet."
 msgstr "El servidor aún no ha enviado este mensaje."
 
-#: sync/src/mailbox.rs:2554
+#: sync/src/mailbox.rs:2556
 msgid "Penguin Mail has not confirmed that the server took this message."
 msgstr "Penguin Mail no ha confirmado que el servidor recibiera este mensaje."
 
-#: sync/src/mailbox.rs:2564
+#: sync/src/mailbox.rs:2566
 msgid "Sends {when}."
 msgstr "Se envía {when}."
 
-#: sync/src/mailbox.rs:2565
+#: sync/src/mailbox.rs:2567
 msgid "The server sends it even if Penguin Mail is closed."
 msgstr "El servidor lo envía aunque Penguin Mail esté cerrado."
 
-#: sync/src/mailbox.rs:2567
+#: sync/src/mailbox.rs:2569
 msgid "Sends {when}"
 msgstr "Se envía {when}"
 
-#: sync/src/mailbox.rs:2574
+#: sync/src/mailbox.rs:2576
 msgid "Check Sent. Penguin Mail could not confirm it went out."
 msgstr "Revisa Enviados. Penguin Mail no pudo confirmar si se envió."
 
-#: sync/src/mailbox.rs:2577
+#: sync/src/mailbox.rs:2579
 msgid "Canceled in another app."
 msgstr "Cancelado en otra aplicación."
 
-#: sync/src/mailbox.rs:2579
+#: sync/src/mailbox.rs:2581
 msgid "Not sent"
 msgstr "No enviado"
 
-#: sync/src/mailbox.rs:2586
+#: sync/src/mailbox.rs:2588
 msgid "{problem}. Trying again {when}"
 msgstr "{problem}. Se volverá a intentar {when}"
 
-#: sync/src/mailbox.rs:2593
+#: sync/src/mailbox.rs:2595
 msgid "{problem}. Penguin Mail stopped trying"
 msgstr "{problem}. Penguin Mail ha dejado de intentarlo"
 

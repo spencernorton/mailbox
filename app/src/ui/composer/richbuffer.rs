@@ -968,6 +968,10 @@ mod tests {
     fn run_checks() {
         // No display means no GTK, which is how most machines run the suite.
         if gtk::init().is_err() {
+            assert!(
+                std::env::var_os("PENGUIN_MAIL_REQUIRE_DISPLAY").is_none(),
+                "PENGUIN_MAIL_REQUIRE_DISPLAY is set and there is no display"
+            );
             return;
         }
         #[cfg(target_os = "linux")]
@@ -985,6 +989,7 @@ mod tests {
             crate::ui::calendar::check_undo_shortcut().await;
             crate::ui::window::check_runs_outlive_the_window().await;
             crate::ui::window::check_smart_folder().await;
+            crate::ui::window::room::check_panes().await;
             crate::ui::conversation::checks::metadata_preserves_disclosures().await;
             crate::ui::calendar::check_meeting_pick().await;
             other

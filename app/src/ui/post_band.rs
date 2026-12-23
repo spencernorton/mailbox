@@ -677,6 +677,9 @@ impl Marks {
     fn play_move(&self, animation: impl IsA<adw::Animation>) {
         let animation = animation.upcast();
         animation.play();
+        if !crate::ui::animations_on() {
+            animation.skip();
+        }
         let mut moves = self.imp().moves.borrow_mut();
         moves.retain(|a| a.state() == adw::AnimationState::Playing);
         moves.push(animation);

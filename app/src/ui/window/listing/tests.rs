@@ -185,6 +185,37 @@ async fn mail_arriving_keeps_the_pages_scrolled_to() {
     assert_eq!(fake.ids().len(), 2 * PAGE, "the list went back to one page");
 }
 
+/// Listing a mailbox again asks for each page scrolled to. What went wrong
+/// on a later one is said too.
+#[tokio::test]
+async fn a_mailbox_listed_again_says_what_a_later_page_lacks() {
+    let (fake, run) = Fake::new();
+    let page = |n: i64, notice: Option<&str>| {
+        Ok(Listing {
+            rows: vec![row(&format!("t{n}"), n)],
+            more: true,
+            notices: notice.map(String::from).into_iter().collect(),
+            ..Listing::default()
+        })
+    };
+    let lacks = "Some mail of ann@example.com did not load";
+    fake.with(|s| {
+        s.answers.extend([
+            page(0, None),
+            page(1, None),
+            page(0, None),
+            page(1, Some(lacks)),
+        ]);
+    });
+    run.change(show(trash()));
+    fake.settle().await;
+    run.scrolled_to_end();
+    fake.settle().await;
+    run.everything();
+    fake.settle().await;
+    assert_eq!(fake.with(|s| s.said.clone()), [lacks]);
+}
+
 /// A folder the servers list pages by how many rows it holds. Rows taken
 /// out after it was listed again are out of the servers' answer too, so
 /// the next page starts that many earlier.

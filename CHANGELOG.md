@@ -44,6 +44,13 @@ Penguin Mail it carries on from. GitHub shows the same text on the
 - Scrolling Junk, Trash, Archive or All Mail over two or more Google or Outlook accounts no longer shows some conversations twice and leaves others out. One very long conversation no longer stops the list.
 - A message with many inline pictures no longer freezes the window each time it draws.
 - A hidden calendar no longer redraws at every sync. It catches up when you open it.
+- A sync that arrives while you drag an event no longer drops it. The calendar catches up once you let go.
+- Company logos no longer stay missing in a list with many different senders.
+- Previewing a large photo you attached no longer holds up the window.
+- The assistant's spinner no longer stutters while an answer comes in, and a dropped event, the assistant and the account setup move without animation when the desktop asks for reduced motion.
+- Mailbox says so when an account fails to answer while you scroll Junk, Trash, Archive or All Mail. Before, its mail was missing without a word.
+- Opening the assistant before you chose a model no longer stops every keyboard shortcut until you click somewhere. In a window without room for both, the mailboxes slide out as it opens and back in as it closes. They used to jump.
+- Search works from an open conversation in a narrow window. What you typed used to go to a box that was not on screen.
 - A key pressed right after you open another conversation acts on that one, not on the one you just left.
 - A Send Later message that is on its way can no longer go out twice or get a new hour, also after the computer slept in the middle. One whose draft you deleted in another mail program says so instead of being reported as sent.
 - A message goes out once when the connection drops right after it was sent: a large one through Outlook, a draft through Gmail with an app password, and one from a POP3 account.

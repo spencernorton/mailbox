@@ -85,7 +85,7 @@ pub(super) mod previews;
 mod reach;
 mod reminders;
 mod reveal;
-mod room;
+pub(crate) mod room;
 mod save_contacts;
 mod scheduled;
 mod searching;
@@ -4183,7 +4183,7 @@ impl MainWindow {
     fn find(self: &Rc<Self>, view: &ConversationView) {
         match view.detached() || view.has_focus() {
             true => view.open_find(),
-            false => self.list.open_search(),
+            false => self.open_search(),
         }
     }
 
@@ -5317,6 +5317,11 @@ fn arranged_room(
                 split.set_collapsed(arranged.mailboxes_fold);
                 split.set_show_sidebar(!arranged.mailboxes_fold);
             }
+            // The window opens arranged. From then on the mailboxes are
+            // pinned, so they wait for the last call above and slide, both
+            // ways. Folding them unpinned does not stop a slide still
+            // running, which then leaves the mail covered.
+            split.set_pin_sidebar(true);
         }
         if let Some(assistant) = assistant_weak.upgrade() {
             let width = f64::from(arranged.panel_width);

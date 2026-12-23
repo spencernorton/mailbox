@@ -57,6 +57,8 @@ pub struct Shown {
     pub rows: Vec<ThreadSummary>,
     /// The ids of each first page put on screen, oldest first.
     pub pages: Vec<Vec<String>>,
+    /// The notices shown over the list.
+    pub said: Vec<String>,
     /// Whether the spinner is up.
     pub spinner: bool,
     pub selected: Vec<Revealed>,
@@ -246,6 +248,7 @@ impl Pane for Fake {
         self.with(|s| {
             s.pages
                 .push(listing.rows.iter().map(|r| r.id.clone()).collect());
+            s.said.extend(listing.notices);
             s.rows = listing.rows;
             s.spinner = false;
         });
@@ -253,7 +256,10 @@ impl Pane for Fake {
 
     fn append(&self, listing: Listing) {
         self.call(Call::Append);
-        self.with(|s| s.rows.extend(listing.rows));
+        self.with(|s| {
+            s.said.extend(listing.notices);
+            s.rows.extend(listing.rows);
+        });
     }
 
     fn replace(&self, changed: &[Named], rows: Vec<ThreadSummary>, _title: &str, _subtitle: &str) {

@@ -2058,6 +2058,8 @@ impl<A: Accounts> Mailboxes<A> {
         // the next page, which a page too short to scroll never does.
         let page = (from + REMOTE_PAGE).min(limit);
         let mut wanted = if rank_for.is_some() { limit } else { page };
+        // Scrolling on tells of a failure once, not with every page.
+        let told = if from == 0 { 0 } else { listing.notices.len() };
         let mut rows = Self::rows(&listing, view, limit, rank_for, evidence);
         while (rows.len() < page || rank_for.is_some())
             && !listing.complete(limit)
@@ -2070,7 +2072,7 @@ impl<A: Accounts> Mailboxes<A> {
         }
 
         let more = rows.len() < limit && !listing.complete(limit);
-        let notices = listing.notices.clone();
+        let notices = listing.notices[told..].to_vec();
         *self.remote.lock().expect("remote listing poisoned") = Some(listing);
         Ok(Listing {
             rows: rows.split_off(from.min(rows.len())),
