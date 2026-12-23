@@ -4,7 +4,9 @@ Each release of Mailbox, newest first, and before it the releases of
 Penguin Mail it carries on from. GitHub shows the same text on the
 [releases page](https://github.com/spencernorton/mailbox/releases).
 
-## Unreleased
+## 1.1.2 — 2026-12-23
+
+Sent mail and calendar changes hold up when a server or the connection fails, a message can set off less by itself, and Mailbox uses less memory and reads less from the disk.
 
 ### Fixed
 
