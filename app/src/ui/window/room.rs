@@ -285,11 +285,13 @@ impl Room {
 }
 
 /// In a demo window with room for only two of the mailboxes, the mail and
-/// the assistant: closing the assistant slides the mailboxes back in, and
+/// the assistant: closing the assistant slides the mailboxes back in,
+/// opening it before they are in leaves the mail to the pointer, and
 /// neither the assistant nor a search in a narrow window leaves the cursor
 /// in a pane that is not on screen.
 #[cfg(test)]
 pub(crate) async fn check_panes() {
+    use gtk::graphene::Point;
     use std::rc::Rc;
 
     let core = crate::core::Core::open(true).expect("isolated demo core");
@@ -311,6 +313,27 @@ pub(crate) async fn check_panes() {
     settled().await;
     assert!(win.split.is_collapsed(), "the assistant took the room");
     assert!(cursor_on_screen(), "keys reach the assistant");
+
+    win.toggle_assistant();
+    for _ in 0..100 {
+        if !win.split.is_collapsed() {
+            break;
+        }
+        glib::timeout_future(std::time::Duration::from_millis(10)).await;
+    }
+    win.toggle_assistant();
+    settled().await;
+    let page = &win.list.page;
+    let middle = Point::new(page.width() as f32 / 2.0, page.height() as f32 / 2.0);
+    let middle = page
+        .compute_point(&win.window, &middle)
+        .expect("the list is in the window");
+    let (x, y) = (f64::from(middle.x()), f64::from(middle.y()));
+    let under = win.window.pick(x, y, gtk::PickFlags::DEFAULT);
+    assert!(
+        under.is_some_and(|widget| widget.is_ancestor(page)),
+        "something covers the mail"
+    );
 
     let starts = Rc::new(RefCell::new(Vec::new()));
     let (seen, window) = (Rc::clone(&starts), win.window.clone());

@@ -41,6 +41,16 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Tests
         run: cargo test --workspace --locked
+      # One test holds every check that draws, and skips them where there is
+      # no display, as above.
+      - name: Interface checks on a hidden display
+        env:
+          PENGUIN_MAIL_REQUIRE_DISPLAY: "1"
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS: "1"
+        run: |
+          dbus-run-session -- xvfb-run -a cargo test --workspace --locked --bin penguin-mail -- \
+            the_buffer_holds_a_rich_body_and_gives_it_back
       - name: Clippy
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings

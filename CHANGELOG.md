@@ -49,7 +49,7 @@ Penguin Mail it carries on from. GitHub shows the same text on the
 - Previewing a large photo you attached no longer holds up the window.
 - The assistant's spinner no longer stutters while an answer comes in, and a dropped event, the assistant and the account setup move without animation when the desktop asks for reduced motion.
 - Mailbox says so when an account fails to answer while you scroll Junk, Trash, Archive or All Mail. Before, its mail was missing without a word.
-- Opening the assistant before you chose a model no longer stops every keyboard shortcut until you click somewhere. Closing it slides the mailboxes back in. They used to jump.
+- Opening the assistant before you chose a model no longer stops every keyboard shortcut until you click somewhere. In a window without room for both, the mailboxes slide out as it opens and back in as it closes. They used to jump.
 - Search works from an open conversation in a narrow window. What you typed used to go to a box that was not on screen.
 - A key pressed right after you open another conversation acts on that one, not on the one you just left.
 - A Send Later message that is on its way can no longer go out twice or get a new hour, also after the computer slept in the middle. One whose draft you deleted in another mail program says so instead of being reported as sent.

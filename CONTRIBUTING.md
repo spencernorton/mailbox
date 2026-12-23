@@ -75,7 +75,9 @@ CI runs these on every pull request in an Ubuntu 26.04 container set up by
 `scripts/ci-deps.sh`, then builds the Debian package, checks it with Lintian,
 installs it and starts it on a hidden display. The OpenPGP and S/MIME tests
 build a throwaway GnuPG keyring; `PENGUIN_MAIL_REQUIRE_CRYPTO=1`, which CI
-sets, makes a missing `gpg` or `gpgsm` a failure instead of a skip.
+sets, makes a missing `gpg` or `gpgsm` a failure instead of a skip. The checks
+that draw the interface skip in the same way without a display. CI runs them on
+a hidden one with `PENGUIN_MAIL_REQUIRE_DISPLAY=1`.
 
 ## Releasing
 

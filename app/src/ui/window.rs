@@ -5314,13 +5314,14 @@ fn arranged_room(
                 split.set_max_sidebar_width(width);
             }
             if split.is_collapsed() != arranged.mailboxes_fold {
-                // Pinned, the mailboxes wait for the last call here and
-                // slide in while the panel slides out. Unpinned, they fold
-                // at once rather than cover the mail on their way out.
-                split.set_pin_sidebar(!arranged.mailboxes_fold);
                 split.set_collapsed(arranged.mailboxes_fold);
                 split.set_show_sidebar(!arranged.mailboxes_fold);
             }
+            // The window opens arranged. From then on the mailboxes are
+            // pinned, so they wait for the last call above and slide, both
+            // ways. Folding them unpinned does not stop a slide still
+            // running, which then leaves the mail covered.
+            split.set_pin_sidebar(true);
         }
         if let Some(assistant) = assistant_weak.upgrade() {
             let width = f64::from(arranged.panel_width);
