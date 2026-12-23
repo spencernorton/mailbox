@@ -41,7 +41,7 @@ Penguin Mail it carries on from. GitHub shows the same text on the
 - Details names a signing domain only when the signature passed, and Outlook mail downloaded ahead of time keeps its sender checks. A message that was signed and then encrypted names its signer.
 - The message list keeps your place when it loads again while you are far down in it.
 - Marking mail read, unread or starred shows in the list at once in Junk, Trash, Archive and All Mail too.
-- Junk, Trash, Archive and All Mail show every conversation once and in order as you scroll, also over several accounts. With two or more accounts some conversations came up twice and others never showed.
+- Junk, Trash, Archive and All Mail list each conversation once and in order as you scroll. With two or more accounts some came up twice and others never showed, and one very long conversation could stop the list there.
 - A message with many inline pictures no longer freezes the window each time it draws.
 - A hidden calendar no longer redraws at every sync. It catches up when you open it.
 - A key pressed right after you open another conversation acts on that one, not on the one you just left.

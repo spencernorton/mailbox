@@ -2919,3 +2919,34 @@ async fn a_folder_of_two_accounts_pages_without_a_gap_or_a_repeat() {
     let once: std::collections::HashSet<&str> = shown.iter().map(|r| r.id.as_str()).collect();
     assert_eq!((shown.len(), once.len()), (90, 90));
 }
+
+/// A long conversation takes up whole pages and adds one row, so the rows
+/// on screen fall well behind the messages read for them.
+#[tokio::test]
+async fn a_folder_pages_on_past_a_long_conversation() {
+    let h = harness().await;
+    h.fake.with(|s| s.page_size = 1000);
+    let now = now_millis();
+    for n in 0..95 {
+        let thread = if n < 60 { "long" } else { &format!("t{n}") };
+        let mail = meta(&format!("m{n}"), thread, now - n * 1000, &["SPAM"]);
+        h.fake.seed(mail);
+    }
+    let lists = lists(&h);
+    let junk = Mailbox::Folder {
+        account_id: None,
+        folder: Folder::Junk,
+    };
+    let mut shown: Vec<ThreadSummary> = Vec::new();
+    let mut more = true;
+    while more {
+        let page = lists
+            .list(&junk, &scope(&h), &view(), Loaded::rows(&shown))
+            .await
+            .expect("the folder lists");
+        assert!(!page.rows.is_empty(), "stuck after {} rows", shown.len());
+        more = page.more;
+        shown.extend(page.rows);
+    }
+    assert_eq!(shown.len(), 36);
+}

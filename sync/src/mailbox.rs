@@ -2058,16 +2058,13 @@ impl<A: Accounts> Mailboxes<A> {
         };
         let mut rows = Self::rows(&listing, view, limit, rank_for, evidence);
         while (rows.len() <= from || rank_for.is_some())
-            && !listing.complete(wanted)
+            && !listing.complete(limit)
             && !stop.stopped()
         {
             self.fetch_page(&mut listing, &targets, limit, wanted, stop)
                 .await;
             rows = Self::rows(&listing, view, limit, rank_for, evidence);
             wanted = (wanted + REMOTE_PAGE).min(limit);
-            if wanted >= limit && listing.complete(wanted) {
-                break;
-            }
         }
 
         let more = rows.len() < limit && !listing.complete(limit);
