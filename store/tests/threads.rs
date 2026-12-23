@@ -301,10 +301,13 @@ fn spam_leaves_a_label_list_and_a_flagged_list() {
         );
     }
     let spam = ThreadFilter::account(a, set("SPAM"));
-    assert_eq!(
-        ids(threads::list_threads(&conn, &spam, 0, 10).unwrap()),
-        ["tj2"]
-    );
+    for rows in [
+        threads::list_threads(&conn, &spam, 0, 10).unwrap(),
+        threads::list_messages(&conn, &spam, 0, 10).unwrap(),
+    ] {
+        assert!(rows.iter().all(|row| row.junk));
+        assert_eq!(ids(rows), ["tj2"]);
+    }
 }
 
 /// Gmail keeps a conversation in the inbox while one of its messages

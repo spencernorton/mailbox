@@ -177,7 +177,7 @@ pub async fn confirm(
 fn request_row(request: &RequestText) -> gtk::ListBoxRow {
     let label = |text: &str, class: &str| {
         gtk::Label::builder()
-            .label(text)
+            .label(crate::assistant::show_marks(text))
             .xalign(0.0)
             .wrap(true)
             .wrap_mode(gtk::pango::WrapMode::WordChar)

@@ -14,7 +14,7 @@ use objc2_app_kit::{NSEvent, NSMenu, NSUserInterfaceItemIdentification, NSView};
 use objc2_foundation::{NSNumber, NSObjectProtocol, NSRect, NSString};
 use objc2_web_kit::{
     WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
-    WKScriptMessage, WKScriptMessageHandler, WKURLSchemeHandler, WKURLSchemeTask,
+    WKNavigationType, WKScriptMessage, WKScriptMessageHandler, WKURLSchemeHandler, WKURLSchemeTask,
     WKUserContentController, WKWebView, WKWebViewConfiguration,
 };
 
@@ -53,8 +53,8 @@ define_class!(
 
     unsafe impl WKNavigationDelegate for Bridge {
         /// Lets the page's own `about:blank` load and refuses everything
-        /// else, handing the address to whoever asked to hear it, as the
-        /// Linux page does.
+        /// else, handing the address of a click to whoever asked to hear
+        /// it, as the Linux page does.
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         fn decide(
             &self,
@@ -74,7 +74,8 @@ define_class!(
                 return;
             }
             handler.call((WKNavigationActionPolicy::Cancel,));
-            if let Some(owner) = self.ivars().owner.borrow().upgrade() {
+            let clicked = unsafe { action.navigationType() } == WKNavigationType::LinkActivated;
+            if clicked && let Some(owner) = self.ivars().owner.borrow().upgrade() {
                 owner.navigated(&uri);
             }
         }

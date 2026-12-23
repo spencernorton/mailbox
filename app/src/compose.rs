@@ -379,7 +379,7 @@ pub fn preview_page(title: &str, body: &str, dark: bool) -> String {
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\">\
          <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'none'; \
-         style-src 'unsafe-inline'; img-src data:; font-src data:\">\
+         style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'\">\
          <title>{}</title><style>body{{margin:24px;{}}}</style></head><body>{}</body></html>",
         richtext::escape(title),
         if dark {
@@ -1947,6 +1947,7 @@ mod tests {
             .and_then(|rest| rest.split('"').next())
             .expect("the page carries a content policy");
         assert!(policy.contains("default-src 'none'"), "{policy}");
+        assert!(policy.contains("form-action 'none'; base-uri 'none'"), "{policy}");
         assert!(policy.contains("img-src data:;"), "{policy}");
         assert!(!policy.contains("http"), "{policy}");
     }

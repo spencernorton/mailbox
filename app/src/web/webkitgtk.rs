@@ -210,8 +210,11 @@ impl WebView {
             else {
                 return false;
             };
-            let uri = navigation
-                .navigation_action()
+            let action = navigation.navigation_action();
+            let clicked = action.as_ref().is_some_and(|action| {
+                action.navigation_type() == webkit::NavigationType::LinkClicked
+            });
+            let uri = action
                 .and_then(|action| action.request())
                 .and_then(|request| request.uri())
                 .map(|uri| uri.to_string())
@@ -221,7 +224,9 @@ impl WebView {
                 return true;
             }
             decision.ignore();
-            asked(&uri);
+            if clicked {
+                asked(&uri);
+            }
             true
         });
     }
@@ -536,6 +541,39 @@ pub(crate) fn check_scheme_after_last_view_closes() {
             }
             assert!(weak.upgrade().is_none(), "the last view was destroyed");
         }
+    });
+}
+
+/// A page that sets off by itself is stopped and nobody hears of it.
+/// Runs on the existing GTK test thread, as the check above does.
+#[cfg(test)]
+pub(crate) fn check_only_a_click_leaves_the_page() {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    glib::MainContext::default().block_on(async {
+        let page = WebView::reading("mailrs-leave-check", |request| request.refuse());
+        let (heard, loaded) = (Rc::new(RefCell::new(Vec::new())), Rc::new(Cell::new(false)));
+        let (asked, done) = (Rc::clone(&heard), Rc::clone(&loaded));
+        page.on_navigate(move |uri| asked.borrow_mut().push(uri.to_string()));
+        page.on_loaded(move || done.set(true));
+        page.load_html(
+            "<meta http-equiv='refresh' content='0;url=https://example.com/by-itself'>\
+             <a id='link' href='https://example.com/clicked'>Go</a>",
+        );
+        let mut waits = 0;
+        while !loaded.get() && waits < 100 {
+            glib::timeout_future(Duration::from_millis(50)).await;
+            waits += 1;
+        }
+        // Room for the refresh, which sets off as soon as the page is in.
+        glib::timeout_future(Duration::from_millis(500)).await;
+        page.run("document.getElementById('link').click()");
+        while heard.borrow().is_empty() && waits < 200 {
+            glib::timeout_future(Duration::from_millis(50)).await;
+            waits += 1;
+        }
+        assert_eq!(*heard.borrow(), ["https://example.com/clicked"]);
     });
 }
 

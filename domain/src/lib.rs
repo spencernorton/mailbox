@@ -521,6 +521,10 @@ pub struct ThreadSummary {
     /// The thread carries Gmail's mute label, so replies skip the inbox.
     #[serde(default)]
     pub muted: bool,
+    /// The message whose sender this row shows is in Junk, so the sender
+    /// may be forged.
+    #[serde(skip)]
+    pub junk: bool,
     /// The flag colour chosen here for a starred row, if one was.
     #[serde(default)]
     pub flag_color: Option<FlagColor>,

@@ -67,7 +67,12 @@ define_class!(
             // A page that wants a second window is a page that wants a
             // pop-up.
             let popup = unsafe { action.targetFrame() }.is_none();
-            let policy = match popup || !self.ivars().state.may_navigate() {
+            let address = unsafe { action.request() }
+                .URL()
+                .and_then(|url| url.absoluteString())
+                .map(|url| url.to_string())
+                .unwrap_or_default();
+            let policy = match popup || !self.ivars().state.may_navigate(&address) {
                 true => WKNavigationActionPolicy::Cancel,
                 false => WKNavigationActionPolicy::Allow,
             };

@@ -112,8 +112,6 @@ pub fn present(
                 true
             });
         }
-    } else if let Some(logo) = super::sender_logo::texture(&person.email) {
-        avatar.set_custom_image(Some(&logo));
     }
     content.append(&avatar);
 

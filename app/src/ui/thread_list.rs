@@ -221,7 +221,7 @@ impl ThreadList {
             let sender = super::thread_row::person(&thread).1.to_lowercase();
             let vip = starred_people.borrow().contains(&sender);
             let appearance = row_appearance.get();
-            let photo = appearance.avatar.and_then(|_| {
+            let photo = appearance.avatar.filter(|_| !thread.junk).and_then(|_| {
                 faces
                     .borrow()
                     .as_ref()

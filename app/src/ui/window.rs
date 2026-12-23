@@ -2215,6 +2215,10 @@ impl MainWindow {
                 .find(|a| a.email.eq_ignore_ascii_case(&address))
                 .map(|a| a.display().to_string())
         });
+        // A sender the page shows no picture of wears no logo here either.
+        let pictured = view
+            .read(OpenThread::pictured_senders)
+            .is_some_and(|senders| senders.iter().any(|s| s.eq_ignore_ascii_case(&address)));
         let this = Rc::clone(self);
         glib::spawn_future_local(async move {
             let book = this.core.contacts();
@@ -2248,13 +2252,14 @@ impl MainWindow {
                     addresses: vec![address.clone()],
                     organization: None,
                     phone: None,
-                    photo: app.photo(&address),
+                    photo: pictured.then(|| app.photo(&address)).flatten(),
                     vip,
                 },
             };
             let display = person.name.clone();
             let window = Rc::clone(&this);
-            contact_card::present(&this.window, person, Some(app.logos()), move |choice| match choice {
+            let logos = pictured.then(|| app.logos());
+            contact_card::present(&this.window, person, logos, move |choice| match choice {
                 contact_card::Choice::Write(to) => {
                     window.act(&window.conversation, Action::Mailto(to))
                 }
@@ -2440,9 +2445,8 @@ impl MainWindow {
             return;
         };
         for view in self.views() {
-            let senders = view.read(OpenThread::senders);
-            if let Some(senders) = senders {
-                view.set_photos(app.sender_photos(senders.into_iter().filter(|s| !s.is_empty())));
+            if let Some(senders) = view.read(OpenThread::pictured_senders) {
+                view.set_photos(app.sender_photos(senders.into_iter()));
             }
         }
     }
@@ -2455,14 +2459,14 @@ impl MainWindow {
             return;
         };
         for view in self.views() {
-            let Some(senders) = view.read(OpenThread::senders) else {
+            let Some(senders) = view.read(OpenThread::pictured_senders) else {
                 continue;
             };
             if senders
                 .iter()
                 .any(|s| crate::sender_logos::SenderLogos::matches_domains(s, domains))
             {
-                view.set_photos(app.sender_photos(senders.into_iter().filter(|s| !s.is_empty())));
+                view.set_photos(app.sender_photos(senders.into_iter()));
             }
         }
     }
