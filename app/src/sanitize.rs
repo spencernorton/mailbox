@@ -452,7 +452,9 @@ fn restyle(html: &str, scheme: Scheme) -> (String, bool) {
         };
         let (css, hit) = point_at_stand_ins(&css);
         rewrote |= hit;
-        out.push_str(&css);
+        // Taking a rule out can join a `<` to a `/`, and `</style` ends the
+        // element. CSS reads `<\/` as the same text, and HTML reads on.
+        out.push_str(&css.replace("</", "<\\/"));
         rest = &rest[end..];
     }
     out.push_str(rest);
@@ -708,6 +710,22 @@ mod dark_tests {
         assert!(out.contains(".b{color:#444}"), "{out}");
         assert!(!out.contains("#eee"), "{out}");
         assert!(!out.contains("prefers-color-scheme"), "{out}");
+    }
+
+    #[test]
+    fn taking_a_rule_out_never_ends_the_style_element() {
+        for css in [
+            ".a{color:red}<color-scheme:x;/style><img src=x>",
+            "<@media (prefers-color-scheme:dark){.b{color:red}}/style><img src=x>",
+            "<@media (prefers-color-scheme:dark){/style><img src=x>}",
+        ] {
+            let mail = format!("<style>{css}</style><p>Hello</p>");
+            let cleaning = super::Cleaning::new(&mail, None);
+            for page in [cleaning.light(), cleaning.dark()] {
+                assert_eq!(page.matches("</style").count(), 1, "{page}");
+                assert!(page.contains("</style><p>Hello</p>"), "{page}");
+            }
+        }
     }
 
     #[test]
