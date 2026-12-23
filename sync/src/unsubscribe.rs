@@ -86,12 +86,12 @@ fn web_link(link: &str) -> bool {
         })
 }
 
-/// The words a request to leave a list is made of.
-const REQUEST: [&str; 10] = [
+/// The words a request to leave a list is made of. Not "leave": with two
+/// dates it asks an employer for time off.
+const REQUEST: [&str; 9] = [
     "unsubscribe",
     "unsub",
     "remove",
-    "leave",
     "signoff",
     "optout",
     "opt",
@@ -103,13 +103,16 @@ const REQUEST: [&str; 10] = [
 /// Whether a request mail holds only the words and codes a list asks for.
 /// The sender wrote it and it goes out in the person's name, so a run that
 /// shows no dialog sends nothing that could read as a message from them:
-/// only the words above, and numbers or hexadecimal codes.
+/// only the words above, and numbers or hexadecimal codes. A code holds a
+/// digit, since the letters `a` to `f` alone spell words.
 pub fn only_a_code(subject: &str, body: &str) -> bool {
     [subject, body].iter().all(|text| {
         text.split(|c: char| c.is_whitespace() || "-_:=+".contains(c))
+            .filter(|piece| !piece.is_empty())
             .all(|piece| {
-                piece.chars().all(|c| c.is_ascii_hexdigit())
-                    || REQUEST.iter().any(|word| piece.eq_ignore_ascii_case(word))
+                let code = piece.contains(|c: char| c.is_ascii_digit())
+                    && piece.chars().all(|c| c.is_ascii_hexdigit());
+                code || REQUEST.iter().any(|word| piece.eq_ignore_ascii_case(word))
             })
     })
 }
@@ -450,6 +453,8 @@ mod tests {
             "I-accept-the-offer-of-2026",
             "IHerebyResign",
             "IResign2026",
+            "Acceded: fee 5000",
+            "Leave 2026-12-24 - 2026-12-31",
             "我今天辞职",
             "https://offer.example/x",
             "www.offer1.example",
