@@ -754,10 +754,7 @@ impl Harness {
                 db.clone(),
                 dir.path().join("photos"),
             )),
-            outbox: Arc::new(mailrs_sync::Outbox::new(
-                Arc::clone(&connected),
-                db.clone(),
-            )),
+            outbox: Arc::new(mailrs_sync::Outbox::new(Arc::clone(&connected), db.clone())),
             accounts: connected,
             db: db.clone(),
         };

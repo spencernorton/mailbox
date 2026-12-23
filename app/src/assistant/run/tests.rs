@@ -855,6 +855,14 @@ async fn the_automatic_reply_reads_back_what_it_stored() {
     let read = h.ok("get_automatic_reply", json!({"account": ME})).await;
     assert_eq!(read, set);
 
+    h.gmail.with(|s| s.vacation.domain_only = true);
+    h.ok("set_automatic_reply", json!({"account": ME})).await;
+    let inside = h.asked().questions.last().cloned().unwrap_or_default();
+    assert!(
+        inside.contains("Only people in your organization get it."),
+        "{inside}"
+    );
+
     assert_eq!(
         h.run(
             "set_automatic_reply",

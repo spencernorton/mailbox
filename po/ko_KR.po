@@ -1142,49 +1142,53 @@ msgstr "이 메시지의 헤더가 너무 커서 분석할 수 없습니다."
 msgid "Open a conversation first."
 msgstr "먼저 대화를 여세요."
 
-#: app/src/assistant/run.rs:1138
+#: app/src/assistant/run.rs:1151
 msgid "Move {count} conversation to the Trash?"
 msgid_plural "Move {count} conversations to the Trash?"
 msgstr[0] "대화 {count}개를 휴지통으로 이동할까요?"
 
-#: app/src/assistant/run.rs:1305
+#: app/src/assistant/run.rs:1318
 msgid ""
 "Don't Allow labels only the mail in accounts that have the label already."
 msgstr ""
 "허용 안 함을 선택하면 해당 라벨이 이미 있는 계정의 메일에만 라벨을 적용합니"
 "다."
 
-#: app/src/assistant/run.rs:1342
+#: app/src/assistant/run.rs:1355
 msgid "Block {address}? Their future mail goes straight to the Trash."
 msgstr ""
 "{address}를 차단할까요? 앞으로 이 주소의 메일은 바로 휴지통으로 이동합니다."
 
-#: app/src/assistant/run.rs:1424 app/src/assistant/run/calendar.rs:233
-#: app/src/assistant/run/calendar.rs:904
+#: app/src/assistant/run.rs:1437 app/src/assistant/run/calendar.rs:233
+#: app/src/assistant/run/calendar.rs:907
 msgid "%a %-d %b"
 msgstr "%-m월 %-d일 %a"
 
-#: app/src/assistant/run.rs:1430
+#: app/src/assistant/run.rs:1443
 msgid " from {first} to {last}"
 msgstr ", {first}부터 {last}까지"
 
-#: app/src/assistant/run.rs:1433
+#: app/src/assistant/run.rs:1446
 msgid " until {last}"
 msgstr ", {last}까지"
 
-#: app/src/assistant/run.rs:1434
+#: app/src/assistant/run.rs:1447
 msgid " from {first}"
 msgstr ", {first}부터"
 
-#: app/src/assistant/run.rs:1438
+#: app/src/assistant/run.rs:1453
+msgid "Only people in your organization get it."
+msgstr ""
+
+#: app/src/assistant/run.rs:1454
 msgid "Only your contacts get it."
 msgstr ""
 
-#: app/src/assistant/run.rs:1439
+#: app/src/assistant/run.rs:1455
 msgid "Everyone who writes to you gets it."
 msgstr ""
 
-#: app/src/assistant/run.rs:1443
+#: app/src/assistant/run.rs:1459
 #, fuzzy
 #| msgid ""
 #| "Turn on the automatic reply for {account}{dates}?\n"
@@ -1202,37 +1206,37 @@ msgstr ""
 "\"{subject}\"\n"
 "{body}"
 
-#: app/src/assistant/run.rs:1455
+#: app/src/assistant/run.rs:1471
 msgid "Turn off the automatic reply for {account}?"
 msgstr "{account}의 자동 회신을 끌까요?"
 
-#: app/src/assistant/run.rs:1557
+#: app/src/assistant/run.rs:1573
 msgid "Create a rule for {account}: {when} → {then}?"
 msgstr "{account}에 규칙을 만들까요: {when} → {then}?"
 
-#: app/src/assistant/run.rs:1614
+#: app/src/assistant/run.rs:1630
 #, fuzzy
 #| msgid "Create a rule for {account}: {when} → {then}?"
 msgid "Delete the rule for {account}: {when} → {then}?"
 msgstr "{account}에 규칙을 만들까요: {when} → {then}?"
 
-#: app/src/assistant/run.rs:1676
+#: app/src/assistant/run.rs:1692
 msgid "Load remote images from every sender?"
 msgstr "모든 발신자의 외부 이미지를 불러올까요?"
 
-#: app/src/assistant/run.rs:1677 app/src/assistant/run/manage.rs:586
+#: app/src/assistant/run.rs:1693 app/src/assistant/run/manage.rs:586
 msgid "Loading a remote image tells the sender when you opened their mail."
 msgstr "외부 이미지를 불러오면 발신자가 메일을 연 시간을 알 수 있습니다."
 
-#: app/src/assistant/run.rs:1684
+#: app/src/assistant/run.rs:1700
 msgid "Change the setting {name} to {value}?"
 msgstr "{name} 설정을 {value}(으)로 변경할까요?"
 
-#: app/src/assistant/run.rs:1713
+#: app/src/assistant/run.rs:1729
 msgid "Remove your signature for {account}?"
 msgstr "{account}의 서명을 삭제할까요?"
 
-#: app/src/assistant/run.rs:1717
+#: app/src/assistant/run.rs:1733
 msgid ""
 "Change your signature for {account} to:\n"
 "\n"
@@ -1242,7 +1246,7 @@ msgstr ""
 "\n"
 "{text}"
 
-#: app/src/assistant/run.rs:1864
+#: app/src/assistant/run.rs:1880
 msgid ""
 "Hide My Email needs masked addresses or labels, and {provider} offers "
 "neither on this account."
@@ -1250,15 +1254,15 @@ msgstr ""
 "이메일 가리기에는 가려진 주소나 라벨이 필요하지만 {provider}에서는 이 계정에 "
 "둘 다 제공하지 않습니다."
 
-#: app/src/assistant/run.rs:1932
+#: app/src/assistant/run.rs:1948
 msgid "Turn off {address}? Mail sent to it will go to the Trash."
 msgstr "{address}를 끌까요? 이 주소로 보낸 메일은 휴지통으로 이동합니다."
 
-#: app/src/assistant/run.rs:1936
+#: app/src/assistant/run.rs:1952
 msgid "Turn {address} back on? Mail sent to it will arrive again."
 msgstr "{address}를 다시 켤까요? 이 주소로 보낸 메일을 다시 받게 됩니다."
 
-#: app/src/assistant/run.rs:2045
+#: app/src/assistant/run.rs:2061
 msgid ""
 "Move mail from {sender} to {category} in {account}, and send their future "
 "mail there too?"
@@ -1266,7 +1270,7 @@ msgstr ""
 "{account}에서 {sender}의 메일을 {category}(으)로 이동하고 앞으로 받을 메일도 "
 "그곳으로 보낼까요?"
 
-#: app/src/assistant/run.rs:2057
+#: app/src/assistant/run.rs:2073
 msgid ""
 "Move mail from {sender} to {category} in {account}, and add a {provider} "
 "rule for their future mail?"
@@ -1274,7 +1278,7 @@ msgstr ""
 "{account}에서 {sender}의 메일을 {category}(으)로 이동하고 앞으로 받을 메일에 "
 "대한 {provider} 규칙을 추가할까요?"
 
-#: app/src/assistant/run/calendar.rs:239 app/src/assistant/run/calendar.rs:908
+#: app/src/assistant/run/calendar.rs:239 app/src/assistant/run/calendar.rs:911
 msgid "%a %-d %b %H:%M"
 msgstr "%-m월 %-d일 %a %H:%M"
 
@@ -1283,78 +1287,78 @@ msgstr "%-m월 %-d일 %a %H:%M"
 msgid "{first} to {last}"
 msgstr "{first}부터 {last}까지"
 
-#: app/src/assistant/run/calendar.rs:594
+#: app/src/assistant/run/calendar.rs:595
 msgid "Add “{title}” to the calendar “{calendar}” for {account}, {when}?"
 msgstr ""
 "{when}, {account}의 \"{calendar}\" 캘린더에 \"{title}\" 일정을 추가할까요?"
 
-#: app/src/assistant/run/calendar.rs:603
+#: app/src/assistant/run/calendar.rs:604
 msgid "Add “{title}” to the calendar for {account}, {when}?"
 msgstr "{when}, {account}의 캘린더에 \"{title}\" 일정을 추가할까요?"
 
-#: app/src/assistant/run/calendar.rs:616
+#: app/src/assistant/run/calendar.rs:617
 msgid "Guests get an invitation: {guests}."
 msgstr "다음 참석자에게 초대장을 보냅니다: {guests}."
 
-#: app/src/assistant/run/calendar.rs:621 app/src/assistant/run/calendar.rs:688
+#: app/src/assistant/run/calendar.rs:622 app/src/assistant/run/calendar.rs:694
 msgid "Where: {value}"
 msgstr "장소: {value}"
 
-#: app/src/assistant/run/calendar.rs:622 app/src/assistant/run/calendar.rs:694
+#: app/src/assistant/run/calendar.rs:623 app/src/assistant/run/calendar.rs:697
 msgid "Description: {value}"
 msgstr "설명: {value}"
 
-#: app/src/assistant/run/calendar.rs:679
-msgid "Title: {value}"
-msgstr "제목: {value}"
-
 #: app/src/assistant/run/calendar.rs:682
-msgid "Starts: {value}"
-msgstr "시작: {value}"
-
-#: app/src/assistant/run/calendar.rs:685
-msgid "Ends: {value}"
-msgstr "종료: {value}"
-
-#: app/src/assistant/run/calendar.rs:691
 msgid "Guests: {value}"
 msgstr "참석자: {value}"
 
-#: app/src/assistant/run/calendar.rs:701
+#: app/src/assistant/run/calendar.rs:685
+msgid "Title: {value}"
+msgstr "제목: {value}"
+
+#: app/src/assistant/run/calendar.rs:688
+msgid "Starts: {value}"
+msgstr "시작: {value}"
+
+#: app/src/assistant/run/calendar.rs:691
+msgid "Ends: {value}"
+msgstr "종료: {value}"
+
+#: app/src/assistant/run/calendar.rs:704
 #, fuzzy
 #| msgid "Change “{title}” on the calendar for {account}?"
 msgid "Change “{title}” ({when}) on the calendar for {account}?"
 msgstr "{account}의 캘린더에서 \"{title}\" 일정을 변경할까요?"
 
-#: app/src/assistant/run/calendar.rs:703
+#: app/src/assistant/run/calendar.rs:706
 #, fuzzy
 #| msgid "Change “{title}” on the calendar for {account}?"
 msgid ""
 "Change every event of the series “{title}” on the calendar for {account}?"
 msgstr "{account}의 캘린더에서 \"{title}\" 일정을 변경할까요?"
 
-#: app/src/assistant/run/calendar.rs:752
+#: app/src/assistant/run/calendar.rs:755
 #, fuzzy
 #| msgid "Delete “{title}” from the calendar for {account}?"
 msgid "Delete “{title}” ({when}) from the calendar for {account}?"
 msgstr "{account}의 캘린더에서 \"{title}\" 일정을 삭제할까요?"
 
-#: app/src/assistant/run/calendar.rs:754
+#: app/src/assistant/run/calendar.rs:757
 #, fuzzy
 #| msgid "Delete “{title}” from the calendar for {account}?"
 msgid ""
 "Delete every event of the series “{title}” from the calendar for {account}?"
 msgstr "{account}의 캘린더에서 \"{title}\" 일정을 삭제할까요?"
 
-#: app/src/assistant/run/calendar.rs:808
+#: app/src/assistant/run/calendar.rs:811
 msgid "The new guests get their invitation, and the others get an update."
 msgstr "새 참석자에게는 초대장을, 기존 참석자에게는 변경 사항을 보냅니다."
 
-#: app/src/assistant/run/calendar.rs:810
+#: app/src/assistant/run/calendar.rs:813
 msgid "Its guests are told."
 msgstr "참석자에게 알립니다."
 
-#: app/src/assistant/run/calendar.rs:841
+#: app/src/assistant/run/calendar.rs:844
 msgid "Answer {answer} to “{title}”?"
 msgstr "\"{title}\"에 {answer}(으)로 응답할까요?"
 
@@ -1770,7 +1774,7 @@ msgstr "{sender}의 이미지를 더 이상 불러오지 않을까요?"
 msgid "Export {what} to {file}?"
 msgstr "{what}을(를) {file}(으)로 내보낼까요?"
 
-#: app/src/assistant/run/manage.rs:735
+#: app/src/assistant/run/manage.rs:731
 msgid "the message “{subject}”"
 msgstr "\"{subject}\" 메시지"
 
@@ -1864,7 +1868,7 @@ msgstr "{recipients}에게 숨은참조"
 msgid "Forwards “{subject}” from {sender}"
 msgstr "{sender}의 \"{subject}\" 전달"
 
-#: app/src/assistant/run/writing.rs:275 app/src/assistant/run/writing.rs:1022
+#: app/src/assistant/run/writing.rs:275 app/src/assistant/run/writing.rs:1024
 msgid "Attached: {files}"
 msgstr "첨부: {files}"
 
@@ -1881,51 +1885,51 @@ msgstr[0] "이 컴퓨터의 파일 {count}개를 임시보관 메일에 넣을�
 msgid "Send “{subject}” to {recipients}?"
 msgstr "\"{subject}\"을(를) {recipients}에게 보낼까요?"
 
-#: app/src/assistant/run/writing.rs:837
+#: app/src/assistant/run/writing.rs:839
 msgid "Change the draft “{subject}”?"
 msgstr "\"{subject}\" 임시보관 메일을 변경할까요?"
 
-#: app/src/assistant/run/writing.rs:993
+#: app/src/assistant/run/writing.rs:995
 msgid "nobody"
 msgstr "없음"
 
-#: app/src/assistant/run/writing.rs:999
+#: app/src/assistant/run/writing.rs:1001
 msgid "To: {recipients}"
 msgstr "받는 사람: {recipients}"
 
-#: app/src/assistant/run/writing.rs:1002
+#: app/src/assistant/run/writing.rs:1004
 msgid "Cc: {recipients}"
 msgstr "참조: {recipients}"
 
-#: app/src/assistant/run/writing.rs:1005
+#: app/src/assistant/run/writing.rs:1007
 msgid "Bcc: {recipients}"
 msgstr "숨은참조: {recipients}"
 
-#: app/src/assistant/run/writing.rs:1009
+#: app/src/assistant/run/writing.rs:1011
 msgid "Subject: {subject}"
 msgstr "제목: {subject}"
 
-#: app/src/assistant/run/writing.rs:1015
+#: app/src/assistant/run/writing.rs:1017
 msgid "Takes out: {files}"
 msgstr "제거: {files}"
 
-#: app/src/assistant/run/writing.rs:1030
+#: app/src/assistant/run/writing.rs:1032
 msgid "Goes out encrypted"
 msgstr "암호화하여 발송"
 
-#: app/src/assistant/run/writing.rs:1031
+#: app/src/assistant/run/writing.rs:1033
 msgid "Goes out unencrypted"
 msgstr "암호화 없이 발송"
 
-#: app/src/assistant/run/writing.rs:1035
+#: app/src/assistant/run/writing.rs:1037
 msgid "Goes out signed"
 msgstr "서명하여 발송"
 
-#: app/src/assistant/run/writing.rs:1036
+#: app/src/assistant/run/writing.rs:1038
 msgid "Goes out unsigned"
 msgstr "서명 없이 발송"
 
-#: app/src/assistant/run/writing.rs:1041
+#: app/src/assistant/run/writing.rs:1043
 #, fuzzy
 #| msgid "New text in place of the old"
 msgid ""
@@ -1933,7 +1937,7 @@ msgid ""
 "{body}"
 msgstr "기존 내용을 새 내용으로 바꿈"
 
-#: app/src/assistant/run/writing.rs:1052
+#: app/src/assistant/run/writing.rs:1054
 msgid "Delete the draft “{subject}”? {provider} cannot bring it back."
 msgstr ""
 "\"{subject}\" 임시보관 메일을 삭제할까요? {provider}에서 복구할 수 없습니다."
@@ -5760,56 +5764,56 @@ msgstr "수행한 작업"
 msgid "You"
 msgstr "나"
 
-#: app/src/ui/assistant.rs:749
+#: app/src/ui/assistant.rs:751
 msgid "Don't Allow"
 msgstr "허용 안 함"
 
-#: app/src/ui/assistant.rs:751
+#: app/src/ui/assistant.rs:753
 msgid "Allow"
 msgstr "허용"
 
-#: app/src/ui/assistant.rs:755
+#: app/src/ui/assistant.rs:757
 msgid "Always Allow"
 msgstr "항상 허용"
 
-#: app/src/ui/assistant.rs:795
+#: app/src/ui/assistant.rs:797
 msgid "Allowed"
 msgstr "허용됨"
 
-#: app/src/ui/assistant.rs:796
+#: app/src/ui/assistant.rs:798
 msgid "Always allowed"
 msgstr "항상 허용됨"
 
-#: app/src/ui/assistant.rs:797
+#: app/src/ui/assistant.rs:799
 msgid "Not allowed"
 msgstr "허용되지 않음"
 
-#: app/src/ui/assistant.rs:882
+#: app/src/ui/assistant.rs:884
 msgid "Ask Penguin Mail…"
 msgstr "Penguin Mail에 질문…"
 
-#: app/src/ui/assistant.rs:891
+#: app/src/ui/assistant.rs:893
 msgid "Ask Penguin Mail"
 msgstr "Penguin Mail에 질문"
 
-#: app/src/ui/assistant.rs:1105 app/src/ui/assistant.rs:1268
+#: app/src/ui/assistant.rs:1107 app/src/ui/assistant.rs:1270
 msgid "Running"
 msgstr "실행 중"
 
-#: app/src/ui/assistant.rs:1106 app/src/ui/assistant.rs:1269
+#: app/src/ui/assistant.rs:1108 app/src/ui/assistant.rs:1271
 #: app/src/ui/calendar/editor.rs:515 app/src/ui/hide_my_email.rs:851
 msgid "Done"
 msgstr "완료"
 
-#: app/src/ui/assistant.rs:1107 app/src/ui/assistant.rs:1270
+#: app/src/ui/assistant.rs:1109 app/src/ui/assistant.rs:1272
 msgid "Failed"
 msgstr "실패"
 
-#: app/src/ui/assistant.rs:1176
+#: app/src/ui/assistant.rs:1178
 msgid "Result"
 msgstr "결과"
 
-#: app/src/ui/assistant.rs:1185
+#: app/src/ui/assistant.rs:1187
 msgid "Input"
 msgstr "입력"
 
@@ -14116,11 +14120,11 @@ msgstr "{account}의 메일을 불러올 수 없습니다: {reason}"
 msgid "Change the filters or load more messages if available."
 msgstr "필터를 바꾸거나, 메시지가 더 있으면 불러오세요."
 
-#: sync/src/mailbox.rs:1424
+#: sync/src/mailbox.rs:1428
 msgid "This smart mailbox has no conditions"
 msgstr "이 스마트 메일함에는 조건이 없습니다"
 
-#: sync/src/mailbox.rs:1528
+#: sync/src/mailbox.rs:1532
 #, fuzzy
 #| msgid "{count} time"
 #| msgid_plural "{count} times"
@@ -14128,79 +14132,79 @@ msgid "{count} item"
 msgid_plural "{count} items"
 msgstr[0] "{count}회"
 
-#: sync/src/mailbox.rs:2139
+#: sync/src/mailbox.rs:2146
 msgid "Results for {account} come from the mail on this computer alone"
 msgstr "{account}의 결과는 이 컴퓨터의 메일만 검색합니다"
 
-#: sync/src/mailbox.rs:2362
+#: sync/src/mailbox.rs:2366
 msgid "Returns {when}"
 msgstr "{when}에 다시 표시"
 
-#: sync/src/mailbox.rs:2405 sync/src/mailbox.rs:2508
+#: sync/src/mailbox.rs:2409 sync/src/mailbox.rs:2512
 msgid "No recipients"
 msgstr "수신자 없음"
 
-#: sync/src/mailbox.rs:2408 sync/src/mailbox.rs:2511
+#: sync/src/mailbox.rs:2412 sync/src/mailbox.rs:2515
 msgid "To {recipients}"
 msgstr "받는 사람 {recipients}"
 
-#: sync/src/mailbox.rs:2451
+#: sync/src/mailbox.rs:2455
 msgid "{count} unread · {category}"
 msgid_plural "{count} unread · {category}"
 msgstr[0] "읽지 않음 {count}개 · {category}"
 
-#: sync/src/mailbox.rs:2456
+#: sync/src/mailbox.rs:2460
 msgid "{count} unread"
 msgid_plural "{count} unread"
 msgstr[0] "읽지 않음 {count}개"
 
-#: sync/src/mailbox.rs:2463
+#: sync/src/mailbox.rs:2467
 msgid "Sent yesterday, no reply yet"
 msgstr "어제 보냄, 아직 답장 없음"
 
-#: sync/src/mailbox.rs:2465
+#: sync/src/mailbox.rs:2469
 msgid "Sent {days} day ago, no reply yet"
 msgid_plural "Sent {days} days ago, no reply yet"
 msgstr[0] "{days}일 전에 보냄, 아직 답장 없음"
 
-#: sync/src/mailbox.rs:2549
+#: sync/src/mailbox.rs:2553
 msgid "The server has not sent this message yet."
 msgstr "서버가 아직 이 메시지를 보내지 않았습니다."
 
-#: sync/src/mailbox.rs:2550
+#: sync/src/mailbox.rs:2554
 msgid "Penguin Mail has not confirmed that the server took this message."
 msgstr "Penguin Mail이 서버의 메시지 수신 여부를 확인하지 못했습니다."
 
-#: sync/src/mailbox.rs:2560
+#: sync/src/mailbox.rs:2564
 msgid "Sends {when}."
 msgstr "{when}에 보냅니다."
 
-#: sync/src/mailbox.rs:2561
+#: sync/src/mailbox.rs:2565
 msgid "The server sends it even if Penguin Mail is closed."
 msgstr "Penguin Mail을 닫아도 서버가 전송합니다."
 
-#: sync/src/mailbox.rs:2563
+#: sync/src/mailbox.rs:2567
 msgid "Sends {when}"
 msgstr "{when}에 보냄"
 
-#: sync/src/mailbox.rs:2570
+#: sync/src/mailbox.rs:2574
 msgid "Check Sent. Penguin Mail could not confirm it went out."
 msgstr ""
 "보낸편지함을 확인하세요. Penguin Mail이 전송 여부를 확인하지 못했습니다."
 
-#: sync/src/mailbox.rs:2573
+#: sync/src/mailbox.rs:2577
 msgid "Canceled in another app."
 msgstr "다른 앱에서 취소했습니다."
 
-#: sync/src/mailbox.rs:2575
+#: sync/src/mailbox.rs:2579
 msgid "Not sent"
 msgstr "보내지 않음"
 
-#: sync/src/mailbox.rs:2582
+#: sync/src/mailbox.rs:2586
 msgid "{problem}. Trying again {when}"
 msgstr "{problem}. {when}에 다시 시도"
 
-#: sync/src/mailbox.rs:2589
+#: sync/src/mailbox.rs:2593
 msgid "{problem}. Penguin Mail stopped trying"
 msgstr "{problem}. Penguin Mail이 재시도를 중지했습니다"
 

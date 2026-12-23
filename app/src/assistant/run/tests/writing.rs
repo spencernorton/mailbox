@@ -903,6 +903,14 @@ async fn edit_draft_needs_a_draft_and_a_change() {
             .await
             .is_err_and(|e| e.starts_with("Name at least one change"))
     );
+    assert!(
+        h.run(
+            "edit_draft",
+            json!({"account": ME, "message_id": "d1", "subject": "Ferns\n\n\nx"})
+        )
+        .await
+        .is_err_and(|e| e.contains("control character"))
+    );
     assert!(h.asked().questions.is_empty());
 }
 

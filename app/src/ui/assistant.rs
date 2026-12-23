@@ -731,10 +731,12 @@ impl AssistantPane {
             .margin_start(12)
             .margin_end(12)
             .build();
-        // A long question scrolls inside the card instead of cutting its end.
+        // A long question scrolls inside the card instead of cutting its
+        // end. Its scrollbar stays in sight, which says there is more.
         card.append(
             &gtk::ScrolledWindow::builder()
                 .child(&words)
+                .overlay_scrolling(false)
                 .hscrollbar_policy(gtk::PolicyType::Never)
                 .propagate_natural_height(true)
                 .max_content_height(280)

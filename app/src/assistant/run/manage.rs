@@ -647,30 +647,26 @@ impl<A: Accounts> Tools<A> {
             let mail = Arc::clone(&self.modules.mail);
             let bytes = self
                 .call(async move {
-                    anyhow::ensure!(
-                        !tokio::fs::try_exists(&path).await?,
-                        "{} was made meanwhile, so nothing was written. Export again for a new name.",
-                        path.display()
-                    );
-                    let bytes = match format {
-                        Format::Mbox => mail.export_mbox_file(&targets, &path).await?,
-                        Format::Eml => {
-                            let target = &targets[0];
-                            let id = target.message_id.clone().unwrap_or_default();
-                            let raw = mail.export_message(target.account_id, &id).await?;
-                            let mut out = tokio::fs::OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .open(&path)
-                                .await?;
-                            tokio::io::AsyncWriteExt::write_all(&mut out, raw.as_slice()).await?;
-                            // A tokio file writes in the background, so
-                            // flush before it drops.
-                            tokio::io::AsyncWriteExt::flush(&mut out).await?;
-                            raw.len() as u64
-                        }
-                    };
-                    Ok::<u64, anyhow::Error>(bytes)
+                    // Takes the name before the download, so no file that
+                    // appears under it meanwhile is replaced.
+                    tokio::fs::File::create_new(&path).await?;
+                    let exported: anyhow::Result<u64> = async {
+                        Ok(match format {
+                            Format::Mbox => mail.export_mbox_file(&targets, &path).await?,
+                            Format::Eml => {
+                                let target = &targets[0];
+                                let id = target.message_id.clone().unwrap_or_default();
+                                let raw = mail.export_message(target.account_id, &id).await?;
+                                tokio::fs::write(&path, raw.as_slice()).await?;
+                                raw.len() as u64
+                            }
+                        })
+                    }
+                    .await;
+                    if exported.is_err() {
+                        let _ = tokio::fs::remove_file(&path).await;
+                    }
+                    exported
                 })
                 .await?;
             Ok(json!({"file": file, "bytes": bytes}))

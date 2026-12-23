@@ -63,6 +63,12 @@ impl ListPane {
     }
 }
 
+/// Whether the list ends in More. Scrolling loads the next page too, but a
+/// page the servers filled can fit a tall window whole.
+fn offers_more(win: &MainWindow, listing: &Listing) -> bool {
+    listing.more && (listing.replace || listing.next.is_some() || win.shown().is_remote())
+}
+
 impl Pane for ListPane {
     fn scope(&self) -> Scope {
         self.window().map_or_else(Scope::default, |win| win.scope())
@@ -106,8 +112,7 @@ impl Pane for ListPane {
         for notice in &listing.notices {
             win.toast(notice);
         }
-        win.list
-            .show_more(listing.more && (listing.replace || listing.next.is_some()));
+        win.list.show_more(offers_more(&win, &listing));
         let rows = win
             .in_flight
             .keep_out(listing.rows)
@@ -123,8 +128,7 @@ impl Pane for ListPane {
 
     fn append(&self, listing: Listing) {
         if let Some(win) = self.window() {
-            win.list
-                .show_more(listing.more && (listing.replace || listing.next.is_some()));
+            win.list.show_more(offers_more(&win, &listing));
             let rows = win.in_flight.keep_out(listing.rows);
             win.list.append(rows.into_iter().map(Rc::new).collect());
         }

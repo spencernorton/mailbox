@@ -1176,51 +1176,55 @@ msgstr "Header pesan ini terlalu besar untuk dianalisis."
 msgid "Open a conversation first."
 msgstr "Buka percakapan terlebih dahulu."
 
-#: app/src/assistant/run.rs:1138
+#: app/src/assistant/run.rs:1151
 msgid "Move {count} conversation to the Trash?"
 msgid_plural "Move {count} conversations to the Trash?"
 msgstr[0] "Pindahkan {count} percakapan ke Sampah?"
 msgstr[1] "Pindahkan {count} percakapan ke Sampah?"
 
-#: app/src/assistant/run.rs:1305
+#: app/src/assistant/run.rs:1318
 msgid ""
 "Don't Allow labels only the mail in accounts that have the label already."
 msgstr ""
 "Jangan Izinkan hanya memberi label pada email dalam akun yang sudah memiliki "
 "label tersebut."
 
-#: app/src/assistant/run.rs:1342
+#: app/src/assistant/run.rs:1355
 msgid "Block {address}? Their future mail goes straight to the Trash."
 msgstr ""
 "Blokir {address}? Email berikutnya dari pengirim ini akan langsung masuk ke "
 "Sampah."
 
-#: app/src/assistant/run.rs:1424 app/src/assistant/run/calendar.rs:233
-#: app/src/assistant/run/calendar.rs:904
+#: app/src/assistant/run.rs:1437 app/src/assistant/run/calendar.rs:233
+#: app/src/assistant/run/calendar.rs:907
 msgid "%a %-d %b"
 msgstr "%a %-d %b"
 
-#: app/src/assistant/run.rs:1430
+#: app/src/assistant/run.rs:1443
 msgid " from {first} to {last}"
 msgstr " dari {first} sampai {last}"
 
-#: app/src/assistant/run.rs:1433
+#: app/src/assistant/run.rs:1446
 msgid " until {last}"
 msgstr " sampai {last}"
 
-#: app/src/assistant/run.rs:1434
+#: app/src/assistant/run.rs:1447
 msgid " from {first}"
 msgstr " mulai {first}"
 
-#: app/src/assistant/run.rs:1438
+#: app/src/assistant/run.rs:1453
+msgid "Only people in your organization get it."
+msgstr ""
+
+#: app/src/assistant/run.rs:1454
 msgid "Only your contacts get it."
 msgstr ""
 
-#: app/src/assistant/run.rs:1439
+#: app/src/assistant/run.rs:1455
 msgid "Everyone who writes to you gets it."
 msgstr ""
 
-#: app/src/assistant/run.rs:1443
+#: app/src/assistant/run.rs:1459
 #, fuzzy
 #| msgid ""
 #| "Turn on the automatic reply for {account}{dates}?\n"
@@ -1238,39 +1242,39 @@ msgstr ""
 "“{subject}”\n"
 "{body}"
 
-#: app/src/assistant/run.rs:1455
+#: app/src/assistant/run.rs:1471
 msgid "Turn off the automatic reply for {account}?"
 msgstr "Nonaktifkan balasan otomatis untuk {account}?"
 
-#: app/src/assistant/run.rs:1557
+#: app/src/assistant/run.rs:1573
 msgid "Create a rule for {account}: {when} → {then}?"
 msgstr "Buat aturan untuk {account}: {when} → {then}?"
 
-#: app/src/assistant/run.rs:1614
+#: app/src/assistant/run.rs:1630
 #, fuzzy
 #| msgid "Create a rule for {account}: {when} → {then}?"
 msgid "Delete the rule for {account}: {when} → {then}?"
 msgstr "Buat aturan untuk {account}: {when} → {then}?"
 
-#: app/src/assistant/run.rs:1676
+#: app/src/assistant/run.rs:1692
 msgid "Load remote images from every sender?"
 msgstr "Muat gambar jarak jauh dari semua pengirim?"
 
-#: app/src/assistant/run.rs:1677 app/src/assistant/run/manage.rs:586
+#: app/src/assistant/run.rs:1693 app/src/assistant/run/manage.rs:586
 msgid "Loading a remote image tells the sender when you opened their mail."
 msgstr ""
 "Memuat gambar jarak jauh memberi tahu pengirim kapan Anda membuka email "
 "mereka."
 
-#: app/src/assistant/run.rs:1684
+#: app/src/assistant/run.rs:1700
 msgid "Change the setting {name} to {value}?"
 msgstr "Ubah pengaturan {name} menjadi {value}?"
 
-#: app/src/assistant/run.rs:1713
+#: app/src/assistant/run.rs:1729
 msgid "Remove your signature for {account}?"
 msgstr "Hapus tanda tangan Anda untuk {account}?"
 
-#: app/src/assistant/run.rs:1717
+#: app/src/assistant/run.rs:1733
 msgid ""
 "Change your signature for {account} to:\n"
 "\n"
@@ -1280,7 +1284,7 @@ msgstr ""
 "\n"
 "{text}"
 
-#: app/src/assistant/run.rs:1864
+#: app/src/assistant/run.rs:1880
 msgid ""
 "Hide My Email needs masked addresses or labels, and {provider} offers "
 "neither on this account."
@@ -1288,18 +1292,18 @@ msgstr ""
 "Sembunyikan Email Saya memerlukan alamat tersamar atau label, dan {provider} "
 "tidak menyediakannya untuk akun ini."
 
-#: app/src/assistant/run.rs:1932
+#: app/src/assistant/run.rs:1948
 msgid "Turn off {address}? Mail sent to it will go to the Trash."
 msgstr ""
 "Nonaktifkan {address}? Email yang dikirim ke alamat ini akan masuk ke Sampah."
 
-#: app/src/assistant/run.rs:1936
+#: app/src/assistant/run.rs:1952
 msgid "Turn {address} back on? Mail sent to it will arrive again."
 msgstr ""
 "Aktifkan kembali {address}? Email yang dikirim ke alamat ini akan diterima "
 "lagi."
 
-#: app/src/assistant/run.rs:2045
+#: app/src/assistant/run.rs:2061
 msgid ""
 "Move mail from {sender} to {category} in {account}, and send their future "
 "mail there too?"
@@ -1307,7 +1311,7 @@ msgstr ""
 "Pindahkan email dari {sender} ke {category} di {account}, dan arahkan email "
 "berikutnya ke sana juga?"
 
-#: app/src/assistant/run.rs:2057
+#: app/src/assistant/run.rs:2073
 msgid ""
 "Move mail from {sender} to {category} in {account}, and add a {provider} "
 "rule for their future mail?"
@@ -1315,7 +1319,7 @@ msgstr ""
 "Pindahkan email dari {sender} ke {category} di {account}, dan tambahkan "
 "aturan {provider} untuk email berikutnya?"
 
-#: app/src/assistant/run/calendar.rs:239 app/src/assistant/run/calendar.rs:908
+#: app/src/assistant/run/calendar.rs:239 app/src/assistant/run/calendar.rs:911
 msgid "%a %-d %b %H:%M"
 msgstr "%a %-d %b %H:%M"
 
@@ -1324,77 +1328,77 @@ msgstr "%a %-d %b %H:%M"
 msgid "{first} to {last}"
 msgstr "{first} sampai {last}"
 
-#: app/src/assistant/run/calendar.rs:594
+#: app/src/assistant/run/calendar.rs:595
 msgid "Add “{title}” to the calendar “{calendar}” for {account}, {when}?"
 msgstr "Tambahkan “{title}” ke kalender “{calendar}” untuk {account}, {when}?"
 
-#: app/src/assistant/run/calendar.rs:603
+#: app/src/assistant/run/calendar.rs:604
 msgid "Add “{title}” to the calendar for {account}, {when}?"
 msgstr "Tambahkan “{title}” ke kalender untuk {account}, {when}?"
 
-#: app/src/assistant/run/calendar.rs:616
+#: app/src/assistant/run/calendar.rs:617
 msgid "Guests get an invitation: {guests}."
 msgstr "Tamu akan menerima undangan: {guests}."
 
-#: app/src/assistant/run/calendar.rs:621 app/src/assistant/run/calendar.rs:688
+#: app/src/assistant/run/calendar.rs:622 app/src/assistant/run/calendar.rs:694
 msgid "Where: {value}"
 msgstr "Lokasi: {value}"
 
-#: app/src/assistant/run/calendar.rs:622 app/src/assistant/run/calendar.rs:694
+#: app/src/assistant/run/calendar.rs:623 app/src/assistant/run/calendar.rs:697
 msgid "Description: {value}"
 msgstr "Deskripsi: {value}"
 
-#: app/src/assistant/run/calendar.rs:679
-msgid "Title: {value}"
-msgstr "Judul: {value}"
-
 #: app/src/assistant/run/calendar.rs:682
-msgid "Starts: {value}"
-msgstr "Mulai: {value}"
-
-#: app/src/assistant/run/calendar.rs:685
-msgid "Ends: {value}"
-msgstr "Selesai: {value}"
-
-#: app/src/assistant/run/calendar.rs:691
 msgid "Guests: {value}"
 msgstr "Tamu: {value}"
 
-#: app/src/assistant/run/calendar.rs:701
+#: app/src/assistant/run/calendar.rs:685
+msgid "Title: {value}"
+msgstr "Judul: {value}"
+
+#: app/src/assistant/run/calendar.rs:688
+msgid "Starts: {value}"
+msgstr "Mulai: {value}"
+
+#: app/src/assistant/run/calendar.rs:691
+msgid "Ends: {value}"
+msgstr "Selesai: {value}"
+
+#: app/src/assistant/run/calendar.rs:704
 #, fuzzy
 #| msgid "Change “{title}” on the calendar for {account}?"
 msgid "Change “{title}” ({when}) on the calendar for {account}?"
 msgstr "Ubah “{title}” di kalender untuk {account}?"
 
-#: app/src/assistant/run/calendar.rs:703
+#: app/src/assistant/run/calendar.rs:706
 #, fuzzy
 #| msgid "Change “{title}” on the calendar for {account}?"
 msgid ""
 "Change every event of the series “{title}” on the calendar for {account}?"
 msgstr "Ubah “{title}” di kalender untuk {account}?"
 
-#: app/src/assistant/run/calendar.rs:752
+#: app/src/assistant/run/calendar.rs:755
 #, fuzzy
 #| msgid "Delete “{title}” from the calendar for {account}?"
 msgid "Delete “{title}” ({when}) from the calendar for {account}?"
 msgstr "Hapus “{title}” dari kalender untuk {account}?"
 
-#: app/src/assistant/run/calendar.rs:754
+#: app/src/assistant/run/calendar.rs:757
 #, fuzzy
 #| msgid "Delete “{title}” from the calendar for {account}?"
 msgid ""
 "Delete every event of the series “{title}” from the calendar for {account}?"
 msgstr "Hapus “{title}” dari kalender untuk {account}?"
 
-#: app/src/assistant/run/calendar.rs:808
+#: app/src/assistant/run/calendar.rs:811
 msgid "The new guests get their invitation, and the others get an update."
 msgstr "Tamu baru menerima undangan, dan tamu lainnya menerima pembaruan."
 
-#: app/src/assistant/run/calendar.rs:810
+#: app/src/assistant/run/calendar.rs:813
 msgid "Its guests are told."
 msgstr "Para tamu akan diberi tahu."
 
-#: app/src/assistant/run/calendar.rs:841
+#: app/src/assistant/run/calendar.rs:844
 msgid "Answer {answer} to “{title}”?"
 msgstr "Jawab {answer} untuk “{title}”?"
 
@@ -1826,7 +1830,7 @@ msgstr "Berhenti memuat gambar dari {sender}?"
 msgid "Export {what} to {file}?"
 msgstr "Ekspor {what} ke {file}?"
 
-#: app/src/assistant/run/manage.rs:735
+#: app/src/assistant/run/manage.rs:731
 msgid "the message “{subject}”"
 msgstr "pesan “{subject}”"
 
@@ -1927,7 +1931,7 @@ msgstr "Salinan tersembunyi ke {recipients}"
 msgid "Forwards “{subject}” from {sender}"
 msgstr "Meneruskan “{subject}” dari {sender}"
 
-#: app/src/assistant/run/writing.rs:275 app/src/assistant/run/writing.rs:1022
+#: app/src/assistant/run/writing.rs:275 app/src/assistant/run/writing.rs:1024
 msgid "Attached: {files}"
 msgstr "Lampiran: {files}"
 
@@ -1945,51 +1949,51 @@ msgstr[1] "Masukkan {count} berkas dari komputer ini ke dalam draf?"
 msgid "Send “{subject}” to {recipients}?"
 msgstr "Kirim “{subject}” ke {recipients}?"
 
-#: app/src/assistant/run/writing.rs:837
+#: app/src/assistant/run/writing.rs:839
 msgid "Change the draft “{subject}”?"
 msgstr "Ubah draf “{subject}”?"
 
-#: app/src/assistant/run/writing.rs:993
+#: app/src/assistant/run/writing.rs:995
 msgid "nobody"
 msgstr "tidak ada"
 
-#: app/src/assistant/run/writing.rs:999
+#: app/src/assistant/run/writing.rs:1001
 msgid "To: {recipients}"
 msgstr "Kepada: {recipients}"
 
-#: app/src/assistant/run/writing.rs:1002
+#: app/src/assistant/run/writing.rs:1004
 msgid "Cc: {recipients}"
 msgstr "Cc: {recipients}"
 
-#: app/src/assistant/run/writing.rs:1005
+#: app/src/assistant/run/writing.rs:1007
 msgid "Bcc: {recipients}"
 msgstr "Bcc: {recipients}"
 
-#: app/src/assistant/run/writing.rs:1009
+#: app/src/assistant/run/writing.rs:1011
 msgid "Subject: {subject}"
 msgstr "Subjek: {subject}"
 
-#: app/src/assistant/run/writing.rs:1015
+#: app/src/assistant/run/writing.rs:1017
 msgid "Takes out: {files}"
 msgstr "Menghapus: {files}"
 
-#: app/src/assistant/run/writing.rs:1030
+#: app/src/assistant/run/writing.rs:1032
 msgid "Goes out encrypted"
 msgstr "Dikirim dengan enkripsi"
 
-#: app/src/assistant/run/writing.rs:1031
+#: app/src/assistant/run/writing.rs:1033
 msgid "Goes out unencrypted"
 msgstr "Dikirim tanpa enkripsi"
 
-#: app/src/assistant/run/writing.rs:1035
+#: app/src/assistant/run/writing.rs:1037
 msgid "Goes out signed"
 msgstr "Dikirim dengan tanda tangan"
 
-#: app/src/assistant/run/writing.rs:1036
+#: app/src/assistant/run/writing.rs:1038
 msgid "Goes out unsigned"
 msgstr "Dikirim tanpa tanda tangan"
 
-#: app/src/assistant/run/writing.rs:1041
+#: app/src/assistant/run/writing.rs:1043
 #, fuzzy
 #| msgid "New text in place of the old"
 msgid ""
@@ -1997,7 +2001,7 @@ msgid ""
 "{body}"
 msgstr "Teks baru menggantikan teks lama"
 
-#: app/src/assistant/run/writing.rs:1052
+#: app/src/assistant/run/writing.rs:1054
 msgid "Delete the draft “{subject}”? {provider} cannot bring it back."
 msgstr "Hapus draf “{subject}”? {provider} tidak dapat memulihkannya."
 
@@ -5927,56 +5931,56 @@ msgstr "Tindakan yang dilakukan"
 msgid "You"
 msgstr "Anda"
 
-#: app/src/ui/assistant.rs:749
+#: app/src/ui/assistant.rs:751
 msgid "Don't Allow"
 msgstr "Jangan Izinkan"
 
-#: app/src/ui/assistant.rs:751
+#: app/src/ui/assistant.rs:753
 msgid "Allow"
 msgstr "Izinkan"
 
-#: app/src/ui/assistant.rs:755
+#: app/src/ui/assistant.rs:757
 msgid "Always Allow"
 msgstr "Selalu Izinkan"
 
-#: app/src/ui/assistant.rs:795
+#: app/src/ui/assistant.rs:797
 msgid "Allowed"
 msgstr "Diizinkan"
 
-#: app/src/ui/assistant.rs:796
+#: app/src/ui/assistant.rs:798
 msgid "Always allowed"
 msgstr "Selalu diizinkan"
 
-#: app/src/ui/assistant.rs:797
+#: app/src/ui/assistant.rs:799
 msgid "Not allowed"
 msgstr "Tidak diizinkan"
 
-#: app/src/ui/assistant.rs:882
+#: app/src/ui/assistant.rs:884
 msgid "Ask Penguin Mail…"
 msgstr "Tanya Penguin Mail…"
 
-#: app/src/ui/assistant.rs:891
+#: app/src/ui/assistant.rs:893
 msgid "Ask Penguin Mail"
 msgstr "Tanya Penguin Mail"
 
-#: app/src/ui/assistant.rs:1105 app/src/ui/assistant.rs:1268
+#: app/src/ui/assistant.rs:1107 app/src/ui/assistant.rs:1270
 msgid "Running"
 msgstr "Berjalan"
 
-#: app/src/ui/assistant.rs:1106 app/src/ui/assistant.rs:1269
+#: app/src/ui/assistant.rs:1108 app/src/ui/assistant.rs:1271
 #: app/src/ui/calendar/editor.rs:515 app/src/ui/hide_my_email.rs:851
 msgid "Done"
 msgstr "Selesai"
 
-#: app/src/ui/assistant.rs:1107 app/src/ui/assistant.rs:1270
+#: app/src/ui/assistant.rs:1109 app/src/ui/assistant.rs:1272
 msgid "Failed"
 msgstr "Gagal"
 
-#: app/src/ui/assistant.rs:1176
+#: app/src/ui/assistant.rs:1178
 msgid "Result"
 msgstr "Hasil"
 
-#: app/src/ui/assistant.rs:1185
+#: app/src/ui/assistant.rs:1187
 msgid "Input"
 msgstr "Masukan"
 
@@ -14476,11 +14480,11 @@ msgstr "Tidak dapat memuat email untuk {account}: {reason}"
 msgid "Change the filters or load more messages if available."
 msgstr "Ubah filter atau muat lebih banyak pesan jika ada."
 
-#: sync/src/mailbox.rs:1424
+#: sync/src/mailbox.rs:1428
 msgid "This smart mailbox has no conditions"
 msgstr "Kotak surat cerdas ini tidak memiliki kondisi"
 
-#: sync/src/mailbox.rs:1528
+#: sync/src/mailbox.rs:1532
 #, fuzzy
 #| msgid "{count} time"
 #| msgid_plural "{count} times"
@@ -14489,81 +14493,81 @@ msgid_plural "{count} items"
 msgstr[0] "{count} kali"
 msgstr[1] "{count} kali"
 
-#: sync/src/mailbox.rs:2139
+#: sync/src/mailbox.rs:2146
 msgid "Results for {account} come from the mail on this computer alone"
 msgstr "Hasil untuk {account} hanya berasal dari email di komputer ini"
 
-#: sync/src/mailbox.rs:2362
+#: sync/src/mailbox.rs:2366
 msgid "Returns {when}"
 msgstr "Kembali {when}"
 
-#: sync/src/mailbox.rs:2405 sync/src/mailbox.rs:2508
+#: sync/src/mailbox.rs:2409 sync/src/mailbox.rs:2512
 msgid "No recipients"
 msgstr "Tidak ada penerima"
 
-#: sync/src/mailbox.rs:2408 sync/src/mailbox.rs:2511
+#: sync/src/mailbox.rs:2412 sync/src/mailbox.rs:2515
 msgid "To {recipients}"
 msgstr "Kepada {recipients}"
 
-#: sync/src/mailbox.rs:2451
+#: sync/src/mailbox.rs:2455
 msgid "{count} unread · {category}"
 msgid_plural "{count} unread · {category}"
 msgstr[0] "{count} belum dibaca · {category}"
 msgstr[1] "{count} belum dibaca · {category}"
 
-#: sync/src/mailbox.rs:2456
+#: sync/src/mailbox.rs:2460
 msgid "{count} unread"
 msgid_plural "{count} unread"
 msgstr[0] "{count} belum dibaca"
 msgstr[1] "{count} belum dibaca"
 
-#: sync/src/mailbox.rs:2463
+#: sync/src/mailbox.rs:2467
 msgid "Sent yesterday, no reply yet"
 msgstr "Dikirim kemarin, belum ada balasan"
 
-#: sync/src/mailbox.rs:2465
+#: sync/src/mailbox.rs:2469
 msgid "Sent {days} day ago, no reply yet"
 msgid_plural "Sent {days} days ago, no reply yet"
 msgstr[0] "Dikirim {days} hari lalu, belum ada balasan"
 msgstr[1] "Dikirim {days} hari lalu, belum ada balasan"
 
-#: sync/src/mailbox.rs:2549
+#: sync/src/mailbox.rs:2553
 msgid "The server has not sent this message yet."
 msgstr "Server belum mengirim pesan ini."
 
-#: sync/src/mailbox.rs:2550
+#: sync/src/mailbox.rs:2554
 msgid "Penguin Mail has not confirmed that the server took this message."
 msgstr "Penguin Mail belum memastikan bahwa server menerima pesan ini."
 
-#: sync/src/mailbox.rs:2560
+#: sync/src/mailbox.rs:2564
 msgid "Sends {when}."
 msgstr "Dikirim {when}."
 
-#: sync/src/mailbox.rs:2561
+#: sync/src/mailbox.rs:2565
 msgid "The server sends it even if Penguin Mail is closed."
 msgstr "Server tetap mengirimnya meskipun Penguin Mail ditutup."
 
-#: sync/src/mailbox.rs:2563
+#: sync/src/mailbox.rs:2567
 msgid "Sends {when}"
 msgstr "Dikirim {when}"
 
-#: sync/src/mailbox.rs:2570
+#: sync/src/mailbox.rs:2574
 msgid "Check Sent. Penguin Mail could not confirm it went out."
 msgstr "Periksa Terkirim. Penguin Mail tidak dapat memastikan pesan terkirim."
 
-#: sync/src/mailbox.rs:2573
+#: sync/src/mailbox.rs:2577
 msgid "Canceled in another app."
 msgstr "Dibatalkan di aplikasi lain."
 
-#: sync/src/mailbox.rs:2575
+#: sync/src/mailbox.rs:2579
 msgid "Not sent"
 msgstr "Tidak dikirim"
 
-#: sync/src/mailbox.rs:2582
+#: sync/src/mailbox.rs:2586
 msgid "{problem}. Trying again {when}"
 msgstr "{problem}. Mencoba lagi {when}"
 
-#: sync/src/mailbox.rs:2589
+#: sync/src/mailbox.rs:2593
 msgid "{problem}. Penguin Mail stopped trying"
 msgstr "{problem}. Penguin Mail berhenti mencoba"
 

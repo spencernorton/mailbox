@@ -560,6 +560,7 @@ impl<A: Accounts> Tools<A> {
             return Ok(Plan::without_asking(async move { Ok(answer) }));
         }
         let title = required(input, "title")?;
+        on_one_line([title.as_str()])?;
         let start = moment(&required(input, "start")?)?;
         let end = moment(&required(input, "end")?)?;
         let in_order = match (start, end) {
@@ -671,10 +672,15 @@ impl<A: Accounts> Tools<A> {
                 "Say what to change: a title, a time, a place, guests or a description.".into(),
             );
         }
+        on_one_line(edit.title.as_deref())?;
         let mut changes = Vec::new();
         let mut line = |label: String, value: &str| {
             changes.push(fill(&label, &[("value", value)]));
         };
+        // Who hears of it first, and the text the model wrote last.
+        if let Some(guests) = &edit.guests {
+            line(gettext("Guests: {value}"), &guests.join(", "));
+        }
         if let Some(title) = &edit.title {
             line(gettext("Title: {value}"), title);
         }
@@ -686,9 +692,6 @@ impl<A: Accounts> Tools<A> {
         }
         if let Some(location) = &edit.place {
             line(gettext("Where: {value}"), location);
-        }
-        if let Some(guests) = &edit.guests {
-            line(gettext("Guests: {value}"), &guests.join(", "));
         }
         if let Some(description) = &edit.description {
             line(gettext("Description: {value}"), description);

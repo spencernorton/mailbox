@@ -1202,52 +1202,56 @@ msgstr "Заголовки этого сообщения слишком вели
 msgid "Open a conversation first."
 msgstr "Сначала откройте переписку."
 
-#: app/src/assistant/run.rs:1138
+#: app/src/assistant/run.rs:1151
 msgid "Move {count} conversation to the Trash?"
 msgid_plural "Move {count} conversations to the Trash?"
 msgstr[0] "Переместить {count} цепочку в корзину?"
 msgstr[1] "Переместить {count} цепочки в корзину?"
 msgstr[2] "Переместить {count} цепочек в корзину?"
 
-#: app/src/assistant/run.rs:1305
+#: app/src/assistant/run.rs:1318
 msgid ""
 "Don't Allow labels only the mail in accounts that have the label already."
 msgstr ""
 "Вариант «Не разрешать» назначит ярлык только почте в тех учётных записях, "
 "где этот ярлык уже есть."
 
-#: app/src/assistant/run.rs:1342
+#: app/src/assistant/run.rs:1355
 msgid "Block {address}? Their future mail goes straight to the Trash."
 msgstr ""
 "Заблокировать {address}? Дальнейшие письма от этого отправителя будут сразу "
 "попадать в корзину."
 
-#: app/src/assistant/run.rs:1424 app/src/assistant/run/calendar.rs:233
-#: app/src/assistant/run/calendar.rs:904
+#: app/src/assistant/run.rs:1437 app/src/assistant/run/calendar.rs:233
+#: app/src/assistant/run/calendar.rs:907
 msgid "%a %-d %b"
 msgstr "%a, %-d %b"
 
-#: app/src/assistant/run.rs:1430
+#: app/src/assistant/run.rs:1443
 msgid " from {first} to {last}"
 msgstr " с {first} по {last}"
 
-#: app/src/assistant/run.rs:1433
+#: app/src/assistant/run.rs:1446
 msgid " until {last}"
 msgstr " до {last}"
 
-#: app/src/assistant/run.rs:1434
+#: app/src/assistant/run.rs:1447
 msgid " from {first}"
 msgstr " с {first}"
 
-#: app/src/assistant/run.rs:1438
+#: app/src/assistant/run.rs:1453
+msgid "Only people in your organization get it."
+msgstr ""
+
+#: app/src/assistant/run.rs:1454
 msgid "Only your contacts get it."
 msgstr ""
 
-#: app/src/assistant/run.rs:1439
+#: app/src/assistant/run.rs:1455
 msgid "Everyone who writes to you gets it."
 msgstr ""
 
-#: app/src/assistant/run.rs:1443
+#: app/src/assistant/run.rs:1459
 #, fuzzy
 #| msgid ""
 #| "Turn on the automatic reply for {account}{dates}?\n"
@@ -1265,39 +1269,39 @@ msgstr ""
 "«{subject}»\n"
 "{body}"
 
-#: app/src/assistant/run.rs:1455
+#: app/src/assistant/run.rs:1471
 msgid "Turn off the automatic reply for {account}?"
 msgstr "Выключить автоответ для {account}?"
 
-#: app/src/assistant/run.rs:1557
+#: app/src/assistant/run.rs:1573
 msgid "Create a rule for {account}: {when} → {then}?"
 msgstr "Создать правило для {account}: {when} → {then}?"
 
-#: app/src/assistant/run.rs:1614
+#: app/src/assistant/run.rs:1630
 #, fuzzy
 #| msgid "Create a rule for {account}: {when} → {then}?"
 msgid "Delete the rule for {account}: {when} → {then}?"
 msgstr "Создать правило для {account}: {when} → {then}?"
 
-#: app/src/assistant/run.rs:1676
+#: app/src/assistant/run.rs:1692
 msgid "Load remote images from every sender?"
 msgstr "Загружать внешние изображения от всех отправителей?"
 
-#: app/src/assistant/run.rs:1677 app/src/assistant/run/manage.rs:586
+#: app/src/assistant/run.rs:1693 app/src/assistant/run/manage.rs:586
 msgid "Loading a remote image tells the sender when you opened their mail."
 msgstr ""
 "Загрузка внешнего изображения сообщает отправителю, когда вы открыли его "
 "письмо."
 
-#: app/src/assistant/run.rs:1684
+#: app/src/assistant/run.rs:1700
 msgid "Change the setting {name} to {value}?"
 msgstr "Изменить настройку {name} на {value}?"
 
-#: app/src/assistant/run.rs:1713
+#: app/src/assistant/run.rs:1729
 msgid "Remove your signature for {account}?"
 msgstr "Удалить вашу подпись для {account}?"
 
-#: app/src/assistant/run.rs:1717
+#: app/src/assistant/run.rs:1733
 msgid ""
 "Change your signature for {account} to:\n"
 "\n"
@@ -1307,7 +1311,7 @@ msgstr ""
 "\n"
 "{text}"
 
-#: app/src/assistant/run.rs:1864
+#: app/src/assistant/run.rs:1880
 msgid ""
 "Hide My Email needs masked addresses or labels, and {provider} offers "
 "neither on this account."
@@ -1315,15 +1319,15 @@ msgstr ""
 "Для функции «Скрыть e-mail» нужны маскированные адреса или ярлыки, а "
 "{provider} не предоставляет ни того, ни другого для этой учётной записи."
 
-#: app/src/assistant/run.rs:1932
+#: app/src/assistant/run.rs:1948
 msgid "Turn off {address}? Mail sent to it will go to the Trash."
 msgstr "Выключить {address}? Письма на этот адрес будут попадать в корзину."
 
-#: app/src/assistant/run.rs:1936
+#: app/src/assistant/run.rs:1952
 msgid "Turn {address} back on? Mail sent to it will arrive again."
 msgstr "Снова включить {address}? Письма на этот адрес снова будут приходить."
 
-#: app/src/assistant/run.rs:2045
+#: app/src/assistant/run.rs:2061
 msgid ""
 "Move mail from {sender} to {category} in {account}, and send their future "
 "mail there too?"
@@ -1331,7 +1335,7 @@ msgstr ""
 "Переместить почту от {sender} в {category} в {account} и направлять туда же "
 "дальнейшие письма?"
 
-#: app/src/assistant/run.rs:2057
+#: app/src/assistant/run.rs:2073
 msgid ""
 "Move mail from {sender} to {category} in {account}, and add a {provider} "
 "rule for their future mail?"
@@ -1339,7 +1343,7 @@ msgstr ""
 "Переместить почту от {sender} в {category} в {account} и добавить правило "
 "{provider} для дальнейших писем?"
 
-#: app/src/assistant/run/calendar.rs:239 app/src/assistant/run/calendar.rs:908
+#: app/src/assistant/run/calendar.rs:239 app/src/assistant/run/calendar.rs:911
 msgid "%a %-d %b %H:%M"
 msgstr "%a, %-d %b, %H:%M"
 
@@ -1348,77 +1352,77 @@ msgstr "%a, %-d %b, %H:%M"
 msgid "{first} to {last}"
 msgstr "{first} — {last}"
 
-#: app/src/assistant/run/calendar.rs:594
+#: app/src/assistant/run/calendar.rs:595
 msgid "Add “{title}” to the calendar “{calendar}” for {account}, {when}?"
 msgstr "Добавить «{title}» в календарь «{calendar}» для {account}, {when}?"
 
-#: app/src/assistant/run/calendar.rs:603
+#: app/src/assistant/run/calendar.rs:604
 msgid "Add “{title}” to the calendar for {account}, {when}?"
 msgstr "Добавить «{title}» в календарь для {account}, {when}?"
 
-#: app/src/assistant/run/calendar.rs:616
+#: app/src/assistant/run/calendar.rs:617
 msgid "Guests get an invitation: {guests}."
 msgstr "Гости получат приглашение: {guests}."
 
-#: app/src/assistant/run/calendar.rs:621 app/src/assistant/run/calendar.rs:688
+#: app/src/assistant/run/calendar.rs:622 app/src/assistant/run/calendar.rs:694
 msgid "Where: {value}"
 msgstr "Место: {value}"
 
-#: app/src/assistant/run/calendar.rs:622 app/src/assistant/run/calendar.rs:694
+#: app/src/assistant/run/calendar.rs:623 app/src/assistant/run/calendar.rs:697
 msgid "Description: {value}"
 msgstr "Описание: {value}"
 
-#: app/src/assistant/run/calendar.rs:679
-msgid "Title: {value}"
-msgstr "Название: {value}"
-
 #: app/src/assistant/run/calendar.rs:682
-msgid "Starts: {value}"
-msgstr "Начало: {value}"
-
-#: app/src/assistant/run/calendar.rs:685
-msgid "Ends: {value}"
-msgstr "Окончание: {value}"
-
-#: app/src/assistant/run/calendar.rs:691
 msgid "Guests: {value}"
 msgstr "Гости: {value}"
 
-#: app/src/assistant/run/calendar.rs:701
+#: app/src/assistant/run/calendar.rs:685
+msgid "Title: {value}"
+msgstr "Название: {value}"
+
+#: app/src/assistant/run/calendar.rs:688
+msgid "Starts: {value}"
+msgstr "Начало: {value}"
+
+#: app/src/assistant/run/calendar.rs:691
+msgid "Ends: {value}"
+msgstr "Окончание: {value}"
+
+#: app/src/assistant/run/calendar.rs:704
 #, fuzzy
 #| msgid "Change “{title}” on the calendar for {account}?"
 msgid "Change “{title}” ({when}) on the calendar for {account}?"
 msgstr "Изменить «{title}» в календаре для {account}?"
 
-#: app/src/assistant/run/calendar.rs:703
+#: app/src/assistant/run/calendar.rs:706
 #, fuzzy
 #| msgid "Change “{title}” on the calendar for {account}?"
 msgid ""
 "Change every event of the series “{title}” on the calendar for {account}?"
 msgstr "Изменить «{title}» в календаре для {account}?"
 
-#: app/src/assistant/run/calendar.rs:752
+#: app/src/assistant/run/calendar.rs:755
 #, fuzzy
 #| msgid "Delete “{title}” from the calendar for {account}?"
 msgid "Delete “{title}” ({when}) from the calendar for {account}?"
 msgstr "Удалить «{title}» из календаря для {account}?"
 
-#: app/src/assistant/run/calendar.rs:754
+#: app/src/assistant/run/calendar.rs:757
 #, fuzzy
 #| msgid "Delete “{title}” from the calendar for {account}?"
 msgid ""
 "Delete every event of the series “{title}” from the calendar for {account}?"
 msgstr "Удалить «{title}» из календаря для {account}?"
 
-#: app/src/assistant/run/calendar.rs:808
+#: app/src/assistant/run/calendar.rs:811
 msgid "The new guests get their invitation, and the others get an update."
 msgstr "Новые гости получат приглашение, а остальные — обновление."
 
-#: app/src/assistant/run/calendar.rs:810
+#: app/src/assistant/run/calendar.rs:813
 msgid "Its guests are told."
 msgstr "Гости будут уведомлены."
 
-#: app/src/assistant/run/calendar.rs:841
+#: app/src/assistant/run/calendar.rs:844
 msgid "Answer {answer} to “{title}”?"
 msgstr "Ответить «{answer}» на «{title}»?"
 
@@ -1858,7 +1862,7 @@ msgstr "Больше не загружать изображения от {sender
 msgid "Export {what} to {file}?"
 msgstr "Экспортировать {what} в {file}?"
 
-#: app/src/assistant/run/manage.rs:735
+#: app/src/assistant/run/manage.rs:731
 msgid "the message “{subject}”"
 msgstr "сообщение «{subject}»"
 
@@ -1969,7 +1973,7 @@ msgstr "Скрытая копия: {recipients}"
 msgid "Forwards “{subject}” from {sender}"
 msgstr "Пересылает «{subject}» от {sender}"
 
-#: app/src/assistant/run/writing.rs:275 app/src/assistant/run/writing.rs:1022
+#: app/src/assistant/run/writing.rs:275 app/src/assistant/run/writing.rs:1024
 msgid "Attached: {files}"
 msgstr "Вложено: {files}"
 
@@ -1988,51 +1992,51 @@ msgstr[2] "Добавить {count} файлов с этого компьюте�
 msgid "Send “{subject}” to {recipients}?"
 msgstr "Отправить «{subject}» (кому: {recipients})?"
 
-#: app/src/assistant/run/writing.rs:837
+#: app/src/assistant/run/writing.rs:839
 msgid "Change the draft “{subject}”?"
 msgstr "Изменить черновик «{subject}»?"
 
-#: app/src/assistant/run/writing.rs:993
+#: app/src/assistant/run/writing.rs:995
 msgid "nobody"
 msgstr "никто"
 
-#: app/src/assistant/run/writing.rs:999
+#: app/src/assistant/run/writing.rs:1001
 msgid "To: {recipients}"
 msgstr "Кому: {recipients}"
 
-#: app/src/assistant/run/writing.rs:1002
+#: app/src/assistant/run/writing.rs:1004
 msgid "Cc: {recipients}"
 msgstr "Копия: {recipients}"
 
-#: app/src/assistant/run/writing.rs:1005
+#: app/src/assistant/run/writing.rs:1007
 msgid "Bcc: {recipients}"
 msgstr "Скрытая копия: {recipients}"
 
-#: app/src/assistant/run/writing.rs:1009
+#: app/src/assistant/run/writing.rs:1011
 msgid "Subject: {subject}"
 msgstr "Тема: {subject}"
 
-#: app/src/assistant/run/writing.rs:1015
+#: app/src/assistant/run/writing.rs:1017
 msgid "Takes out: {files}"
 msgstr "Убирает: {files}"
 
-#: app/src/assistant/run/writing.rs:1030
+#: app/src/assistant/run/writing.rs:1032
 msgid "Goes out encrypted"
 msgstr "Будет отправлено зашифрованным"
 
-#: app/src/assistant/run/writing.rs:1031
+#: app/src/assistant/run/writing.rs:1033
 msgid "Goes out unencrypted"
 msgstr "Будет отправлено без шифрования"
 
-#: app/src/assistant/run/writing.rs:1035
+#: app/src/assistant/run/writing.rs:1037
 msgid "Goes out signed"
 msgstr "Будет отправлено с подписью"
 
-#: app/src/assistant/run/writing.rs:1036
+#: app/src/assistant/run/writing.rs:1038
 msgid "Goes out unsigned"
 msgstr "Будет отправлено без подписи"
 
-#: app/src/assistant/run/writing.rs:1041
+#: app/src/assistant/run/writing.rs:1043
 #, fuzzy
 #| msgid "New text in place of the old"
 msgid ""
@@ -2040,7 +2044,7 @@ msgid ""
 "{body}"
 msgstr "Новый текст вместо старого"
 
-#: app/src/assistant/run/writing.rs:1052
+#: app/src/assistant/run/writing.rs:1054
 msgid "Delete the draft “{subject}”? {provider} cannot bring it back."
 msgstr "Удалить черновик «{subject}»? {provider} не сможет его восстановить."
 
@@ -5980,56 +5984,56 @@ msgstr "Что было сделано"
 msgid "You"
 msgstr "Вы"
 
-#: app/src/ui/assistant.rs:749
+#: app/src/ui/assistant.rs:751
 msgid "Don't Allow"
 msgstr "Не разрешать"
 
-#: app/src/ui/assistant.rs:751
+#: app/src/ui/assistant.rs:753
 msgid "Allow"
 msgstr "Разрешить"
 
-#: app/src/ui/assistant.rs:755
+#: app/src/ui/assistant.rs:757
 msgid "Always Allow"
 msgstr "Всегда разрешать"
 
-#: app/src/ui/assistant.rs:795
+#: app/src/ui/assistant.rs:797
 msgid "Allowed"
 msgstr "Разрешено"
 
-#: app/src/ui/assistant.rs:796
+#: app/src/ui/assistant.rs:798
 msgid "Always allowed"
 msgstr "Всегда разрешено"
 
-#: app/src/ui/assistant.rs:797
+#: app/src/ui/assistant.rs:799
 msgid "Not allowed"
 msgstr "Не разрешено"
 
-#: app/src/ui/assistant.rs:882
+#: app/src/ui/assistant.rs:884
 msgid "Ask Penguin Mail…"
 msgstr "Спросите Penguin Mail…"
 
-#: app/src/ui/assistant.rs:891
+#: app/src/ui/assistant.rs:893
 msgid "Ask Penguin Mail"
 msgstr "Спросить Penguin Mail"
 
-#: app/src/ui/assistant.rs:1105 app/src/ui/assistant.rs:1268
+#: app/src/ui/assistant.rs:1107 app/src/ui/assistant.rs:1270
 msgid "Running"
 msgstr "Выполняется"
 
-#: app/src/ui/assistant.rs:1106 app/src/ui/assistant.rs:1269
+#: app/src/ui/assistant.rs:1108 app/src/ui/assistant.rs:1271
 #: app/src/ui/calendar/editor.rs:515 app/src/ui/hide_my_email.rs:851
 msgid "Done"
 msgstr "Готово"
 
-#: app/src/ui/assistant.rs:1107 app/src/ui/assistant.rs:1270
+#: app/src/ui/assistant.rs:1109 app/src/ui/assistant.rs:1272
 msgid "Failed"
 msgstr "Ошибка"
 
-#: app/src/ui/assistant.rs:1176
+#: app/src/ui/assistant.rs:1178
 msgid "Result"
 msgstr "Результат"
 
-#: app/src/ui/assistant.rs:1185
+#: app/src/ui/assistant.rs:1187
 msgid "Input"
 msgstr "Входные данные"
 
@@ -14634,11 +14638,11 @@ msgstr "Не удалось загрузить почту для {account}: {rea
 msgid "Change the filters or load more messages if available."
 msgstr "Измените фильтры или загрузите ещё сообщения, если они есть."
 
-#: sync/src/mailbox.rs:1424
+#: sync/src/mailbox.rs:1428
 msgid "This smart mailbox has no conditions"
 msgstr "У этого умного ящика нет условий"
 
-#: sync/src/mailbox.rs:1528
+#: sync/src/mailbox.rs:1532
 #, fuzzy
 #| msgid "{count} time"
 #| msgid_plural "{count} times"
@@ -14648,86 +14652,86 @@ msgstr[0] "{count} раз"
 msgstr[1] "{count} раза"
 msgstr[2] "{count} раз"
 
-#: sync/src/mailbox.rs:2139
+#: sync/src/mailbox.rs:2146
 msgid "Results for {account} come from the mail on this computer alone"
 msgstr "Результаты для {account} берутся только из почты на этом компьютере"
 
-#: sync/src/mailbox.rs:2362
+#: sync/src/mailbox.rs:2366
 msgid "Returns {when}"
 msgstr "Вернётся {when}"
 
-#: sync/src/mailbox.rs:2405 sync/src/mailbox.rs:2508
+#: sync/src/mailbox.rs:2409 sync/src/mailbox.rs:2512
 msgid "No recipients"
 msgstr "Нет получателей"
 
-#: sync/src/mailbox.rs:2408 sync/src/mailbox.rs:2511
+#: sync/src/mailbox.rs:2412 sync/src/mailbox.rs:2515
 msgid "To {recipients}"
 msgstr "Кому: {recipients}"
 
-#: sync/src/mailbox.rs:2451
+#: sync/src/mailbox.rs:2455
 msgid "{count} unread · {category}"
 msgid_plural "{count} unread · {category}"
 msgstr[0] "{count} непрочитанное · {category}"
 msgstr[1] "{count} непрочитанных · {category}"
 msgstr[2] "{count} непрочитанных · {category}"
 
-#: sync/src/mailbox.rs:2456
+#: sync/src/mailbox.rs:2460
 msgid "{count} unread"
 msgid_plural "{count} unread"
 msgstr[0] "{count} непрочитанное"
 msgstr[1] "{count} непрочитанных"
 msgstr[2] "{count} непрочитанных"
 
-#: sync/src/mailbox.rs:2463
+#: sync/src/mailbox.rs:2467
 msgid "Sent yesterday, no reply yet"
 msgstr "Отправлено вчера, ответа пока нет"
 
-#: sync/src/mailbox.rs:2465
+#: sync/src/mailbox.rs:2469
 msgid "Sent {days} day ago, no reply yet"
 msgid_plural "Sent {days} days ago, no reply yet"
 msgstr[0] "Отправлено {days} день назад, ответа пока нет"
 msgstr[1] "Отправлено {days} дня назад, ответа пока нет"
 msgstr[2] "Отправлено {days} дней назад, ответа пока нет"
 
-#: sync/src/mailbox.rs:2549
+#: sync/src/mailbox.rs:2553
 msgid "The server has not sent this message yet."
 msgstr "Сервер ещё не отправил это сообщение."
 
-#: sync/src/mailbox.rs:2550
+#: sync/src/mailbox.rs:2554
 msgid "Penguin Mail has not confirmed that the server took this message."
 msgstr ""
 "Penguin Mail не получил подтверждения, что сервер принял это сообщение."
 
-#: sync/src/mailbox.rs:2560
+#: sync/src/mailbox.rs:2564
 msgid "Sends {when}."
 msgstr "Отправка {when}."
 
-#: sync/src/mailbox.rs:2561
+#: sync/src/mailbox.rs:2565
 msgid "The server sends it even if Penguin Mail is closed."
 msgstr "Сервер отправит его, даже если Penguin Mail закрыт."
 
-#: sync/src/mailbox.rs:2563
+#: sync/src/mailbox.rs:2567
 msgid "Sends {when}"
 msgstr "Отправка {when}"
 
-#: sync/src/mailbox.rs:2570
+#: sync/src/mailbox.rs:2574
 msgid "Check Sent. Penguin Mail could not confirm it went out."
 msgstr ""
 "Проверьте папку «Отправленные». Penguin Mail не удалось подтвердить отправку."
 
-#: sync/src/mailbox.rs:2573
+#: sync/src/mailbox.rs:2577
 msgid "Canceled in another app."
 msgstr "Отменено в другом приложении."
 
-#: sync/src/mailbox.rs:2575
+#: sync/src/mailbox.rs:2579
 msgid "Not sent"
 msgstr "Не отправлено"
 
-#: sync/src/mailbox.rs:2582
+#: sync/src/mailbox.rs:2586
 msgid "{problem}. Trying again {when}"
 msgstr "{problem}. Следующая попытка {when}"
 
-#: sync/src/mailbox.rs:2589
+#: sync/src/mailbox.rs:2593
 msgid "{problem}. Penguin Mail stopped trying"
 msgstr "{problem}. Penguin Mail прекратил попытки"
 

@@ -632,6 +632,17 @@ async fn export_mail_leaves_a_file_made_while_the_question_was_open() {
 }
 
 #[tokio::test]
+async fn an_export_that_fails_leaves_no_file() {
+    let h = harness().await;
+    h.gmail
+        .fail_next(mailrs_gmail::GmailError::Network("Offline".into()));
+    let failed = h.run("export_mail", json!({"targets": [target("t3")]}));
+    assert!(failed.await.is_err());
+    let downloads = h.desk.0.borrow().downloads.clone();
+    assert_eq!(std::fs::read_dir(downloads).expect("Downloads").count(), 0);
+}
+
+#[tokio::test]
 async fn export_mail_writes_one_message_as_eml() {
     let h = harness().await;
     let downloads = h.desk.0.borrow().downloads.clone();

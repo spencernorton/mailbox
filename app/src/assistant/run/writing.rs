@@ -453,17 +453,12 @@ impl<A: Accounts> Tools<A> {
         draft.cc = addresses(input, "cc").unwrap_or_default();
         draft.bcc = addresses(input, "bcc").unwrap_or_default();
         draft.subject = text(input, "subject").unwrap_or_default();
-        let odd = |s: &str| s.chars().any(char::is_control);
-        if odd(&draft.subject)
-            || [&draft.to, &draft.cc, &draft.bcc]
-                .into_iter()
-                .flatten()
-                .any(|a| odd(&a.email) || a.name.as_deref().is_some_and(odd))
-        {
-            return Err(
-                "A subject or a name holds a control character. Write it as plain text.".into(),
-            );
-        }
+        let named = [&draft.to, &draft.cc, &draft.bcc].into_iter().flatten();
+        on_one_line(
+            named
+                .flat_map(|a| [a.email.as_str(), a.name.as_deref().unwrap_or_default()])
+                .chain([draft.subject.as_str()]),
+        )?;
         draft.markdown = input
             .get("body")
             .and_then(Value::as_str)
@@ -828,6 +823,13 @@ impl<A: Accounts> Tools<A> {
             sign: flag(input, "sign"),
             encrypt: flag(input, "encrypt"),
         };
+        let named = [&edits.to, &edits.cc, &edits.bcc].into_iter().flatten();
+        on_one_line(
+            named
+                .flatten()
+                .flat_map(|a| [a.email.as_str(), a.name.as_deref().unwrap_or_default()])
+                .chain(edits.subject.as_deref()),
+        )?;
         let lines = edit_lines(&edits);
         if lines.is_empty() {
             return Err("Name at least one change: to, cc, bcc, subject, body, attachments, remove_attachments, sign or encrypt.".into());

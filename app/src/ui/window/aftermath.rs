@@ -132,9 +132,13 @@ impl Aftermath {
     }
 }
 
-/// What `action` marks on the rows of its mail. No change event brings a
-/// row of a folder the servers list back, so nothing else would show it.
-fn marks(action: &MailAction) -> Option<fn(&mut ThreadSummary)> {
+/// What `action` marks on the rows of its mail in a mailbox the servers
+/// list. No change event brings such a row back, so nothing else would show
+/// it. The store's own lists read their rows again.
+fn marks(action: &MailAction, mailbox: &Mailbox) -> Option<fn(&mut ThreadSummary)> {
+    if !mailbox.is_remote() {
+        return None;
+    }
     match action {
         MailAction::Triage(TriageAction::MarkRead) => Some(|row| row.unread = false),
         MailAction::Triage(TriageAction::MarkUnread) => Some(|row| row.unread = true),
@@ -420,7 +424,7 @@ impl MainWindow {
                 .retain(|row| !done.iter().any(|target| covers(target, row)));
         }
         if let Cause::Did(action, _) = cause
-            && let Some(mark) = marks(action)
+            && let Some(mark) = marks(action, &self.shown())
         {
             self.list
                 .amend(|row| done.iter().any(|target| covers(target, row)), mark);
@@ -613,8 +617,10 @@ mod tests {
             unread: true,
             ..ThreadSummary::default()
         };
-        marks(&triage(TriageAction::MarkRead)).expect("a mark")(&mut row);
-        marks(&triage(TriageAction::Star)).expect("a mark")(&mut row);
+        for action in [TriageAction::MarkRead, TriageAction::Star] {
+            marks(&triage(action.clone()), &folder(Folder::Trash)).expect("a mark")(&mut row);
+            assert!(marks(&triage(action), &inbox()).is_none());
+        }
         assert!(!row.unread && row.starred, "the row shows both at once");
         assert!(!did(&triage(TriageAction::Trash), inbox()).relist_remote);
     }

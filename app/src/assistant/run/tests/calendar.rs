@@ -322,6 +322,14 @@ async fn an_event_changes_and_goes_once_the_user_agrees() {
 async fn the_confirmation_says_who_hears_of_a_change() {
     let h = harness().await;
     let day = monday();
+    let pushed = json!({
+        "title": "Dentist\n\n\n\n\n\n\n\nx",
+        "start": at(day, "09:00"),
+        "end": at(day, "10:00"),
+        "attendees": ["bo@example.com"],
+    });
+    assert!(h.run("create_event", pushed).await.is_err());
+    assert!(h.asked().questions.is_empty(), "nothing hides the guests");
     let made = h
         .ok(
             "create_event",
@@ -332,13 +340,18 @@ async fn the_confirmation_says_who_hears_of_a_change() {
 
     h.ok(
         "update_event",
-        json!({"id": id, "current_title": "Dentist", "attendees": ["bo@example.com"]}),
+        json!({
+            "id": id,
+            "current_title": "Dentist",
+            "title": "Dentist",
+            "attendees": ["bo@example.com"],
+        }),
     )
     .await;
     let invited = h.asked().questions.last().cloned().unwrap_or_default();
     assert!(
         invited.starts_with(&format!(
-            "Change “Dentist” ({}) on the calendar for {ME}? The new guests get their invitation, and the others get an update.",
+            "Change “Dentist” ({}) on the calendar for {ME}? The new guests get their invitation, and the others get an update.\n\nGuests: bo@example.com\nTitle: Dentist",
             when(day, "09:00")
         )),
         "{invited}"

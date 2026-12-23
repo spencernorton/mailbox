@@ -268,6 +268,19 @@ fn required(input: &Value, key: &str) -> Result<String, String> {
     text(input, key).ok_or_else(|| format!("`{key}` is missing"))
 }
 
+/// Refuses a subject, a title or a name with a line break or another
+/// control character: no mail program sends one, and line breaks would push
+/// the rest of a question out of sight.
+fn on_one_line<'a>(named: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    match named.into_iter().any(|s| s.chars().any(char::is_control)) {
+        true => Err(
+            "A subject, a title or a name holds a control character. Write it as plain text."
+                .into(),
+        ),
+        false => Ok(()),
+    }
+}
+
 /// What the model hears after a tool asked the user for `permission`.
 fn asked_for(permission: Permission, account: &Account) -> String {
     format!(
@@ -1434,9 +1447,12 @@ impl<A: Accounts> Tools<A> {
                 (Some(first), None) => fill(&gettext(" from {first}"), &[("first", &first)]),
                 (None, None) => String::new(),
             };
-            let who = match reply.contacts_only && self.offers(account.id).auto_reply_contacts_only {
-                true => gettext("Only your contacts get it."),
-                false => gettext("Everyone who writes to you gets it."),
+            let contacts_only =
+                reply.contacts_only && self.offers(account.id).auto_reply_contacts_only;
+            let who = match (reply.domain_only, contacts_only) {
+                (true, _) => gettext("Only people in your organization get it."),
+                (false, true) => gettext("Only your contacts get it."),
+                (false, false) => gettext("Everyone who writes to you gets it."),
             };
             fill(
                 &gettext(
