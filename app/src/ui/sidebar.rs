@@ -4250,9 +4250,11 @@ pub(crate) mod checks {
                 );
                 // The names show when the longest fits and drop for every place
                 // when it does not: a window button on the start side of the
-                // default card leaves too little.
-                let room_for_names = layout != "close:" || width == 360;
-                assert_eq!(!shapes[0], room_for_names, "{layout} at {width}");
+                // default card leaves too little. With none there it depends on
+                // the interface font, so only the wide card says anything.
+                if layout == "close:" || width == 360 {
+                    assert_eq!(!shapes[0], width == 360, "{layout} at {width}");
+                }
             }
         }
         gtk::style_context_remove_provider_for_display(&display, &css);
