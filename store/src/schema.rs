@@ -1340,7 +1340,15 @@ fn open_with(path: &Path, migrations: &[&str]) -> Result<Connection> {
         safety_copy(&conn, &copy)?;
         if let Err(err) = migrate(&mut conn, migrations) {
             drop(conn);
-            let reason = match restore(path, &copy) {
+            // A store that lacked only Mailbox's own tables is still as it
+            // was, since they come in one transaction. Penguin Mail may have
+            // it open, and would go on saving mail in the file replaced.
+            let put_back = if current < migrations.len() {
+                restore(path, &copy)
+            } else {
+                Ok(())
+            };
+            let reason = match put_back {
                 Ok(()) => err.to_string(),
                 Err(restore) => format!("{err}; putting the copy back failed too: {restore}"),
             };

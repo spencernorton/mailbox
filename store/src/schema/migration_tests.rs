@@ -1571,28 +1571,32 @@ fn a_store_from_penguin_mail_1_1_gains_mailboxs_own_tables() {
     assert!(!has_table(&copy, "search_docs").unwrap());
 }
 
-/// When the tables cannot be added, the store is put back as it was and
-/// the app hears it as a failed update.
+/// When the tables cannot be added, the app hears it as a failed update,
+/// and what Penguin Mail saves in the store it still has open is kept.
 #[test]
-fn a_store_from_penguin_mail_1_1_that_cannot_gain_them_is_put_back() {
+fn a_store_from_penguin_mail_1_1_that_cannot_gain_them_stays_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mailrs.db");
     store_from_penguin_mail_1_1(&path);
+    let penguin_mail = Connection::open(&path).unwrap();
     // The last step finds its table's name taken.
-    let conn = Connection::open(&path).unwrap();
-    conn.execute_batch("CREATE TABLE search_words (x INTEGER);")
+    penguin_mail
+        .execute_batch("CREATE TABLE search_words (x INTEGER);")
         .unwrap();
-    drop(conn);
 
     let err = open_with(&path, MIGRATIONS).unwrap_err();
 
     assert!(matches!(err, StoreError::Migration { .. }), "{err:?}");
-    let back = Connection::open(&path).unwrap();
-    assert!(!has_table(&back, "search_docs").unwrap());
-    let kept: i64 = back
-        .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+    penguin_mail
+        .execute("INSERT INTO search_words VALUES (1)", [])
         .unwrap();
-    assert_eq!(kept, 1);
+    drop(penguin_mail);
+    let store = Connection::open(&path).unwrap();
+    assert!(!has_table(&store, "search_docs").unwrap());
+    let saved: i64 = store
+        .query_row("SELECT count(*) FROM search_words", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(saved, 1);
 }
 
 /// The app and the command line may both find an old store. Each opens it,
