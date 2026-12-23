@@ -18,12 +18,17 @@ impl AccountSync {
         let Some(embedder) = embedder else {
             return Ok(false);
         };
+        let changes = self.index_changes();
+        if self.embed_rest.holds(changes) {
+            return Ok(false);
+        }
         let account_id = self.account_id;
         let waiting = self
             .db
             .read(move |c| embeddings::pending(c, account_id, 2))
             .await?;
         let Some(words) = waiting.first().cloned() else {
+            self.embed_rest.begin(changes);
             return Ok(false);
         };
         let more = waiting.len() > 1;

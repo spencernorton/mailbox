@@ -27,6 +27,10 @@ impl AccountSync {
         {
             return Ok(false);
         }
+        let changes = self.index_changes();
+        if self.words_rest.holds(changes) {
+            return Ok(false);
+        }
         let account_id = self.account_id;
         let tried = self
             .words_tried
@@ -38,6 +42,7 @@ impl AccountSync {
             .read(move |c| search::wordless(c, account_id, WORDS_PAGE, &tried))
             .await?;
         if ids.is_empty() {
+            self.words_rest.begin(changes);
             return Ok(false);
         }
         let texts = match self.mail.texts_of(&ids).await {
@@ -68,6 +73,7 @@ impl AccountSync {
         self.db
             .write(move |c| search::set_words(c, account_id, &texts))
             .await?;
+        self.index_took_words();
         Ok(true)
     }
 }

@@ -426,7 +426,8 @@ impl AccountSync {
             body.clone(),
             self.body_cache_bytes,
         );
-        self.db
+        let kept = self
+            .db
             .write(move |c| {
                 if messages::thread_id_of(c, account_id, &key)?.is_none() {
                     return Ok(false);
@@ -443,8 +444,9 @@ impl AccountSync {
                     false => Ok(true),
                 }
             })
-            .await
-            .map_err(Into::into)
+            .await?;
+        self.index_took_words();
+        Ok(kept)
     }
 
     /// Whether storing `size` more bytes of body calls for an eviction

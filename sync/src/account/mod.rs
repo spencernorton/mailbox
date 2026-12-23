@@ -12,6 +12,7 @@ mod older;
 mod outbox;
 mod prefetch;
 mod receipts;
+mod rest;
 mod snapshot;
 mod space;
 mod store_mail;
@@ -114,6 +115,11 @@ pub struct AccountSync {
     words_tried: Mutex<HashSet<String>>,
     /// Set once the server said it cannot hand over messages' text.
     words_unsupported: std::sync::atomic::AtomicBool,
+    /// Counts the words the search index took outside a change to the
+    /// mail: a body, text read ahead, older mail. See `index_changes`.
+    words_taken: std::sync::atomic::AtomicU64,
+    words_rest: rest::Rest,
+    embed_rest: rest::Rest,
 }
 
 /// How long a finished history replay speaks for the whole mailbox. The
@@ -150,6 +156,9 @@ impl AccountSync {
             mailboxes_listed: std::sync::atomic::AtomicBool::new(false),
             words_tried: Mutex::default(),
             words_unsupported: std::sync::atomic::AtomicBool::new(false),
+            words_taken: std::sync::atomic::AtomicU64::new(0),
+            words_rest: rest::Rest::default(),
+            embed_rest: rest::Rest::default(),
         }
     }
 
@@ -343,6 +352,19 @@ impl AccountSync {
     /// since a search the server answered between the two missed it.
     fn mail_changed(&self) {
         self.mail_changes.send_modify(|changes| *changes += 1);
+    }
+
+    /// How many times the search index may have gained work: with each
+    /// change to the mail and with each lot of words that came for it.
+    fn index_changes(&self) -> u64 {
+        self.mail_changes() + self.words_taken.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Counts words the index took. Called once they are stored, so a
+    /// step that looks after the count finds them.
+    fn index_took_words(&self) {
+        self.words_taken
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn emit(&self, event: ChangeEvent) {

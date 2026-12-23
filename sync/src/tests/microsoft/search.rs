@@ -299,6 +299,60 @@ async fn recent_mail_held_by_its_preview_takes_its_words() {
     );
 }
 
+/// Both steps of the index's backlog read all of it to find nothing, so
+/// once they have, they rest: words taken out behind their back stay out
+/// until new mail, or a body that arrives, has them look again.
+#[tokio::test]
+async fn a_finished_backlog_rests_until_there_is_more() {
+    struct Counted(std::sync::atomic::AtomicUsize);
+    impl crate::embed::Embedder for Counted {
+        fn embed(&self, passages: &[String]) -> Result<Vec<Vec<f32>>, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let vector = vec![0.0; mailrs_store::embeddings::DIM];
+            Ok(vec![vector; passages.len()])
+        }
+    }
+    let embedder = Counted(0.into());
+    let embedded = || embedder.0.load(std::sync::atomic::Ordering::Relaxed);
+    let h = outlook().await;
+    let inbox = h.fake.folder_id("inbox");
+    let deliver = |subject: &'static str| {
+        h.fake.deliver(
+            &inbox,
+            FakeMail {
+                subject,
+                at: now_millis() - DAY,
+                ..FakeMail::default()
+            },
+        )
+    };
+    let settle = || async {
+        while h.sync.recent_words_step().await.unwrap() {}
+        while h.sync.embed_step(Some(&embedder)).await.unwrap() {}
+        assert!(!h.sync.embed_step(Some(&embedder)).await.unwrap());
+    };
+    let first = deliver("First");
+    h.bootstrap_all().await;
+    settle().await;
+    assert_eq!(embedded(), 1);
+
+    let forget = |c: &rusqlite::Connection| Ok(c.execute("DELETE FROM search_vectors", [])?);
+    h.db.write(forget).await.unwrap();
+    settle().await;
+    assert_eq!(embedded(), 1, "nothing said there was more to do");
+
+    h.sync.body(&first).await.unwrap();
+    settle().await;
+    assert_eq!(embedded(), 2, "a body arrived");
+
+    let asked = h.fake.with(|s| s.text_fetches.len());
+    deliver("Second");
+    h.look().await;
+    settle().await;
+    assert_eq!(embedded(), 3, "new mail arrived");
+    assert!(h.fake.with(|s| s.text_fetches.len()) > asked);
+}
+
 /// A message Graph refuses on its own keeps its preview, and neither
 /// holds up the other messages of its page nor is asked for again.
 #[tokio::test]

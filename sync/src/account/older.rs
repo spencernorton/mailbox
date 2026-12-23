@@ -51,6 +51,7 @@ impl AccountSync {
                 search::set_history(c, account_id, page.next.as_deref(), page.next.is_none())
             })
             .await?;
+        self.index_took_words();
         Ok(more)
     }
 }
