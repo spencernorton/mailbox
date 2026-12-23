@@ -411,10 +411,16 @@ pub struct Composer {
     prompting: Cell<u32>,
     /// A Send pressed while a save ran, waiting for that save to land.
     send_queued: Cell<bool>,
+    /// A Save Draft that closes the window, waiting for a file to be read.
+    /// It and a waiting Send give way to whichever was pressed last.
+    save_queued: Cell<bool>,
     /// Set for a composer reopened from a scheduled send, which belongs
     /// to the schedule until its window closes. Autosave keeps its hands
     /// off: a save would mark it kept and quietly unschedule it.
     holding: Cell<bool>,
+    /// What keeps that message from going while this window is open. It
+    /// lets go when dropped.
+    row: RefCell<Option<Box<dyn std::any::Any>>>,
     /// The send or save running now. A second press waits, and closing the
     /// window cancels it.
     work: Work,
@@ -963,7 +969,9 @@ impl Composer {
             compose_defaults,
             prompting: Cell::new(0),
             send_queued: Cell::new(false),
+            save_queued: Cell::new(false),
             holding: Cell::new(false),
+            row: RefCell::default(),
             work: Work::default(),
             saving: Saving::default(),
             send_content,
@@ -2164,10 +2172,12 @@ impl Composer {
         });
     }
 
-    /// Keeps the autosave off a message that waits in Send Later: at its
-    /// hour the words on the server go, finished or not.
-    pub fn hold_autosave(&self) {
+    /// Keeps `row`, which holds a waiting message back, for as long as the
+    /// message waits and this window is open, and keeps the autosave off it:
+    /// at its hour the words on the server go, finished or not.
+    pub fn hold_row(&self, row: Box<dyn std::any::Any>) {
         self.holding.set(true);
+        self.row.replace(Some(row));
     }
 
     /// Whether this window writes the draft `draft_id`: the one it saved
@@ -2180,11 +2190,6 @@ impl Composer {
         };
         !self.closing.get()
             && self.saving.latest(account_id).or(opened).as_deref() == Some(draft_id)
-    }
-
-    /// Runs `closed` when the window is gone, whichever way it closed.
-    pub fn on_destroy(&self, closed: Box<dyn Fn()>) {
-        self.window.connect_destroy(move |_| closed());
     }
 
     /// Says so when the hour this message was scheduled for passes while the
@@ -2279,6 +2284,7 @@ impl Composer {
             // since a message must never go without one the writer attached.
             if running.is_some() || !this.reading.borrow().is_empty() {
                 this.send_queued.set(true);
+                this.save_queued.set(false);
                 this.read_failed.set(false);
                 if let Some(running) = running {
                     let _ = running.await;
@@ -2412,16 +2418,7 @@ impl Composer {
                 email: identity.address.email.clone(),
             });
         }
-        // From another account now: what waits in Send Later under the
-        // first one would go out beside it.
-        let (was, old) = {
-            let base = self.base.borrow();
-            let old = self.saving.latest(base.account_id);
-            (base.account_id, old.or(base.draft_id.clone()))
-        };
-        if was != draft.account_id
-            && let Some(old) = old
-        {
+        if let Some((was, old)) = self.left_waiting(draft.account_id) {
             let outbox = self.core.outbox();
             self.core.spawn(async move {
                 if let Err(err) = outbox.unschedule(was, old).await {
@@ -2436,6 +2433,19 @@ impl Composer {
         self.closing.set(true);
         self.window.close();
         (self.on_send)(draft, built, when);
+    }
+
+    /// The draft this window opened on, when the message now belongs to
+    /// `account` and not to the draft's own: what waits in the outbox on
+    /// that draft would go out beside this message.
+    fn left_waiting(
+        &self,
+        account: mailrs_domain::AccountId,
+    ) -> Option<(mailrs_domain::AccountId, String)> {
+        let base = self.base.borrow();
+        let old = self.saving.latest(base.account_id);
+        let old = old.or_else(|| base.draft_id.clone())?;
+        (base.account_id != account).then_some((base.account_id, old))
     }
 
     /// Waits for `answer`, a dialog of this window, with the autosave held
@@ -2571,8 +2581,20 @@ impl Composer {
         self.last_try.set(std::time::Instant::now());
         let this = Rc::clone(self);
         glib::spawn_future_local(async move {
-            let saved =
+            let left = this.left_waiting(draft.account_id);
+            let mut saved =
                 mailrs_client::protection::saving::save(&this.core, &draft, secret, standard).await;
+            // After Discard the first copy still goes, as it stood.
+            if let (Ok(saved), Some((was, old)), false) = (&mut saved, left, this.closing.get()) {
+                let outbox = this.core.outbox();
+                let left = this
+                    .core
+                    .call(async move { outbox.unschedule(was, old).await });
+                saved.unscheduled |= left.await.unwrap_or_else(|err| {
+                    tracing::warn!(error = %err, "could not take the first copy out of Send Later");
+                    false
+                });
+            }
             let made = saved
                 .as_ref()
                 .ok()
@@ -2600,10 +2622,14 @@ impl Composer {
             match saved {
                 Ok(saved) => {
                     // The hour it was scheduled for no longer holds, and
-                    // the title stops saying so.
+                    // the title stops saying so. It is a draft like any
+                    // other now, which saves itself.
+                    let hour = this.base.borrow().send_at;
                     if saved.unscheduled {
                         this.base.borrow_mut().send_at = None;
                         this.update_title();
+                        this.holding.set(false);
+                        this.row.take();
                     }
                     // `saving` holds the draft id for the next save, by
                     // account, so the base keeps the thread the window
@@ -2621,11 +2647,14 @@ impl Composer {
                         this.closing.set(true);
                         this.window.close();
                     } else if saved.unscheduled {
-                        this.toast(&match secret || draft.sign {
-                            true => gettext(
+                        this.toast(&match (hour, secret || draft.sign) {
+                            (Some(at), false) if at <= mailrs_sync::now_millis() => {
+                                gettext("Its time has passed. Send it now or pick a new time.")
+                            }
+                            (Some(_), true) => gettext(
                                 "Saved as a draft. Choose Send Later again to send it signed or encrypted.",
                             ),
-                            false => gettext("Its time has passed. Send it now or pick a new time."),
+                            _ => gettext("Draft saved. It no longer goes out by itself."),
                         });
                     } else if quiet {
                         // Quiet as promised.
@@ -2771,6 +2800,7 @@ impl Composer {
             let answer = this.asking(dialog.choose_future(Some(&this.window))).await;
             match answer.as_str() {
                 "discard" => {
+                    this.save_queued.set(false);
                     this.delete_drafts(this.saving.discard());
                     this.work.cancel();
                     this.closing.set(true);
@@ -2778,9 +2808,14 @@ impl Composer {
                 }
                 "save" => {
                     this.send_queued.set(false);
+                    this.save_queued.set(true);
                     // The draft holds the files the window shows.
                     while !this.reading.borrow().is_empty() {
                         glib::timeout_future(std::time::Duration::from_millis(25)).await;
+                    }
+                    // Send or Discard since then is the newer word.
+                    if !this.save_queued.replace(false) {
+                        return;
                     }
                     // A save already running makes the draft; this one
                     // then writes what the window holds now over it,
@@ -2913,15 +2948,7 @@ impl Composer {
                 }
             });
             row.append(&open);
-            let remove = gtk::Button::builder()
-                .icon_name("window-close-symbolic")
-                .css_classes(["flat", "circular"])
-                .tooltip_text(gettext("Remove"))
-                .build();
-            name(
-                &remove,
-                &fill(&gettext("Remove {file}"), &[("file", &attachment.filename)]),
-            );
+            let remove = remove_button(&attachment.filename);
             let weak = Rc::downgrade(self);
             remove.connect_clicked(move |_| {
                 if let Some(c) = weak.upgrade() {
@@ -2939,10 +2966,11 @@ impl Composer {
 
 impl Composer {
     /// A row with a spinner for each file still being read, under the loaded ones.
-    fn append_reading(&self, reading: &[(u32, String)]) {
+    fn append_reading(self: &Rc<Self>, reading: &[(u32, String)]) {
         // A file shows from the moment it is picked, so a slow read is
-        // seen and Send knows to wait for it.
-        for (_, file) in reading {
+        // seen and Send knows to wait for it. It can be taken off again,
+        // which is the way on when a share no longer answers.
+        for (id, file) in reading {
             let row = gtk::Box::builder()
                 .spacing(8)
                 .css_classes(["attachment-row"])
@@ -2958,6 +2986,15 @@ impl Composer {
                     .build(),
             );
             name(&row, &fill(&gettext("Reading {file}"), &[("file", file)]));
+            let remove = remove_button(file);
+            let (weak, id) = (Rc::downgrade(self), *id);
+            remove.connect_clicked(move |_| {
+                if let Some(c) = weak.upgrade() {
+                    c.reading.borrow_mut().retain(|(one, _)| *one != id);
+                    c.refresh_files();
+                }
+            });
+            row.append(&remove);
             self.files.append(&row);
         }
     }
@@ -3587,9 +3624,23 @@ impl Composer {
     }
 
     async fn read_file(self: &Rc<Self>, file: &gio::File, id: u32, filename: String, inline: bool) {
-        let read = file.load_contents_future().await;
+        // A closed window waits for nothing, or it would never go away.
+        let listed =
+            || !self.closing.get() && self.reading.borrow().iter().any(|(one, _)| *one == id);
+        let removed = async {
+            while listed() {
+                glib::timeout_future(std::time::Duration::from_millis(100)).await;
+            }
+        };
+        let read = std::pin::pin!(file.load_contents_future());
+        let read = match futures::future::select(read, std::pin::pin!(removed)).await {
+            futures::future::Either::Left((read, _)) if listed() => Some(read),
+            _ => None,
+        };
+        // Whoever waits for the files goes on, with this one or without it.
         self.reading.borrow_mut().retain(|(one, _)| *one != id);
         self.refresh_files();
+        let Some(read) = read else { return };
         match read {
             Ok((bytes, _)) => {
                 let (guess, _) = gio::content_type_guess(Some(&filename), &bytes[..]);
@@ -4255,6 +4306,17 @@ fn block_of(name: &str) -> BlockKind {
         "code" => BlockKind::Code,
         _ => BlockKind::Paragraph,
     }
+}
+
+/// The button that takes `file` off the attachments.
+fn remove_button(file: &str) -> gtk::Button {
+    let remove = gtk::Button::builder()
+        .icon_name("window-close-symbolic")
+        .css_classes(["flat", "circular"])
+        .tooltip_text(gettext("Remove"))
+        .build();
+    name(&remove, &fill(&gettext("Remove {file}"), &[("file", file)]));
+    remove
 }
 
 /// Where closing the composer says the draft is kept.

@@ -159,6 +159,8 @@ impl MainWindow {
                 .call(async move { outbox.take_for_edit(id).await })
                 .await
             {
+                // The server had sent it, or a try has it.
+                this.scheduled_changed();
                 return this.failed(&gettext("Could not open it: {reason}"), &err);
             }
             this.left_queue(&view, &was);

@@ -1631,8 +1631,20 @@ const KEEP_COPY_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// itself, and puts the copy back if the migration fails.
 pub fn open_connection(path: &Path) -> Result<Connection> {
     let conn = open_with(path, MIGRATIONS)?;
-    repair_dates(&conn)?;
+    // A full disk, or another program in a long write, must not keep people
+    // from their mail over dates and statistics. The next opening does both.
+    // The statistics come last, since the repair may make an index.
+    if let Err(err) = repair_dates(&conn).and_then(|()| analyze(&conn)) {
+        tracing::warn!(error = %err, "could not bring the store's dates and statistics up to date");
+    }
     Ok(conn)
+}
+
+/// Waits for whoever is bringing the store at `path` up to date, and keeps
+/// the next one waiting until the answer drops.
+fn turn(path: &Path) -> io::Result<std::fs::File> {
+    let file = std::fs::File::create(beside(path, ".opening"))?;
+    file.lock().map(|()| file)
 }
 
 /// `open_connection` up to the end of `migrations`, so a test can hand it
@@ -1642,8 +1654,7 @@ fn open_with(path: &Path, migrations: &[&str]) -> Result<Connection> {
     // The second waits here until the first has brought it up to date: it
     // would fail on a step already taken, and put its copy back over a
     // store in use. A folder that takes no lock file opens without one.
-    let _turn =
-        std::fs::File::create(beside(path, ".opening")).and_then(|file| file.lock().map(|()| file));
+    let _turn = turn(path);
     // A copy ready to go back means the app stopped while putting it back,
     // and the store may already lack its log.
     if beside(path, READY).exists() {
@@ -1669,14 +1680,15 @@ fn open_with(path: &Path, migrations: &[&str]) -> Result<Connection> {
     } else {
         let copy = copy_path(path, migrations.len());
         // An update that was cut off goes on from where it stopped. The copy
-        // from before it began stays: for Penguin Mail it is the way back.
-        let going_on = holds_less(&copy, &conn, migrations.len());
+        // from before it began stays when it is the way back to Penguin Mail,
+        // which this store no longer is.
+        let going_on = has_own_tables(&conn)? && way_back(&copy);
         if !going_on {
             safety_copy(&conn, &copy)?;
         }
         // A step that fills a column for every thread takes seconds in a
         // large store the planner knows, and minutes in one it does not.
-        analyze(&conn)?;
+        let _ = analyze(&conn);
         if let Err(err) = migrate(&mut conn, migrations) {
             // A store from Penguin Mail that still lacks Mailbox's own tables
             // is as it was, since they come first and in one transaction.
@@ -1686,12 +1698,15 @@ fn open_with(path: &Path, migrations: &[&str]) -> Result<Connection> {
             // An app that has the store open would go on saving in the file
             // replaced. Every step is there whole or not at all, so the next
             // start can go on from here. SQLite leaves WAL only when nobody
-            // else is connected.
+            // else is connected, and finds the disk full only after that.
             let alone = conn
                 .pragma_update_and_check(None, "journal_mode", "DELETE", |row| {
                     row.get::<_, String>(0)
                 })
-                .is_ok_and(|mode| mode == "delete");
+                .map_or_else(
+                    |err| err.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull),
+                    |mode| mode == "delete",
+                );
             drop(conn);
             let put_back = if untouched || going_on || !alone {
                 Ok(())
@@ -1709,7 +1724,6 @@ fn open_with(path: &Path, migrations: &[&str]) -> Result<Connection> {
             });
         }
     }
-    analyze(&conn)?;
     Ok(conn)
 }
 
@@ -1729,6 +1743,9 @@ fn analyze(conn: &Connection) -> Result<()> {
 /// the dates itself, so the index stays all but empty and an opening with
 /// nothing to repair reads a page or two. Made at every opening rather than
 /// in a step, so Mailbox's steps stay in line with Penguin Mail's.
+// shortcut: a person's own answer filed in a folder stays in here for good,
+// and each costs every opening about 50 microseconds; remember the ones
+// already looked at if people with many thousands of them turn up.
 const BEHIND: &str = "CREATE INDEX IF NOT EXISTS threads_behind ON threads(account_id, id) \
      WHERE received_at = 0 OR last_message_at > max(sent_at, draft_at, received_at)";
 
@@ -1779,7 +1796,9 @@ fn repair_dates(conn: &Connection) -> Result<()> {
             .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
         behind.extend(undated);
     }
-    let tx = conn.unchecked_transaction()?;
+    // Immediate, so two programs that open the store at once take turns. A
+    // transaction that reads first cannot wait for another's write.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     for (account_id, thread_id) in &behind {
         crate::messages::refresh_thread(&tx, *account_id, thread_id)?;
     }
@@ -1817,14 +1836,14 @@ fn copy_beside(path: &Path) -> Option<PathBuf> {
         .map(|(_, copy)| copy)
 }
 
-/// Whether `copy` is whole and lacks steps this store has had, so it is from
-/// before an update that was cut off.
-fn holds_less(copy: &Path, conn: &Connection, end: usize) -> bool {
-    let behind = || -> Result<bool> {
+/// Whether `copy` is whole and from before the store got Mailbox's own
+/// tables, so Penguin Mail can use it.
+fn way_back(copy: &Path) -> bool {
+    let before = || -> Result<bool> {
         let copy = Connection::open_with_flags(copy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        Ok(schema_version(&copy)? > 0 && missing(&copy, end)?.len() > missing(conn, end)?.len())
+        Ok(schema_version(&copy)? > 0 && !has_own_tables(&copy)?)
     };
-    behind().unwrap_or(false)
+    before().unwrap_or(false)
 }
 
 /// Copies the store into `copy` as one file, write-ahead log included. A
@@ -1954,12 +1973,16 @@ pub fn open_in_memory() -> Result<Connection> {
 }
 
 /// Whether opening the store at `path` would bring it up to this version
-/// first. A store that is not there yet needs nothing.
+/// first. A store that is not there yet needs nothing, and one that another
+/// program is bringing up to date is waited for.
 pub fn needs_update(path: &Path) -> Result<bool> {
     if !path.exists() {
         return Ok(false);
     }
-    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let _turn = turn(path);
+    // Not read-only: a program that stopped may have left a journal, which
+    // has to be rolled back before anyone can read.
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.busy_timeout(Duration::from_secs(5))?;
     Ok(schema_version(&conn)? > 0
         && (lacks_own_tables(&conn)? || !missing(&conn, MIGRATIONS.len())?.is_empty()))
@@ -2127,9 +2150,11 @@ fn missing(conn: &Connection, end: usize) -> Result<Vec<usize>> {
 /// steps 70 and up, so its stores pass for up to date here, but hold none
 /// of Mailbox's own tables.
 fn lacks_own_tables(conn: &Connection) -> Result<bool> {
-    Ok(schema_version(conn)? >= 70
-        && !has_table(conn, "embeddings")?
-        && !has_table(conn, "search_docs")?)
+    Ok(schema_version(conn)? >= 70 && !has_own_tables(conn)?)
+}
+
+fn has_own_tables(conn: &Connection) -> Result<bool> {
+    Ok(has_table(conn, "embeddings")? || has_table(conn, "search_docs")?)
 }
 
 /// Adds Mailbox's own tables to a store from Penguin Mail 1.1 or later,

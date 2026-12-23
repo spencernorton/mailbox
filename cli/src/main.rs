@@ -177,17 +177,24 @@ async fn run() -> Result<()> {
 /// its next start and not under it.
 fn open_store(dir: &Path) -> Result<Db> {
     let path = dir.join("mailrs.db");
-    let _lock = if mailrs_store::needs_update(&path)? {
+    let mut lock = None;
+    let mut looks = 0;
+    while lock.is_none() && mailrs_store::needs_update(&path)? {
         match SyncLock::take(dir) {
+            // Another command, or the app as it starts, holds the lock for a
+            // moment before it updates the store, which the next look waits
+            // for.
+            Err(LockError::Held) if looks < 10 => {
+                looks += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
             Err(LockError::Held) => bail!(
-                "{APP} is still running from before its last update; quit it and open it \
-                 again, then run this command"
+                "{APP}, or a command of it, is still running from before its last update; \
+                 quit it and open it again, then run this command"
             ),
-            lock => Some(lock?),
+            taken => lock = Some(taken?),
         }
-    } else {
-        None
-    };
+    }
     Ok(Db::open(&path)?)
 }
 

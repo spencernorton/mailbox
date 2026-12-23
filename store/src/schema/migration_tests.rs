@@ -11,7 +11,8 @@ use rusqlite::Connection;
 
 use super::{
     MIGRATIONS, add_own_tables, configure, copy_path, forget_old_copies, has_table, migrate,
-    missing, needs_update, open_connection, open_with, repair_dates, restore, schema_version,
+    missing, needs_update, open_connection, open_with, repair_dates, restore, safety_copy,
+    schema_version, turn,
 };
 use crate::StoreError;
 
@@ -419,22 +420,71 @@ fn a_failed_update_leaves_another_program_the_store_it_has_open() {
 /// one, so an update that goes on from where one was cut off keeps it.
 #[test]
 fn an_update_that_goes_on_keeps_the_copy_from_before_it_began() {
+    // As Penguin Mail 1.0 and 1.1 leave it.
+    for version in [68, 83] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mailrs.db");
+        let penguin_mail = store_from_penguin_mail(&path, version);
+        let copy = copy_path(&path, MIGRATIONS.len());
+        let mut cut_off = MIGRATIONS.to_vec();
+        cut_off[90] = "INSERT INTO nowhere VALUES (1);";
+        // The other connection keeps the copy from going back, as a stop does.
+        open_with(&path, &cut_off).unwrap_err();
+        drop(penguin_mail);
+        assert!(has_table(&Connection::open(&path).unwrap(), "search_docs").unwrap());
+
+        drop(open_connection(&path).unwrap());
+
+        let copy = Connection::open(copy).unwrap();
+        assert_eq!(schema_version(&copy).unwrap(), version as i64);
+        assert!(!has_table(&copy, "search_docs").unwrap());
+    }
+}
+
+/// Mailbox was stopped after its copy and before its first step. Penguin
+/// Mail went on, so the copy lacks what it has saved since, and it is the
+/// only way back to it.
+#[test]
+fn a_copy_from_an_earlier_try_does_not_pass_for_a_new_one() {
+    for version in [68, 83] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mailrs.db");
+        let store = store_from_penguin_mail(&path, 68);
+        let copy = copy_path(&path, MIGRATIONS.len());
+        safety_copy(&store, &copy).unwrap();
+        penguin_mail_steps(&store, 69..=version);
+        store
+            .execute(
+                "INSERT INTO accounts (email, added_at) VALUES ('later@example.com', 0)",
+                [],
+            )
+            .unwrap();
+        drop(store);
+
+        drop(open_connection(&path).unwrap());
+
+        let copy = Connection::open(copy).unwrap();
+        assert_eq!(rows(&copy, "accounts"), 2, "from {version}");
+        assert!(!has_table(&copy, "search_docs").unwrap());
+    }
+}
+
+/// A second program finds the store while the first brings it up to date.
+#[test]
+fn an_update_under_way_is_waited_for() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mailrs.db");
-    let penguin_mail = store_from_penguin_mail(&path, 83);
-    let copy = copy_path(&path, MIGRATIONS.len());
-    let mut cut_off = MIGRATIONS.to_vec();
-    cut_off[90] = "INSERT INTO nowhere VALUES (1);";
-    // The other connection keeps the copy from going back, as a stop does.
-    open_with(&path, &cut_off).unwrap_err();
-    drop(penguin_mail);
-    assert!(has_table(&Connection::open(&path).unwrap(), "search_docs").unwrap());
-
-    drop(open_connection(&path).unwrap());
-
-    let copy = Connection::open(copy).unwrap();
-    assert_eq!(schema_version(&copy).unwrap(), 83);
-    assert!(!has_table(&copy, "search_docs").unwrap());
+    drop(open_with(&path, &MIGRATIONS[..73]).unwrap());
+    let first = turn(&path).unwrap();
+    std::thread::scope(|scope| {
+        let second = scope.spawn(|| needs_update(&path).unwrap());
+        std::thread::sleep(Duration::from_millis(100));
+        let mut conn = Connection::open(&path).unwrap();
+        configure(&conn).unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        drop(first);
+        assert!(!second.join().unwrap(), "it did not wait");
+    });
 }
 
 /// A row that names an account that is gone, as an edit from outside the
@@ -2416,6 +2466,35 @@ fn a_store_from_penguin_mail_1_1_that_cannot_gain_them_stays_as_it_was() {
         .query_row("SELECT count(*) FROM search_words", [], |r| r.get(0))
         .unwrap();
     assert_eq!(saved, 1);
+}
+
+/// After a stay on an older version the app and the command line may both
+/// find conversations without their dates.
+#[test]
+fn two_that_repair_the_dates_at_once_take_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mailrs.db");
+    let conn = open_connection(&path).unwrap();
+    conn.execute_batch(HELD).unwrap();
+    conn.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+         INSERT INTO messages (account_id, id, thread_id, from_addr, to_addrs, cc_addrs, subject, date, snippet, size, has_attachments, sync_gen)
+             SELECT 1, 'n' || i, 'n' || i, 'bo@example.org', '[]', '[]', '', 200, '', 1, 0, 1 FROM n;
+         INSERT INTO threads (account_id, id, last_message_at, subject, snippet, from_display, message_count, unread, starred, has_attachments)
+             SELECT 1, id, 200, '', '', '', 1, 0, 0, 0 FROM messages WHERE id <> 'm1';",
+    )
+    .unwrap();
+    std::thread::scope(|scope| {
+        let openers = [(); 4].map(|()| {
+            let conn = Connection::open(&path).unwrap();
+            configure(&conn).unwrap();
+            scope.spawn(move || repair_dates(&conn))
+        });
+        for opener in openers {
+            opener.join().unwrap().unwrap();
+        }
+    });
+    assert_eq!(rows(&conn, "threads WHERE received_at = 200"), 500);
 }
 
 /// The app and the command line may both find an old store. Each opens it,

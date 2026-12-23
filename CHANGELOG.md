@@ -51,15 +51,16 @@ What you write is kept, Exchange accounts, contacts and tasks sit beside your ma
 
 ### Fixed
 
-- A message to a server that takes minutes to accept it goes out once, and so does one that was sent just before the power failed.
+- A message to a server that takes minutes to accept it goes out once, and one that was on its way when the power failed is looked for in Sent before it goes again.
 - A message no longer goes out without a file you attached, and Forward waits until the message and its files have loaded.
 - Removing an account says how many messages have not been sent and saves each to Drafts first.
 - Opening a Send Later message to change it no longer lets it go out half edited at its hour, and one that would not open still goes.
+- A message that waits in the Outbox opens from Drafts with the words that would go. Saved as a draft, it no longer goes out by itself.
 - Send Later takes a message that is already in Drafts. It used to answer that the server held the message.
 - Canceling one scheduled reply leaves the others of that conversation alone, and a scheduled message you send from another account no longer goes out from the first one too.
 - When the connection breaks before an SMTP server confirms a message, Mailbox no longer sends it again and again. It waits in the Outbox and says that it may have gone out. Edit and Delete there look in Sent first.
 - Quitting while the copy of a sent message goes to Sent no longer sends the message again.
-- Save Draft stops a Send that was still waiting, and closing a message waits for files that are still being read.
+- Save Draft stops a Send that was still waiting, and closing a message waits for files that are still being read, which you can take off again.
 - A draft opens with the sender you wrote it from and with Sign as you left it, and a large message from another address of an Outlook account leaves from that address.
 - Edit Draft brings an open message forward instead of opening a second window on it.
 - Where the server itself holds Send Later mail, as Fastmail does, a message no longer goes out twice, or in spite of Cancel Send, when a slow upload meets its hour.

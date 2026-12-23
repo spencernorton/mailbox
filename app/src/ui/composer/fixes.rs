@@ -119,6 +119,16 @@ pub(crate) fn run() {
             "closing keeps a file still being read",
             closing_keeps_a_file_still_being_read,
         ),
+        #[cfg(unix)]
+        (
+            "the last word counts while a file is read",
+            the_last_word_counts_while_a_file_is_read,
+        ),
+        #[cfg(unix)]
+        (
+            "a file that never comes can be taken off",
+            a_file_that_never_comes_can_be_taken_off,
+        ),
         (
             "a send that waits stops at the question to save a draft",
             a_send_that_waits_stops_at_the_question_to_save_a_draft,
@@ -355,31 +365,117 @@ fn a_send_waits_for_a_file_still_being_read() {
 /// without a word.
 #[cfg(unix)]
 fn closing_keeps_a_file_still_being_read() {
-    let fifo = std::env::temp_dir().join(format!("penguin-close-{}.txt", std::process::id()));
-    let _ = std::fs::remove_file(&fifo);
-    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
-    assert!(made.expect("mkfifo").success());
     let c = composer(a_draft_to_someone(), Rc::default());
-    let (adding, file) = (Rc::clone(&c), gio::File::for_path(&fifo));
-    glib::spawn_future_local(async move { adding.add_files(&[file], false).await });
-    spin_until("the read begins", || !c.reading.borrow().is_empty());
+    let file = SlowFile::on(&c);
     assert!(c.would_ask(), "closing drops the file without asking");
+    close_and_answer(&c, Some("Save Draft"));
+    spin(std::time::Duration::from_millis(500));
+    assert!(!c.is_closing(), "the draft was saved without the file");
+    file.comes();
+    spin_until("the file is read", || c.reading.borrow().is_empty());
+    assert_eq!(c.attachments.borrow().len(), 1);
+    c.window().destroy();
+}
+
+/// A file on a slow share, being attached. A named pipe holds it back.
+#[cfg(unix)]
+struct SlowFile(std::path::PathBuf);
+
+#[cfg(unix)]
+impl SlowFile {
+    fn on(c: &Rc<Composer>) -> SlowFile {
+        let fifo = std::env::temp_dir().join(format!("penguin-slow-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&fifo);
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.expect("mkfifo").success());
+        let (adding, file) = (Rc::clone(c), gio::File::for_path(&fifo));
+        glib::spawn_future_local(async move { adding.add_files(&[file], false).await });
+        spin_until("the read begins", || !c.reading.borrow().is_empty());
+        SlowFile(fifo)
+    }
+
+    fn comes(&self) {
+        let path = self.0.clone();
+        std::thread::spawn(move || {
+            let _ = std::fs::write(path, b"the file");
+        });
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SlowFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Closes the window and answers the question it asks, or leaves it open.
+fn close_and_answer(c: &Rc<Composer>, answer: Option<&str>) {
     c.window().close();
     spin_until("the question comes up", || {
         c.window().visible_dialog().is_some()
     });
-    let question = c.window().visible_dialog().expect("the question");
-    press(question.upcast_ref(), "Save Draft");
-    spin(std::time::Duration::from_millis(500));
-    assert!(!c.is_closing(), "the draft was saved without the file");
-    let path = fifo.clone();
-    std::thread::spawn(move || {
-        let _ = std::fs::write(path, b"the file");
-    });
-    spin_until("the file is read", || c.reading.borrow().is_empty());
-    assert_eq!(c.attachments.borrow().len(), 1);
-    let _ = std::fs::remove_file(&fifo);
+    if let Some(answer) = answer {
+        let question = c.window().visible_dialog().expect("the question");
+        press(question.upcast_ref(), answer);
+    }
+}
+
+/// Save Draft waits for a file. The person thinks again meanwhile and
+/// presses Send, or closes with Discard.
+#[cfg(unix)]
+fn the_last_word_counts_while_a_file_is_read() {
+    for last in ["Send", "Discard"] {
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let c = composer(a_draft_to_someone(), Rc::clone(&sent));
+        write(&c, "the words");
+        let file = SlowFile::on(&c);
+        close_and_answer(&c, Some("Save Draft"));
+        spin(std::time::Duration::from_millis(100));
+        match last {
+            "Send" => c.send(),
+            _ => close_and_answer(&c, Some("Discard")),
+        }
+        spin(std::time::Duration::from_millis(100));
+        file.comes();
+        spin_until("the file is read", || c.reading.borrow().is_empty());
+        spin(std::time::Duration::from_millis(500));
+        let sent = sent.borrow().len();
+        assert_eq!(sent, usize::from(last == "Send"), "{last}");
+        assert!(c.is_closing(), "{last}");
+        assert_eq!(saved_as(&c, 1), None, "{last}: it also saved a draft");
+        c.window().destroy();
+    }
+}
+
+/// The share no longer answers. Taking its file off lets Save Draft go on.
+#[cfg(unix)]
+fn a_file_that_never_comes_can_be_taken_off() {
+    let c = composer(a_draft_to_someone(), Rc::default());
+    let file = SlowFile::on(&c);
+    close_and_answer(&c, Some("Save Draft"));
+    spin(std::time::Duration::from_millis(300));
+    assert!(!c.is_closing(), "it does not wait for the file");
+    let remove = descendants(c.files.upcast_ref())
+        .into_iter()
+        .find(|w| w.is::<gtk::Button>() && w.tooltip_text().is_some_and(|tip| tip == "Remove"));
+    let remove = remove.and_downcast::<gtk::Button>();
+    remove.expect("a way to take it off").emit_clicked();
+    spin_until("Save Draft goes on", || c.is_closing());
+    assert!(saved_as(&c, 1).is_some());
+    // It answers after all, and is no longer wanted.
+    file.comes();
+    spin(std::time::Duration::from_millis(300));
+    assert!(c.attachments.borrow().is_empty());
     c.window().destroy();
+
+    // Nor does it keep a window that closed without it.
+    let c = composer(a_draft_to_someone(), Rc::default());
+    let _file = SlowFile::on(&c);
+    close_and_answer(&c, Some("Discard"));
+    let closed = Rc::downgrade(&c);
+    drop(c);
+    spin_until("the window goes", || closed.upgrade().is_none());
 }
 
 /// Send waits for a save that runs. The person changes their mind meanwhile
@@ -395,14 +491,7 @@ fn a_send_that_waits_stops_at_the_question_to_save_a_draft() {
         c.saving.began(1);
         c.send();
         spin(std::time::Duration::from_millis(100));
-        c.window().close();
-        spin_until("the question comes up", || {
-            c.window().visible_dialog().is_some()
-        });
-        if answered {
-            let question = c.window().visible_dialog().expect("the question");
-            press(question.upcast_ref(), "Save Draft");
-        }
+        close_and_answer(&c, answered.then_some("Save Draft"));
         c.saving.landed(1, None, Some("d1"));
         c.work.finish(ticket);
         spin(std::time::Duration::from_millis(700));
@@ -469,6 +558,11 @@ pub(crate) fn autosave_now(c: &Rc<Composer>) {
 /// The draft the composer saved last in `account`.
 pub(crate) fn saved_as(c: &Composer, account: AccountId) -> Option<String> {
     c.saving.latest(account)
+}
+
+/// What the body holds.
+pub(crate) fn words(c: &Composer) -> String {
+    c.editor.source()
 }
 
 pub(crate) fn send(c: &Rc<Composer>) {

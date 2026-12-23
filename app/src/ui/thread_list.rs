@@ -2395,18 +2395,23 @@ pub(crate) mod checks {
         assert!(list.motion.borrow().idle());
         assert!(gaps(&list).is_empty());
 
-        // A change asks once which rows need previews; then, with nothing
-        // changing, the list stays quiet. It used to ask every 250 ms.
+        // A change asks which rows need previews; then, with nothing
+        // changing, the list falls quiet. It used to ask every 250 ms. A busy
+        // machine can lay the change out after the ask, which asks once more.
         assert!(spin_until(|| asked.borrow().len() > seen), "a change asks");
-        let quiet = asked.borrow().len();
-        let wait = glib::MainLoop::new(None, false);
-        let done = wait.clone();
-        glib::timeout_add_local_once(std::time::Duration::from_millis(700), move || done.quit());
-        wait.run();
-        assert_eq!(
-            asked.borrow().len(),
-            quiet,
-            "nothing changed, yet the list asked"
+        let quiet = || {
+            let before = asked.borrow().len();
+            let wait = glib::MainLoop::new(None, false);
+            let done = wait.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(700), move || {
+                done.quit()
+            });
+            wait.run();
+            asked.borrow().len() == before
+        };
+        assert!(
+            (0..3).any(|_| quiet()),
+            "nothing changes, yet the list goes on asking"
         );
         settings.set_gtk_enable_animations(true);
         const REDUCED: &str = "gtk-interface-reduced-motion";

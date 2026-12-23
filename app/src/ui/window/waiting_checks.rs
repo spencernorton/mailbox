@@ -22,6 +22,8 @@ pub(super) async fn run(app: &Rc<App>, win: &Rc<MainWindow>) {
     another_sender_takes_the_message_out_of_send_later(app, win).await;
     after_an_undo_the_title_promises_no_hour(app, win).await;
     a_draft_with_a_window_open_gets_no_second_one(app, win).await;
+    a_draft_saved_from_another_account_leaves_send_later(app, win).await;
+    a_message_in_the_outbox_opens_from_drafts(app, win).await;
     a_message_the_store_could_not_try_waits(app, win).await;
     // Last, since it sends whatever waits, and the demo's Gmail then gives
     // the next draft the id of one that went.
@@ -124,6 +126,88 @@ async fn half_written_words_do_not_go_at_the_hour(app: &Rc<App>, win: &Rc<MainWi
     let saved = row(win, waiting.id).await.expect("still in Send Later");
     assert_ne!(saved.message_id, waiting.message_id);
     assert!(saved.composer.contains("called aw"), "{}", saved.composer);
+    c.window().destroy();
+}
+
+async fn a_draft_saved_from_another_account_leaves_send_later(app: &Rc<App>, win: &Rc<MainWindow>) {
+    let words = raw("Two senders", "\r\nThe old words.\r\n");
+    let waiting = scheduled(win, words, now_millis() + HOUR).await;
+    let c = opened(app, win).await;
+    fixes::pick_other_account(&c, 1);
+    fixes::write(&c, "The new words.");
+    fixes::save(&c);
+    assert!(wait_for(|| !c.is_busy()).await);
+    let left = row(win, waiting.id).await;
+    assert_eq!(left, None, "the first account sends the old words");
+    assert_eq!(fixes::subtitle(&c), "", "the title still names the hour");
+    c.window().destroy();
+}
+
+/// Send met no network, so the message waits in the Outbox, and Drafts lists
+/// what it had saved of itself by then.
+async fn a_message_in_the_outbox_opens_from_drafts(app: &Rc<App>, win: &Rc<MainWindow>) {
+    let delay = app.settings().undo_send;
+    app.change_settings(Change::UndoSend(UndoSend::Off));
+    let gmail = win.core.demo_gmail(1).expect("a demo Gmail");
+    let mut draft = app.blank_draft(1);
+    draft.to = mailrs_client::compose::parse_recipients("ana@example.com");
+    draft.subject = "No network".into();
+    let c = app
+        .open_composer(draft, crate::app::Signature::AsWritten)
+        .expect("a composer");
+    fixes::write(&c, "The first words.");
+    fixes::autosave_now(&c);
+    assert!(wait_for(|| !c.is_busy()).await);
+    let saved = fixes::saved_as(&c, 1).expect("it saved itself");
+    gmail.fail_call(
+        "users.messages.send",
+        0,
+        mailrs_gmail::GmailError::Network("no route to host".into()),
+    );
+    fixes::write(&c, "The first words. And the rest.");
+    fixes::send(&c);
+    drop(c);
+    let mut waiting = None;
+    for _ in 0..100 {
+        let rows = win.core.read(outbox::list).await.expect("the store");
+        waiting = rows
+            .into_iter()
+            .find(|row| row.subject == "No network" && row.problem.is_some());
+        if waiting.is_some() {
+            break;
+        }
+        gtk::glib::timeout_future(Duration::from_millis(50)).await;
+    }
+    let waiting = waiting.expect("it is in the Outbox").id;
+    app.change_settings(Change::UndoSend(delay));
+    let thread = gmail.with(|s| s.messages[&s.draft_messages[&saved]].thread_id.clone());
+    show(win, thread).await;
+
+    // It opens as it would go, and closing it changes nothing.
+    let c = opened(app, win).await;
+    assert_eq!(fixes::subtitle(&c), "", "it has a next try, not an hour");
+    assert!(
+        fixes::words(&c).contains("the rest"),
+        "an older save opened"
+    );
+    assert!(!c.would_ask());
+    c.window().close();
+    let closed = Rc::downgrade(&c);
+    drop(c);
+    assert!(wait_for(|| closed.upgrade().is_none()).await);
+    assert!(row(win, waiting).await.is_some(), "it left the Outbox");
+
+    // Saved, it is a draft like any other, which saves itself.
+    let c = opened(app, win).await;
+    fixes::write(&c, "The first words. Wait, I am not su");
+    fixes::save(&c);
+    assert!(wait_for(|| !c.is_busy()).await);
+    let left = row(win, waiting).await;
+    assert_eq!(left, None, "the next try sends half a sentence");
+    fixes::write(&c, "The first words. Wait, I am not sure.");
+    fixes::autosave_now(&c);
+    assert!(c.is_busy(), "it no longer saves itself");
+    assert!(wait_for(|| !c.is_busy()).await);
     c.window().destroy();
 }
 

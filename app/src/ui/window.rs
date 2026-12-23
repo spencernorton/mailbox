@@ -3735,7 +3735,11 @@ impl MainWindow {
             let mut locked = None;
             // The row of a held message called back for this composer.
             let mut reopened = None;
-            let send_at = waiting.as_ref().map(|row| row.send_at);
+            // One in the Outbox has a next try, not an hour.
+            let send_at = waiting
+                .as_ref()
+                .filter(|row| row.problem.is_none())
+                .map(|row| row.send_at);
             // The row a composer holds open: the pass that sends what is due
             // leaves it alone until the window closes.
             let mut open_row = None;
@@ -3748,7 +3752,9 @@ impl MainWindow {
                     .call(async move { outbox.reopen_held(id).await })
                     .await
                 {
-                    Ok(Reopened::Free) => {}
+                    // What would go. The draft on the server can be an
+                    // older save of it.
+                    Ok(Reopened::Free) => kept_bytes = row.raw,
                     Ok(Reopened::Draft(now)) => {
                         reopened = Some(now.id);
                         draft_id = now.draft_id.clone();
@@ -3834,9 +3840,7 @@ impl MainWindow {
                 }));
             }
             if let Some(row) = open_row {
-                composer.hold_autosave();
-                let row = Cell::new(Some(row));
-                composer.on_destroy(Box::new(move || drop(row.take())));
+                composer.hold_row(Box::new(row));
                 if let Some(at) = send_at
                     && locked.is_none()
                 {

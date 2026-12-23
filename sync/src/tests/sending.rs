@@ -245,15 +245,20 @@ async fn edit_and_delete_find_a_message_that_went_out_after_all() {
     h.fake.keep_sent_copies(h.account_id);
     let outbox = over(&h.sync, h.account_id, &h.db);
     for words in ["to edit", "to delete"] {
+        let mut item = message(h.account_id, words);
+        let saved = h.sync.save_draft(item.raw.clone().unwrap(), None, None);
+        item.draft_id = Some(saved.await.unwrap().draft_id);
         h.fake
             .with(|s| s.lost.push_back(GmailError::Network("reset".into())));
-        let id = waits(outbox.post(message(h.account_id, words)).await.unwrap());
+        let id = waits(outbox.post(item).await.unwrap());
         let taken = match words {
             "to edit" => outbox.take_for_edit(id).await,
             _ => outbox.drop_one(id).await,
         };
         assert!(taken.is_err(), "{words}: it is in Sent");
         assert_eq!(outbox.find(id).await.unwrap(), None);
+        let left = h.fake.with(|s| s.drafts.len());
+        assert_eq!(left, 0, "{words}: it still shows in Drafts");
     }
 }
 
@@ -294,4 +299,76 @@ async fn a_failed_message_takes_the_words_saved_over_its_draft() {
     assert!(!left.unwrap());
     let now = outbox.find(row.id).await.unwrap().unwrap();
     assert_eq!(now.message_id, Some(message_id));
+}
+
+/// Its first try met no network. The person opens it from Drafts, where it
+/// shows as well, and saves half a sentence: its next try sends neither
+/// that nor, for a signed message, the words from before.
+#[tokio::test]
+async fn a_failed_message_saved_from_an_open_window_stays_a_draft() {
+    for protected in [false, true] {
+        let h = harness().await;
+        let outbox = over(&h.sync, h.account_id, &h.db);
+        let hour = now_millis() + 60_000;
+        let later = at(message(h.account_id, "first words"), hour);
+        let id = waits(outbox.schedule(later).await.unwrap());
+        h.fake.fail_next(GmailError::Network("no route".into()));
+        outbox.send_due(hour + 1).await.unwrap();
+        let draft = outbox.find(id).await.unwrap().unwrap().draft_id;
+        outbox.reopen_held(id).await.unwrap();
+
+        let half = b"Subject: Monday\r\n\r\nDear Ann, I am not su".to_vec();
+        let saved = h.sync.save_draft(half, None, draft.clone()).await.unwrap();
+        let left = outbox.draft_saved(h.account_id, draft, saved, protected);
+        assert!(left.await.unwrap(), "it left the Outbox");
+        outbox.close_composer(id);
+        outbox.send_due(hour + DAY).await.unwrap();
+        assert!(h.fake.with(|s| s.sent.is_empty()), "signed: {protected}");
+    }
+}
+
+/// From names another account now, so the message goes from there. The
+/// window may be gone by the time the outbox hears of it.
+#[tokio::test]
+async fn another_sender_takes_a_failed_message_out_but_not_one_just_sent() {
+    let h = harness().await;
+    let outbox = over(&h.sync, h.account_id, &h.db);
+    let draft = given_up(&h, &outbox).await.draft_id.unwrap();
+    assert!(outbox.unschedule(h.account_id, draft).await.unwrap());
+    assert!(rows(&h.db).await.is_empty());
+
+    let mut sent = message(h.account_id, "on its way");
+    sent.draft_id = Some("d1".into());
+    outbox.keep_for_undo(sent).await.unwrap();
+    let taken = outbox.unschedule(h.account_id, "d1".into()).await;
+    assert!(!taken.unwrap(), "a late save took back what was sent");
+    let id = rows(&h.db).await[0].id;
+    let opened = outbox.reopen_held(id).await;
+    assert!(opened.is_err(), "it opens while it is about to go");
+}
+
+/// The server takes its time over a message. Edit Draft does not open it
+/// meanwhile, and a quit waits for it and for its copy in Sent.
+#[tokio::test]
+async fn a_message_on_its_way_stays_shut_and_holds_up_a_quit() {
+    let h = imap_harness().await;
+    h.bootstrap().await;
+    let outbox = Arc::new(over(&h.sync, h.account_id, &h.db));
+    let mut answer = h.smtp.hold();
+    let sending = {
+        let (outbox, item) = (Arc::clone(&outbox), message(h.account_id, "once please"));
+        tokio::spawn(async move { outbox.post(item).await })
+    };
+    answer.entered().await;
+    let id = rows(&h.db).await[0].id;
+    assert!(outbox.reopen_held(id).await.is_err());
+
+    let mut quitting = std::pin::pin!(outbox.send_all_now(now_millis()));
+    let left = tokio::time::timeout(Duration::from_millis(200), &mut quitting).await;
+    assert!(left.is_err(), "the app left with the message on its way");
+    answer.release();
+    quitting.await.unwrap();
+    let raw = message(h.account_id, "once please").raw.unwrap();
+    assert!(h.sync.sent_copy(&raw).await.unwrap().is_some());
+    assert!(matches!(sending.await.unwrap(), Ok(Posted::Sent(_))));
 }
