@@ -160,6 +160,8 @@ struct Page {
     id: PageId,
     holder: adw::Bin,
     range: Cell<Range>,
+    /// The range the page last drew.
+    drawn: Cell<Option<Range>>,
     view: RefCell<PageView>,
 }
 
@@ -283,6 +285,8 @@ pub struct CalendarView {
     /// focus, so the page that replaces it takes the focus once its
     /// events arrive.
     refocus_owed: Cell<bool>,
+    /// Set when a refill waited for a card in the person's hand.
+    refill_owed: Cell<bool>,
     /// The one change waiting on its Undo toast, if any.
     holding: RefCell<Holding<Held>>,
     /// The toast that change's Undo is on, so a new one can dismiss it
@@ -708,6 +712,7 @@ impl CalendarView {
                 switching: Cell::new(false),
                 arranging: Cell::new(false),
                 refocus_owed: Cell::new(false),
+                refill_owed: Cell::new(false),
                 holding: RefCell::new(Holding::new()),
                 toast_up: RefCell::new(None),
                 sync_failed: Cell::new(false),
@@ -1468,12 +1473,15 @@ impl CalendarView {
                     id: self.run.new_page(),
                     holder,
                     range: Cell::new(range),
+                    drawn: Cell::new(None),
                     view: RefCell::new(view),
                 })
             })
             .collect();
         self.pages.replace(pages);
         self.arranging.set(false);
+        // A card in hand went with its page, and never lets go.
+        self.carousel.set_interactive(true);
         self.mark_reachable();
     }
 
@@ -1748,11 +1756,24 @@ impl CalendarView {
                 });
                 let weak = Rc::downgrade(self);
                 month.set_can_move(move |o| weak.upgrade().is_some_and(|view| view.can_move(o)));
-                let carousel = self.carousel.clone();
-                month.connect_carousel_interactive(move |on| carousel.set_interactive(on));
+                month.connect_carousel_interactive(self.hold_pages());
                 PageView::Month(month)
             }
             ViewKind::Day | ViewKind::Week => PageView::Grid(self.grid_page()),
+        }
+    }
+
+    /// What a view calls with `false` as a card is picked up and `true`
+    /// once it is let go: the pages stay put in between, and a refill that
+    /// came meanwhile is drawn after.
+    fn hold_pages(self: &Rc<Self>) -> impl Fn(bool) + 'static {
+        let weak = Rc::downgrade(self);
+        move |let_go| {
+            let Some(view) = weak.upgrade() else { return };
+            view.carousel.set_interactive(let_go);
+            if let_go && view.refill_owed.take() {
+                view.run.reload();
+            }
         }
     }
 
@@ -1980,10 +2001,8 @@ impl CalendarView {
             weak.upgrade()
                 .is_some_and(|view| !view.writable().is_empty())
         });
-        let carousel = self.carousel.clone();
-        grid.connect_carousel_interactive(move |on| carousel.set_interactive(on));
-        let carousel = self.carousel.clone();
-        strip.connect_carousel_interactive(move |on| carousel.set_interactive(on));
+        grid.connect_carousel_interactive(self.hold_pages());
+        strip.connect_carousel_interactive(self.hold_pages());
         GridPage {
             root,
             headings,
@@ -2078,10 +2097,17 @@ impl CalendarView {
     /// Draws `found` on `page`, keeping the keyboard focus on the event
     /// that had it. The run scrolls the hours and opens a popover after.
     fn draw_page(self: &Rc<Self>, page: &Rc<Page>, found: Vec<Occurrence>) {
+        let range = page.range.get();
+        // A refill rebuilds every card, so a sync would take the one being
+        // dragged out of the person's hand. It waits for the drop.
+        if !self.carousel.is_interactive() && page.drawn.get() == Some(range) {
+            self.refill_owed.set(true);
+            return;
+        }
+        page.drawn.set(Some(range));
         let settings = (self.settings)();
         let show_declined = settings.show_declined_events;
         let pending = self.run.pending();
-        let range = page.range.get();
         let days: Vec<NaiveDate> = (0..range.days)
             .map(|i| range.first + Days::new(u64::from(i)))
             .collect();
@@ -4040,6 +4066,18 @@ pub(crate) async fn check_undo_shortcut() {
         glib::timeout_future(std::time::Duration::from_millis(50)).await;
     }
     assert!(gone, "the toast closing after the undo queues nothing");
+
+    // A sync that lands while a card is in hand waits for the drop.
+    let page = Rc::clone(&view.pages.borrow()[1]);
+    view.draw_page(&page, Vec::new());
+    assert!(!view.refill_owed.get(), "nothing is in hand");
+    let card = view.hold_pages();
+    card(false);
+    view.draw_page(&page, Vec::new());
+    assert!(view.refill_owed.get(), "the refill waits");
+    card(true);
+    assert!(!view.refill_owed.get(), "the drop asks for it");
+    assert!(view.carousel.is_interactive(), "and the pages slide again");
     win.window.destroy();
 }
 

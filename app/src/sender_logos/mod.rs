@@ -48,11 +48,9 @@ const MAX_CONCURRENT_LOOKUPS: usize = 6;
 /// blocking decode closure.
 const MAX_CONCURRENT_DECODES: usize = 2;
 
-/// Maximum pending + active lookups allowed at once so scrolling quickly through
-/// large archives never accumulates an unbounded task backlog.
-const MAX_PENDING_LOOKUPS: usize = 64;
-
-/// Cap for in-memory domain metadata maps (`paths`, `missing`, `failed`).
+/// Cap for in-memory domain metadata maps (`paths`, `missing`, `failed`) and for
+/// lookups waiting their turn. A list draws about 200 rows at once and asks for
+/// each row's logo that one time, so a lower cap would leave logos out.
 const MAX_SESSION_ENTRIES: usize = 500;
 
 /// In-memory negative cache expiry (matches disk negative cache TTL).
@@ -252,7 +250,7 @@ impl SenderLogos {
             }
             state.missing.remove(&target.domain);
         }
-        if state.in_flight.contains(&target.domain) || state.in_flight.len() >= MAX_PENDING_LOOKUPS
+        if state.in_flight.contains(&target.domain) || state.in_flight.len() >= MAX_SESSION_ENTRIES
         {
             return;
         }

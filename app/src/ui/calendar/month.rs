@@ -581,8 +581,20 @@ impl MonthGrid {
     /// Takes away the marks a drag left, for a Cancel or a failed write:
     /// the event was never drawn anywhere but its own day.
     pub fn spring_back(&self) {
-        self.dragging.take();
+        // The write of an earlier drop can fail with the next event in
+        // hand, and that one's release finds nothing left to let go of.
+        if self.dragging.take().is_some_and(|d| d.started) {
+            self.let_go();
+        }
         self.mark(None, &[]);
+    }
+
+    /// Gives the pointer and the swipe between months back after a drag.
+    fn let_go(&self) {
+        self.widget.set_cursor_from_name(None);
+        if let Some(f) = self.carousel_interactive.borrow().as_ref() {
+            f(true);
+        }
     }
 
     /// The cell under `(x, y)`, in the grid's own coordinates.
@@ -712,12 +724,9 @@ impl MonthGrid {
             self.dragging.take();
             return;
         }
-        self.widget.set_cursor_from_name(None);
-        if let Some(f) = self.carousel_interactive.borrow().as_ref() {
-            f(true);
-        }
         match landing {
             Some(landing) => {
+                self.let_go();
                 if let Some(f) = self.moved.borrow().as_ref() {
                     f(self, &o, landing);
                 }

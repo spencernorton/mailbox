@@ -23,6 +23,15 @@ use crate::ui::Mailbox;
 use crate::ui::list_feed::{Named, Refresh};
 
 impl MainWindow {
+    /// Puts the cursor in the search box. A narrow window that shows the
+    /// conversation alone goes back to the list first.
+    pub(super) fn open_search(&self) {
+        if self.nav.is_collapsed() {
+            self.nav.set_show_content(false);
+        }
+        self.list.open_search();
+    }
+
     /// Hands the search field's keys and the search bar closing to the
     /// listing run.
     pub(super) fn install_search_typing(self: &Rc<Self>) {
@@ -128,6 +137,9 @@ impl Pane for ListPane {
 
     fn append(&self, listing: Listing) {
         if let Some(win) = self.window() {
+            for notice in &listing.notices {
+                win.toast(notice);
+            }
             win.list.show_more(offers_more(&win, &listing));
             let rows = win.in_flight.keep_out(listing.rows);
             win.list.append(rows.into_iter().map(Rc::new).collect());

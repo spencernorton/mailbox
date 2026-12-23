@@ -985,6 +985,7 @@ mod tests {
             crate::ui::calendar::check_undo_shortcut().await;
             crate::ui::window::check_runs_outlive_the_window().await;
             crate::ui::window::check_smart_folder().await;
+            crate::ui::window::room::check_panes().await;
             crate::ui::conversation::checks::metadata_preserves_disclosures().await;
             crate::ui::calendar::check_meeting_pick().await;
             other

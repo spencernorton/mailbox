@@ -653,7 +653,11 @@ impl ListingRun {
                 return;
             }
             match page {
-                Ok(page) if !page.replace && !page.rows.is_empty() => {
+                Ok(page) if !page.replace => {
+                    listing.notices.extend(page.notices);
+                    if page.rows.is_empty() {
+                        return;
+                    }
                     listing.rows.extend(page.rows);
                     listing.more = page.more;
                     listing.next = page.next;

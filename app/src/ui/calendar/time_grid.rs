@@ -2340,7 +2340,8 @@ impl TimeGrid {
         // Damping ratio 1.0: the card lands without passing its slot.
         // `AdwAnimation` follows GNOME's animations setting on its own:
         // with it off, `play` ends the spring at once and `done`
-        // below runs straight away, no cross-fade shown.
+        // below runs straight away, no cross-fade shown. It does not know
+        // the reduced motion one, so `skip` ends it then.
         let spring = adw::SpringAnimation::builder()
             .widget(self)
             .value_from(0.0)
@@ -2352,6 +2353,9 @@ impl TimeGrid {
             .build();
         spring.connect_done(move |_| done());
         spring.play();
+        if !crate::ui::animations_on() {
+            spring.skip();
+        }
         self.imp().settle.replace(Some(spring));
     }
 

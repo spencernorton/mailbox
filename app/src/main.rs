@@ -148,9 +148,11 @@ fn main() -> glib::ExitCode {
                     // zbus warns when a portal request object has gone
                     // before its property cache fills, which is every
                     // request that answers quickly; the call itself
-                    // still succeeds.
+                    // still succeeds. html5ever warns about markup that
+                    // most mail has.
                     tracing_subscriber::EnvFilter::new(
-                        "warn,penguin_mail=info,mailrs_sync=info,zbus::proxy=error",
+                        "warn,penguin_mail=info,mailrs_sync=info,zbus::proxy=error,\
+                         html5ever=error",
                     )
                 }),
             )

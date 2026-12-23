@@ -4,8 +4,8 @@
 //!   synced folder whose total or unread count moved — e.g. Exchange-rule-filed
 //!   mail), and a single-round-trip `$batch` delta across every synced folder
 //!   every 60 seconds.
-//! - While only the tray runs: Inbox every 15 seconds and a `$batch` sweep of
-//!   every synced folder every 2 minutes, so notifications stay near-real-time.
+//! - While only the tray runs: a `$batch` delta across every synced folder
+//!   every 15 seconds, so notifications stay near-real-time.
 //! - On Graph 429 throttling, active polling backs off smoothly up to 60s and
 //!   decays back to the fast cadence on clean polls.
 

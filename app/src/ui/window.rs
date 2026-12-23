@@ -85,7 +85,7 @@ pub(super) mod previews;
 mod reach;
 mod reminders;
 mod reveal;
-mod room;
+pub(crate) mod room;
 mod save_contacts;
 mod scheduled;
 mod searching;
@@ -4183,7 +4183,7 @@ impl MainWindow {
     fn find(self: &Rc<Self>, view: &ConversationView) {
         match view.detached() || view.has_focus() {
             true => view.open_find(),
-            false => self.list.open_search(),
+            false => self.open_search(),
         }
     }
 
@@ -5314,6 +5314,10 @@ fn arranged_room(
                 split.set_max_sidebar_width(width);
             }
             if split.is_collapsed() != arranged.mailboxes_fold {
+                // Pinned, the mailboxes wait for the last call here and
+                // slide in while the panel slides out. Unpinned, they fold
+                // at once rather than cover the mail on their way out.
+                split.set_pin_sidebar(!arranged.mailboxes_fold);
                 split.set_collapsed(arranged.mailboxes_fold);
                 split.set_show_sidebar(!arranged.mailboxes_fold);
             }

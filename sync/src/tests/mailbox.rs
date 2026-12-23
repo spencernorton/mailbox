@@ -2987,6 +2987,8 @@ async fn an_account_that_fails_halfway_costs_the_other_no_rows() {
     assert!(first.more);
     two.quiet
         .fail_next(mailrs_gmail::GmailError::Network("Offline".into()));
+    assert_eq!(two.page(&first.rows).await.notices.len(), 1);
+    assert!(two.page(&first.rows).await.notices.is_empty(), "told once");
     let shown = two.read_on(first.rows).await;
     let busy = shown.iter().filter(|r| r.id.starts_with("busy")).count();
     assert_eq!(busy, 60);

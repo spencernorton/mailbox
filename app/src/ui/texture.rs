@@ -7,8 +7,9 @@
 //! GTK thread waits for that process to start and answer, and nothing in
 //! glycin bounds the wait. glycin 2.1, the one Ubuntu 26.04 ships, also
 //! deadlocks once GIO's shared thread pool is full of callers waiting on
-//! it (its 2.2 notes say so). The app decodes the three formats GDK reads
-//! on the spot, and the rest on a thread of its own, for [`WAIT`] at most.
+//! it (its 2.2 notes say so). [`here`] decodes the three formats GDK reads
+//! on the spot, and [`decode`] any on a thread of its own, for [`WAIT`] at
+//! most.
 
 use std::time::Duration;
 
@@ -127,13 +128,10 @@ pub fn here(bytes: &glib::Bytes) -> Option<gdk::Texture> {
         .flatten()
 }
 
-/// `bytes` as a texture, decoded on the spot when GDK reads the format
-/// itself and otherwise on a thread of its own. `None` when the bytes are
-/// not a picture, or when the decode takes longer than [`WAIT`].
+/// `bytes` as a texture, decoded on a thread of its own so a large photo
+/// does not hold up the window. `None` when the bytes are not a picture, or
+/// when the decode takes longer than [`WAIT`].
 pub async fn decode(bytes: glib::Bytes) -> Option<gdk::Texture> {
-    if decoded_in_process(&bytes) {
-        return gdk::Texture::from_bytes(&bytes).ok();
-    }
     off_thread(WAIT, move || gdk::Texture::from_bytes(&bytes).ok())
         .await
         .flatten()

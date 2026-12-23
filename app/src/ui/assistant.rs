@@ -435,8 +435,15 @@ impl AssistantPane {
             });
     }
 
+    /// Puts the cursor in the question box, or on the set-up page's button
+    /// while that page covers the box. With the cursor in a hidden box no
+    /// key does anything, shortcuts included.
     pub fn focus(&self) {
-        self.input.grab_focus();
+        let setup = self.stack.visible_child().and_downcast::<adw::StatusPage>();
+        let button = setup.and_then(|page| page.child());
+        button
+            .unwrap_or_else(|| self.input.clone().upcast())
+            .grab_focus();
     }
 
     /// Asks the question in the box. While a turn runs the question stays
@@ -855,6 +862,9 @@ impl AssistantPane {
         self.glide.set_value_from(adjustment.value());
         self.glide.set_value_to(end);
         self.glide.play();
+        if !crate::ui::animations_on() {
+            self.glide.skip();
+        }
     }
 }
 
@@ -1030,6 +1040,7 @@ impl TurnView {
 }
 
 /// What a detail row says about its own state on the left.
+#[derive(Clone, Copy, PartialEq)]
 enum Mark {
     Working,
     Thought,
@@ -1051,6 +1062,7 @@ fn arrow_icon(open: bool) -> &'static str {
 struct Detail {
     expander: gtk::Expander,
     mark: gtk::Box,
+    marked: Cell<Option<Mark>>,
     title: gtk::Label,
     summary: gtk::Label,
 }
@@ -1097,6 +1109,7 @@ impl Detail {
         Detail {
             expander,
             mark,
+            marked: Cell::new(None),
             title,
             summary,
         }
@@ -1113,6 +1126,11 @@ impl Detail {
         let parts = [title.as_str(), summary.as_str(), state.as_str()];
         let said: Vec<_> = parts.into_iter().filter(|part| !part.is_empty()).collect();
         crate::ui::name(&self.expander, &said.join(", "));
+        // Each word that streams in comes by here, and a new spinner starts
+        // its turn over.
+        if self.marked.replace(Some(mark)) == Some(mark) {
+            return;
+        }
         while let Some(child) = self.mark.first_child() {
             self.mark.remove(&child);
         }

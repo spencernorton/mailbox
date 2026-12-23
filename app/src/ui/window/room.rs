@@ -284,6 +284,61 @@ impl Room {
     }
 }
 
+/// In a demo window with room for only two of the mailboxes, the mail and
+/// the assistant: closing the assistant slides the mailboxes back in, and
+/// neither the assistant nor a search in a narrow window leaves the cursor
+/// in a pane that is not on screen.
+#[cfg(test)]
+pub(crate) async fn check_panes() {
+    use std::rc::Rc;
+
+    let core = crate::core::Core::open(true).expect("isolated demo core");
+    let gio = gtk::gio::Application::builder()
+        .application_id("io.github.c9dev.PenguinMail.PanesTest")
+        .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    gio.register(gtk::gio::Cancellable::NONE).unwrap();
+    let app = crate::app::App::new(&gio, core, true, None, None);
+    app.reload_accounts().await.unwrap();
+    let win = super::MainWindow::new(&app);
+    let settled = || glib::timeout_future(std::time::Duration::from_millis(800));
+    let cursor_on_screen =
+        || GtkWindowExt::focus(&win.window).is_some_and(|widget| widget.is_mapped());
+    win.window.set_default_size(1200, 800);
+    win.window.present();
+    settled().await;
+    win.toggle_assistant();
+    settled().await;
+    assert!(win.split.is_collapsed(), "the assistant took the room");
+    assert!(cursor_on_screen(), "keys reach the assistant");
+
+    let starts = Rc::new(RefCell::new(Vec::new()));
+    let (seen, window) = (Rc::clone(&starts), win.window.clone());
+    win.list.page.add_tick_callback(move |page, _| {
+        seen.borrow_mut()
+            .extend(page.compute_bounds(&window).map(|bounds| bounds.x()));
+        glib::ControlFlow::Continue
+    });
+    win.toggle_assistant();
+    settled().await;
+    let starts = starts.take();
+    let last = *starts.last().expect("frames were drawn");
+    assert!(
+        starts.iter().any(|x| (1.0..last - 1.0).contains(x)),
+        "the mailboxes jumped in: {starts:?}"
+    );
+
+    win.window.set_default_size(760, 800);
+    settled().await;
+    assert!(win.nav.is_collapsed(), "the conversation covers the list");
+    win.nav.set_show_content(true);
+    settled().await;
+    win.open_search();
+    settled().await;
+    assert!(cursor_on_screen(), "keys reach the search box");
+    win.window.destroy();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
