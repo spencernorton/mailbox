@@ -61,6 +61,7 @@ Penguin Mail it carries on from. GitHub shows the same text on the
 - A calendar change the server turned down is always reported, also when a later change in the same send fails, and when the assistant or an answer to an invitation made it.
 - A message opens your browser only when you click a link in it.
 - A message's style sheet can only style the message. It can no longer add anything to the page.
+- A font that a message brings can no longer change how the sender's name and address look. A newsletter with its own font now shows in a standard one.
 - Unsubscribing on its own sends a list's request mail only when it holds nothing but codes and words such as “unsubscribe”. Any other request waits for you to read it, and so does a list on your own network. A list's page on the internet can no longer lead Mailbox to a device on your network.
 - Mail in Junk shows initials instead of a company's logo, in the list, in the conversation and on the contact card. Mailbox no longer looks up a logo for an address on a free host such as github.io.
 - A long run of blanks in what the assistant is about to do no longer pushes the rest of its question out of sight.

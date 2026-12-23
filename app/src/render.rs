@@ -191,7 +191,7 @@ pub fn head(conversation: &Head, theme: &Theme) -> String {
     let _ = write!(
         html,
         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'none'; \
-         style-src 'unsafe-inline'{remote}; img-src data: mailrs-cid:{remote}; font-src data:{remote}; form-action 'none'; base-uri 'none'\">"
+         style-src 'unsafe-inline'; img-src data: mailrs-cid:{remote}; form-action 'none'; base-uri 'none'\">"
     );
     let _ = write!(html, "<style>{}</style></head><body>", page_css(theme));
     html.push_str("<div id=\"mailrs-link-preview\" role=\"status\" aria-live=\"polite\" aria-atomic=\"true\" hidden></div>");
@@ -2423,7 +2423,7 @@ mod tests {
             },
             &theme(),
         );
-        assert!(allowed.contains("img-src data: mailrs-cid: https: http:"));
+        assert!(allowed.contains("'unsafe-inline'; img-src data: mailrs-cid: https: http:;"));
     }
 
     /// The desktop accent is a fill colour. Text in it (links, "and N
