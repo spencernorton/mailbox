@@ -2986,6 +2986,7 @@ dependencies = [
  "hickory-resolver",
  "ksni",
  "libadwaita",
+ "libc",
  "mail-builder 2.0.1",
  "mail-parser 1.0.1",
  "mailrs-ai",
@@ -3328,6 +3329,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "url",
  "wiremock",
  "zbus 6.2.1",
 ]

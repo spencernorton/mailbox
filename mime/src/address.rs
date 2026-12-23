@@ -1,7 +1,22 @@
 //! Address-list parsing, enough to display senders and recipients.
-//! Gmail decodes RFC 2047 encoded words before returning headers.
+//! Gmail decodes RFC 2047 encoded words before returning headers. Other
+//! servers return them as sent, so a name is decoded here.
 
+use mail_parser::MessageParser;
 use mailrs_domain::Address;
+
+/// `value` with any RFC 2047 encoded words decoded. mail-parser decodes
+/// them in a Subject header, so the value goes through as one.
+pub fn encoded_words(value: &str) -> String {
+    if !value.contains("=?") {
+        return value.to_string();
+    }
+    let header = format!("Subject: {value}\r\n\r\n");
+    MessageParser::default()
+        .parse_headers(header.as_bytes())
+        .and_then(|m| m.subject().map(str::to_string))
+        .unwrap_or_else(|| value.to_string())
+}
 
 /// Parses a `From`, `To`, or `Cc` header. Entries without an address, such as
 /// group syntax, are dropped.
@@ -69,7 +84,7 @@ fn parse_one(raw: &str) -> Option<Address> {
         if email.is_empty() {
             return None;
         }
-        let name = unquote(raw[..open].trim());
+        let name = encoded_words(&unquote(raw[..open].trim()));
         return Some(Address {
             name: (!name.is_empty()).then_some(name),
             email,

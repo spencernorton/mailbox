@@ -132,6 +132,9 @@ pub struct Asked {
     pub questions: Vec<String>,
     /// What the user answers next.
     pub approves: bool,
+    /// When set, the card stays open until a message arrives here, so a
+    /// test can change things while a question waits.
+    pub gate: Option<async_channel::Receiver<()>>,
     pub changes: Vec<Change>,
     pub composed: Vec<Draft>,
     pub sent: Vec<Draft>,
@@ -204,7 +207,13 @@ impl Effects for FakeEffects {
         let mut asked = self.asked.borrow_mut();
         asked.questions.push(question);
         let answer = asked.approves;
-        Box::pin(async move { answer })
+        let gate = asked.gate.clone();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                let _ = gate.recv().await;
+            }
+            answer
+        })
     }
 
     fn ask_permission(&self, account_id: AccountId, permission: Permission) {
@@ -745,6 +754,7 @@ impl Harness {
                 db.clone(),
                 dir.path().join("photos"),
             )),
+            outbox: Arc::new(mailrs_sync::Outbox::new(Arc::clone(&connected), db.clone())),
             accounts: connected,
             db: db.clone(),
         };
@@ -815,6 +825,13 @@ impl Harness {
         match self.tools.run(name, input).await {
             mailrs_ai::ToolOutcome::Ok(value) => Ok(value),
             mailrs_ai::ToolOutcome::Err(message) => Err(message),
+        }
+    }
+
+    /// Waits until a question is open.
+    pub async fn until_asked(&self) {
+        while self.asked().questions.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     }
 

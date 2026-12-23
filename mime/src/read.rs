@@ -723,6 +723,53 @@ mod tests {
         String::from_utf8_lossy(raw).into_owned()
     }
 
+    fn mixed(parts: &[&str]) -> Vec<u8> {
+        format!(
+            "Content-Type: multipart/mixed; boundary=b\r\n\r\n{}--b--\r\n",
+            parts.concat()
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn a_file_name_loses_the_characters_that_disguise_its_kind() {
+        let raw = mixed(&[
+            "--b\r\nContent-Type: text/plain\r\n\r\nSee attached.\r\n",
+            "--b\r\nContent-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename*=utf-8''invoice%E2%80%AEfdp.exe\r\n\r\nMZ\r\n",
+            "--b\r\nContent-Type: message/rfc822\r\n\
+             Content-Disposition: attachment; filename*=utf-8''bill%E2%80%AEfdp.eml\r\n\r\n\
+             Subject: inner\r\n\r\nHi\r\n",
+            "--b\r\nContent-Type: image/png\r\n\
+             Content-Disposition: attachment; filename*=utf-8''%E2%80%AE%E2%80%8B\r\n\r\nPNG\r\n",
+            "--b\r\nContent-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=.bash_profile\r\n\r\nls\r\n",
+        ]);
+        let names: Vec<String> = read(&raw)
+            .attachments
+            .into_iter()
+            .map(|a| a.filename)
+            .collect();
+        assert_eq!(names[0], "invoicefdp.exe");
+        assert_eq!(names[1], "billfdp.eml");
+        assert_eq!(
+            names[2], "image.png",
+            "a name of nothing visible is no name"
+        );
+        assert_eq!(names[3], "bash_profile", "a saved file is never hidden");
+    }
+
+    #[test]
+    fn the_reply_to_header_reaches_the_body() {
+        let raw = b"From: noreply@shop.example\r\nReply-To: =?UTF-8?Q?J=C3=B6rg=2C_Sam?= <customer@example.org>, help@example.org\r\n\r\nHi";
+        let reply_to = read(raw).provenance.reply_to.expect("read");
+        let emails: Vec<&str> = reply_to.iter().map(|a| a.email.as_str()).collect();
+        assert_eq!(emails, ["customer@example.org", "help@example.org"]);
+        assert_eq!(reply_to[0].name.as_deref(), Some("Jörg, Sam"));
+        let none = read(b"From: a@example.org\r\n\r\nHi").provenance.reply_to;
+        assert_eq!(none, Some(vec![]));
+    }
+
     /// One parse hands back what `read` and `files` give in two.
     #[test]
     fn opened_gives_the_body_and_files_of_a_full_read_in_one_parse() {

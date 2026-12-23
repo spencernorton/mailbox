@@ -263,6 +263,8 @@ pub struct CalendarView {
     before_day: Cell<ViewKind>,
     narrow: Cell<bool>,
     accounts: RefCell<Vec<CalendarAccount>>,
+    /// A read came while the page was hidden; it runs once the page maps.
+    stale: Cell<bool>,
     calendars: RefCell<Calendars>,
     /// The calendars the person took off the sidebar's list, by account
     /// and id, which the pickers for a new event leave out.
@@ -696,6 +698,7 @@ impl CalendarView {
                 }),
                 narrow: Cell::new(false),
                 accounts: RefCell::new(Vec::new()),
+                stale: Cell::new(false),
                 calendars: RefCell::new(HashMap::new()),
                 hidden: RefCell::new(HashSet::new()),
                 run: {
@@ -781,6 +784,14 @@ impl CalendarView {
             }
         });
         let weak = Rc::downgrade(&view);
+        view.page.connect_map(move |_| {
+            if let Some(view) = weak.upgrade()
+                && view.stale.replace(false)
+            {
+                view.run.read_sidebar(true);
+            }
+        });
+        let weak = Rc::downgrade(&view);
         view.carousel.connect_map(move |carousel| {
             // A mapped carousel is not laid out yet, and the middle page
             // needs a width.
@@ -852,9 +863,16 @@ impl CalendarView {
     }
 
     /// Reads the calendars and the ranges on screen again, as after the
-    /// copy changed.
+    /// copy changed. A hidden calendar reads only what shows beside the
+    /// mail, the count of events waiting for an answer, and the rest when
+    /// it next shows.
     pub fn reload(self: &Rc<Self>) {
-        self.run.reload();
+        if self.page.is_mapped() {
+            self.run.reload();
+        } else {
+            self.stale.set(true);
+            self.run.refresh_waiting();
+        }
     }
 
     /// Redraws the grids and the mini month after the week start, time
@@ -1877,7 +1895,7 @@ impl CalendarView {
         let weak = Rc::downgrade(self);
         grid.connect_slot_menu(move |grid, at, x, y| {
             if let Some(view) = weak.upgrade() {
-                let (start, end) = drag::click_slot(at);
+                let (start, end) = drag::click_slot(at, time_grid::local_offset(at));
                 view.show_slot_menu(
                     grid.upcast_ref(),
                     x,

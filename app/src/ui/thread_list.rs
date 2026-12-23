@@ -804,19 +804,35 @@ impl ThreadList {
         if text.is_empty() {
             return;
         }
+        self.amend(
+            |row| mailrs_domain::Target::for_preview(row) == *target && row.snippet.is_empty(),
+            |row| row.snippet = text.to_string(),
+        );
+    }
+
+    /// Changes the rows `which` accepts where they stand, leaving the
+    /// selection and the scroll alone.
+    pub fn amend(
+        &self,
+        which: impl Fn(&ThreadSummary) -> bool,
+        change: impl Fn(&mut ThreadSummary),
+    ) {
+        let mut changed = HashSet::new();
         for (index, row) in self.rows.borrow_mut().iter_mut().enumerate() {
-            if mailrs_domain::Target::for_preview(row) == *target && row.snippet.is_empty() {
-                Rc::make_mut(row).snippet = text.to_string();
-                if let Some(object) = self
-                    .store
-                    .item(index as u32)
-                    .and_downcast::<glib::BoxedAnyObject>()
-                {
-                    *object.borrow_mut::<Row>() = Rc::clone(row);
-                }
+            if !which(row) {
+                continue;
+            }
+            change(Rc::make_mut(row));
+            changed.insert(key(row));
+            if let Some(object) = self
+                .store
+                .item(index as u32)
+                .and_downcast::<glib::BoxedAnyObject>()
+            {
+                *object.borrow_mut::<Row>() = Rc::clone(row);
             }
         }
-        self.redraw_made(|row| mailrs_domain::Target::for_preview(row) == *target);
+        self.redraw_made(|row| changed.contains(&key(row)));
     }
 
     /// Marks rows from these addresses as VIP mail.

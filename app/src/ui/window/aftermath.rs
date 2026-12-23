@@ -94,7 +94,9 @@ impl Aftermath {
         match cause {
             Cause::Did(action, history) => Aftermath {
                 prune: history == History::Record,
-                relist_remote: history == History::Skip
+                // A read mark taken on the reader's behalf changes one row,
+                // which `marks` draws in place without asking a server.
+                relist_remote: (history == History::Skip && !is_read_mark(action))
                     || (history == History::Record && relists(action, mailbox)),
                 refresh: matches!(action, MailAction::Flag(_)),
                 flag: match action {
@@ -128,6 +130,26 @@ impl Aftermath {
             },
         }
     }
+}
+
+/// What `action` marks on the rows of its mail in a mailbox the servers
+/// list. No change event brings such a row back, so nothing else would show
+/// it. The store's own lists read their rows again.
+fn marks(action: &MailAction, mailbox: &Mailbox) -> Option<fn(&mut ThreadSummary)> {
+    if !mailbox.is_remote() {
+        return None;
+    }
+    match action {
+        MailAction::Triage(TriageAction::MarkRead) => Some(|row| row.unread = false),
+        MailAction::Triage(TriageAction::MarkUnread) => Some(|row| row.unread = true),
+        MailAction::Triage(TriageAction::Star) => Some(|row| row.starred = true),
+        MailAction::Triage(TriageAction::Unstar) => Some(|row| row.starred = false),
+        _ => None,
+    }
+}
+
+fn is_read_mark(action: &MailAction) -> bool {
+    *action == MailAction::Triage(TriageAction::MarkRead)
 }
 
 /// Whether `mailbox`, which lists through a server search, has to search
@@ -401,6 +423,12 @@ impl MainWindow {
             self.list
                 .retain(|row| !done.iter().any(|target| covers(target, row)));
         }
+        if let Cause::Did(action, _) = cause
+            && let Some(mark) = marks(action, &self.shown())
+        {
+            self.list
+                .amend(|row| done.iter().any(|target| covers(target, row)), mark);
+        }
         if after.prune {
             self.listing.prune(done.to_vec());
         }
@@ -578,6 +606,22 @@ mod tests {
         // Marks and a store mailbox cost no search.
         let read = did(&triage(TriageAction::MarkRead), folder(Folder::Trash));
         assert!(!read.relist_remote);
+        // Nor does the read mark made on the reader's behalf.
+        let shown = Aftermath::of(
+            Cause::Did(&triage(TriageAction::MarkRead), History::Skip),
+            &folder(Folder::Trash),
+            &done(),
+        );
+        assert!(!shown.relist_remote);
+        let mut row = ThreadSummary {
+            unread: true,
+            ..ThreadSummary::default()
+        };
+        for action in [TriageAction::MarkRead, TriageAction::Star] {
+            marks(&triage(action.clone()), &folder(Folder::Trash)).expect("a mark")(&mut row);
+            assert!(marks(&triage(action), &inbox()).is_none());
+        }
+        assert!(!row.unread && row.starred, "the row shows both at once");
         assert!(!did(&triage(TriageAction::Trash), inbox()).relist_remote);
     }
 

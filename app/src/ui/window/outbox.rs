@@ -174,6 +174,8 @@ impl MainWindow {
                     .call(async move { outbox.drop_one(id).await })
                     .await
                 {
+                    // The ones before it are gone.
+                    this.scheduled_changed();
                     return this.failed(&gettext("Could not delete: {reason}"), &err);
                 }
             }

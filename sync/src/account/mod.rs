@@ -10,6 +10,7 @@ mod listed;
 mod muted;
 mod older;
 mod outbox;
+pub use outbox::DraftSent;
 mod prefetch;
 mod receipts;
 mod rest;

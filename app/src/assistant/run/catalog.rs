@@ -95,10 +95,7 @@ impl<A: Accounts> MailTool<A> {
             Run::Now(handler) => handler(tools, input).await,
             Run::AsksFirst(planner) => {
                 let plan = planner(tools, input).await?;
-                if let Some(question) = plan.question
-                    && tools.desk.settings().ai.confirm_actions
-                    && !tools.effects.confirm(question).await
-                {
+                if !tools.allowed(plan.question).await? {
                     return Err("The user declined.".into());
                 }
                 plan.change.await
@@ -663,12 +660,11 @@ pub(super) fn catalog<A: Accounts>() -> Vec<MailTool<A>> {
         MailTool {
             name: "export_mail",
             label: || gettext("Exporting mail"),
-            description: "Saves mail to a file: conversations as one mbox file, which other mail programs import, or one message as an .eml file. The file goes in the Downloads folder unless the user names a place. The user approves it first, and hears when a file would be replaced.",
+            description: "Saves mail to a file: conversations as one mbox file, which other mail programs import, or one message as an .eml file. The file goes in the Downloads folder under a name no file has. The user approves it first.",
             input: || {
                 json!({
                     "targets": targets(),
-                    "format": {"type": "string", "enum": ["mbox", "eml"], "description": "Defaults to mbox. eml takes one target with its message_id."},
-                    "path": {"type": "string", "description": "A folder or file the user named. Relative paths count from Downloads; ~ is the home folder."}
+                    "format": {"type": "string", "enum": ["mbox", "eml"], "description": "Defaults to mbox. eml takes one target with its message_id."}
                 })
             },
             required: &["targets"],
@@ -751,7 +747,6 @@ pub(super) fn catalog<A: Accounts>() -> Vec<MailTool<A>> {
                 json!({
                     "account": account("The account."),
                     "email": {"type": "string"},
-                    "name": {"type": "string", "description": "The sender's name, for the confirmation."},
                     "category": {"type": "string", "enum": categories()}
                 })
             },
@@ -1085,7 +1080,6 @@ pub(super) fn catalog<A: Accounts>() -> Vec<MailTool<A>> {
             input: || {
                 json!({
                     "id": {"type": "string"},
-                    "current_title": {"type": "string", "description": "The event's title now, for the confirmation."},
                     "title": {"type": "string", "description": "A new title."},
                     "start": {"type": "string", "description": "Local time as YYYY-MM-DDTHH:MM, or a day as YYYY-MM-DD."},
                     "end": {"type": "string", "description": "Local time as YYYY-MM-DDTHH:MM, or the last day as YYYY-MM-DD."},
@@ -1105,7 +1099,6 @@ pub(super) fn catalog<A: Accounts>() -> Vec<MailTool<A>> {
             input: || {
                 json!({
                     "id": {"type": "string"},
-                    "title": {"type": "string", "description": "The event's title, for the confirmation."},
                     "account": account("The calendar's account. Defaults to the assistant account choice in Preferences.")
                 })
             },

@@ -1,6 +1,7 @@
 //! Local checks of link destinations. They find signs of deception, not a site's reputation.
 
 use mailrs_mime::html::{Piece, walk};
+use mailrs_mime::is_hidden as hidden;
 use url::Url;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -66,11 +67,6 @@ fn displayed_url(text: &str) -> Option<Url> {
             })
     })?;
     matches!(url.scheme(), "http" | "https").then_some(url)
-}
-
-fn hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
 }
 
 fn visible(text: &str) -> String {

@@ -51,6 +51,7 @@ async fn bodies_are_fetched_once_then_served_from_the_cache() {
         text: Some("hello".into()),
         provenance: mailrs_domain::Provenance {
             delivered_to: Some(vec![]),
+            reply_to: Some(vec![]),
             ..Default::default()
         },
         ..Default::default()

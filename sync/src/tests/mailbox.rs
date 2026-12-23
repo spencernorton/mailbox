@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use mailrs_domain::smart::{Condition, Field};
 use mailrs_domain::{
-    Account, AccountState, Category, FlagColor, Folder, SmartMailbox, ThreadSummary,
+    Account, AccountId, AccountState, Category, FlagColor, Folder, SmartMailbox, ThreadSummary,
 };
 use mailrs_store::outbox::{self, Queued};
 use mailrs_store::reminders::Reminder;
@@ -2859,4 +2859,135 @@ async fn a_word_only_the_calendar_holds_still_finds_its_event() {
         .unwrap();
     let got = ids(&found);
     assert!(got.contains(&"booking".to_string()), "{got:?}");
+}
+
+/// The harness's account beside a second one, `quiet`, over one server
+/// each, with everything the servers hold in Junk.
+struct Two {
+    h: Harness,
+    quiet: Arc<crate::fake::FakeGmail>,
+    other: AccountId,
+    lists: Mailboxes<Connected>,
+    scope: Scope,
+}
+
+impl Two {
+    async fn new() -> Two {
+        let h = harness().await;
+        let other =
+            h.db.write(|c| mailrs_store::accounts::insert_account(c, "two@example.com", 1))
+                .await
+                .unwrap();
+        let quiet = Arc::new(crate::fake::FakeGmail::new());
+        for gmail in [&h.fake, &quiet] {
+            gmail.with(|s| s.page_size = 1000);
+        }
+        let second = Arc::new(crate::AccountSync::new(
+            other,
+            crate::AccountServices::google(Arc::clone(&quiet)),
+            h.db.clone(),
+            async_channel::unbounded().0,
+        ));
+        let running = Connected(HashMap::from([
+            (h.account_id, Arc::clone(&h.sync)),
+            (other, second),
+        ]));
+        let accounts = h.db.read(mailrs_store::accounts::list_accounts).await;
+        Two {
+            lists: Mailboxes::new(Arc::new(running), h.db.clone()),
+            scope: Scope::of_mail_accounts(&accounts.unwrap()),
+            h,
+            quiet,
+            other,
+        }
+    }
+
+    fn quiet_mail(&self, id: &str, thread: &str, date: i64) {
+        let mut mail = meta(id, thread, date, &["SPAM"]);
+        mail.account_id = self.other;
+        self.quiet.seed(mail);
+    }
+
+    /// The page of Junk after `shown`.
+    async fn page(&self, shown: &[ThreadSummary]) -> Listing {
+        let junk = Mailbox::Folder {
+            account_id: None,
+            folder: Folder::Junk,
+        };
+        self.lists
+            .list(&junk, &self.scope, &view(), Loaded::rows(shown))
+            .await
+            .expect("the folder lists")
+    }
+
+    /// Reads Junk to its end after `shown`. A page too short to scroll is
+    /// the last one: the window would ask for no other.
+    async fn read_on(&self, mut shown: Vec<ThreadSummary>) -> Vec<ThreadSummary> {
+        loop {
+            let page = self.page(&shown).await;
+            let short = page.rows.len() < 25;
+            assert!(!(short && page.more), "{} rows and more", page.rows.len());
+            shown.extend(page.rows);
+            if !page.more {
+                return shown;
+            }
+        }
+    }
+}
+
+/// One account's junk is all from today and the other's goes back a month.
+/// Read a page at a time, every conversation still shows once, in order.
+#[tokio::test]
+async fn a_folder_of_two_accounts_pages_without_a_gap_or_a_repeat() {
+    let two = Two::new().await;
+    let now = now_millis();
+    for n in 0..60 {
+        let id = format!("busy{n}");
+        let mail = meta(&id, &id, now - n * 1000, &["SPAM"]);
+        two.h.fake.seed(mail);
+    }
+    for n in 0..30 {
+        let id = format!("quiet{n}");
+        two.quiet_mail(&id, &id, now - 500 - n * DAY);
+    }
+    let shown = two.read_on(Vec::new()).await;
+    let dates: Vec<i64> = shown.iter().map(|r| r.last_message_at).collect();
+    assert!(dates.is_sorted_by(|a, b| a >= b), "newest first: {dates:?}");
+    let once: std::collections::HashSet<&str> = shown.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!((shown.len(), once.len()), (90, 90));
+}
+
+/// A long conversation takes up whole pages and adds one row, so the rows
+/// on screen fall well behind the messages read for them.
+#[tokio::test]
+async fn a_folder_pages_on_past_a_long_conversation() {
+    let two = Two::new().await;
+    let now = now_millis();
+    for n in 0..95 {
+        let thread = if n < 60 { "long" } else { &format!("t{n}") };
+        let mail = meta(&format!("m{n}"), thread, now - n * 1000, &["SPAM"]);
+        two.h.fake.seed(mail);
+    }
+    two.quiet_mail("old", "old", now - DAY);
+    assert_eq!(two.read_on(Vec::new()).await.len(), 37);
+}
+
+/// An account that fails halfway leaves the rows it gave, so the other's
+/// next page starts where it should.
+#[tokio::test]
+async fn an_account_that_fails_halfway_costs_the_other_no_rows() {
+    let two = Two::new().await;
+    let now = now_millis();
+    for n in 0..60 {
+        let (id, date) = (format!("busy{n}"), now - n * 2000);
+        two.h.fake.seed(meta(&id, &id, date, &["SPAM"]));
+        two.quiet_mail(&format!("quiet{n}"), &format!("quiet{n}"), date - 1000);
+    }
+    let first = two.page(&[]).await;
+    assert!(first.more);
+    two.quiet
+        .fail_next(mailrs_gmail::GmailError::Network("Offline".into()));
+    let shown = two.read_on(first.rows).await;
+    let busy = shown.iter().filter(|r| r.id.starts_with("busy")).count();
+    assert_eq!(busy, 60);
 }

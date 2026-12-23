@@ -57,6 +57,7 @@ mod customize_mailboxes;
 #[cfg(test)]
 pub(crate) use customize_mailboxes::check_released;
 mod detached;
+mod editing;
 mod export;
 mod flags;
 mod followup;
@@ -177,6 +178,8 @@ pub struct MainWindow {
     /// back to the space it showed last.
     space_restored: Cell<bool>,
     startup_account_applied: Cell<bool>,
+    /// The drafts being opened or open in a composer.
+    editing: editing::Editing<crate::ui::composer::Composer>,
     sidebar: Rc<Sidebar>,
     list: Rc<ThreadList>,
     conversation: Rc<ConversationView>,
@@ -1186,6 +1189,7 @@ impl MainWindow {
                 calendar,
                 space_restored: Cell::new(false),
                 startup_account_applied: Cell::new(false),
+                editing: editing::Editing::default(),
                 sidebar,
                 list,
                 conversation,
@@ -1353,9 +1357,19 @@ impl MainWindow {
         let weak = Rc::downgrade(&window);
         glib::spawn_future_local(async move {
             while let Ok(request) = tool_calls.recv().await {
+                // Stop drops the receiver of every call still queued, and
+                // those calls must not run afterwards.
+                if request.reply.is_closed() {
+                    continue;
+                }
                 let Some(win) = weak.upgrade() else { break };
                 let outcome = win
-                    .run_tool(&request.name, request.input, request.picked_files)
+                    .run_tool(
+                        &request.name,
+                        request.input,
+                        request.picked_files,
+                        &request.reply,
+                    )
                     .await;
                 let _ = request.reply.send(outcome).await;
             }
@@ -1993,6 +2007,7 @@ impl MainWindow {
 
     /// Puts one account's inbox on screen and selects its sidebar row.
     pub fn show_inbox_of(self: &Rc<Self>, account_id: AccountId) {
+        self.show_mail();
         let inbox = Mailbox::Standard {
             account_id,
             which: crate::ui::Standard::Inbox,
@@ -3127,6 +3142,7 @@ impl MainWindow {
             account_id,
             target,
             delivered_to,
+            reply_to,
             text,
             html,
             thread,
@@ -3145,6 +3161,7 @@ impl MainWindow {
             &text,
             html.as_deref(),
             &thread,
+            &reply_to,
         );
         let task = if kind == ReplyKind::Forward {
             crate::settings::AccountUse::Forwards
@@ -3257,6 +3274,11 @@ impl MainWindow {
         let Some(sync) = self.core.account(account_id) else {
             return;
         };
+        let claim = match self.editing.ask(format!("{account_id}/{}", message.id)) {
+            editing::Ask::Free(claim) => claim,
+            editing::Ask::Open(composer) => return composer.window().present(),
+            editing::Ask::Loading => return,
+        };
         let this = Rc::clone(self);
         glib::spawn_future_local(async move {
             let (s, m) = (sync.clone(), message.id.clone());
@@ -3367,6 +3389,7 @@ impl MainWindow {
             let Some(composer) = app.open_composer(draft, Signature::AsWritten) else {
                 return;
             };
+            claim.keep(&composer);
             // Closed as it opened, it goes back to the server for its hour,
             // so it still goes with the laptop shut.
             if let Some(id) = reopened {
@@ -4342,6 +4365,10 @@ impl MainWindow {
     /// Opens a thread from outside the window, such as a notification, and
     /// answers it when `then` asks for that.
     pub fn reveal(self: &Rc<Self>, account_id: AccountId, thread_id: String, then: Reveal) {
+        self.show_mail();
+        // The click names a thread; the Startup account must not pull the
+        // window to another inbox after it.
+        self.startup_account_applied.set(true);
         self.list.filters.clear();
         // Selecting a row before the list's rows land finds nothing, so
         // the feed holds the thread until the first page is on screen.
@@ -4352,6 +4379,16 @@ impl MainWindow {
     /// list holds its row, and answers it when `then` asks for that.
     fn select_revealed(self: &Rc<Self>, account_id: AccountId, thread_id: String, then: Reveal) {
         self.list.select(account_id, &thread_id, None);
+        let listed = self
+            .list
+            .selected_rows()
+            .iter()
+            .any(|row| row.account_id == account_id && row.id == thread_id);
+        if !listed {
+            // The chosen category or a filter hides the mail the click is
+            // about, so no row holds it: open it without one.
+            self.open_invitation_mail(account_id, thread_id.clone());
+        }
         if then == Reveal::Reply {
             let this = Rc::clone(self);
             glib::spawn_future_local(async move {

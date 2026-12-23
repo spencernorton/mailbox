@@ -586,21 +586,81 @@ impl ListingRun {
             let spinner = waiting == Waiting::Spinner;
             return self.search_first_page(ticket, query.clone(), *account_id, spinner);
         }
-        if self.lists.is_remote(&mailbox, &self.pane.scope()) && waiting == Waiting::Spinner {
+        let (scope, view) = self.asks(&mailbox);
+        let remote = self.lists.is_remote(&mailbox, &scope);
+        if remote && waiting == Waiting::Spinner {
             self.pane.loading();
         }
-        let (scope, view) = self.asks(&mailbox);
+        let want = self.kept(waiting, remote);
         let this = Rc::clone(self);
         self.lists.spawn(Box::pin(async move {
             if !this.state.borrow_mut().screen.feed().current(ticket) {
                 return;
             }
-            let loaded = this
+            let mut loaded = this
                 .lists
-                .list(mailbox, scope, view, Loaded::nothing())
+                .list(
+                    mailbox.clone(),
+                    scope.clone(),
+                    view.clone(),
+                    Loaded::nothing(),
+                )
                 .await;
+            if let Ok(listing) = &mut loaded {
+                this.extend(ticket, (&mailbox, &scope, &view), listing, want)
+                    .await;
+            }
             this.land(ticket, loaded);
         }));
+    }
+
+    /// How many rows a listing under `waiting` brings back: as many as the
+    /// list holds when it keeps its rows, so mail arriving does not send a
+    /// reader scrolled down the list back to its first page.
+    ///
+    /// Known gap: a server list keeps 100 rows at most, the most a server
+    /// search brings back, since each row costs a Gmail call.
+    fn kept(&self, waiting: Waiting, remote: bool) -> usize {
+        match waiting {
+            Waiting::Spinner => 0,
+            Waiting::KeepRows => {
+                let held = self.pane.loaded().count;
+                if remote { held.min(100) } else { held }
+            }
+        }
+    }
+
+    /// Asks for the pages after `listing` until it holds `want` rows or
+    /// the mailbox has no more. A stale ticket or a failed page ends it
+    /// with the rows so far.
+    async fn extend(
+        &self,
+        ticket: Ticket,
+        (mailbox, scope, view): (&Mailbox, &Scope, &View),
+        listing: &mut Listing,
+        want: usize,
+    ) {
+        while listing.more && !listing.replace && listing.rows.len() < want {
+            let held = listing
+                .next
+                .clone()
+                .unwrap_or_else(|| Loaded::rows(&listing.rows));
+            let page = self
+                .lists
+                .list(mailbox.clone(), scope.clone(), view.clone(), held)
+                .await;
+            if !self.state.borrow_mut().screen.feed().current(ticket) {
+                return;
+            }
+            match page {
+                Ok(page) if !page.replace && !page.rows.is_empty() => {
+                    listing.rows.extend(page.rows);
+                    listing.more = page.more;
+                    listing.next = page.next;
+                }
+                _ => return,
+            }
+        }
     }
 
     /// Follows once per running account and mailbox. The follow can

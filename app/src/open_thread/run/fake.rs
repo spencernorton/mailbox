@@ -233,6 +233,7 @@ pub fn body(text: &str) -> MessageBody {
         text: Some(text.to_string()),
         provenance: mailrs_domain::Provenance {
             delivered_to: Some(vec![]),
+            reply_to: Some(vec![]),
             ..Default::default()
         },
         ..MessageBody::default()
@@ -245,6 +246,7 @@ pub fn html_body(html: &str) -> MessageBody {
         html: Some(html.to_string()),
         provenance: mailrs_domain::Provenance {
             delivered_to: Some(vec![]),
+            reply_to: Some(vec![]),
             ..Default::default()
         },
         ..MessageBody::default()

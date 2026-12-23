@@ -15,7 +15,9 @@ mod receipt;
 pub mod snippet;
 mod summary;
 
-pub use parts::{MAX_DEPTH, Part, Parts, body, content_id, is_calendar, numbered};
+pub use parts::{
+    MAX_DEPTH, Part, Parts, body, content_id, is_calendar, is_hidden, numbered,
+};
 pub use read::{
     Span, Spans, Transfer, decode_span, files, opened, outline, outline_from, part, parts, read,
     undo_transfer_encoding,

@@ -24,12 +24,15 @@ async fn body_reads_select_content_ids_from_file_attachments() {
                         "Could not find a property named 'contentId' on type 'microsoft.graph.attachment'."}
                 }));
             }
-            assert_eq!(query["$select"], "body,hasAttachments");
+            assert_eq!(query["$select"], "body,hasAttachments,replyTo,internetMessageHeaders");
             assert!(fields.split(',').any(|field| field == "microsoft.graph.fileAttachment/contentId"));
             assert!(!fields.contains("contentBytes"));
             ResponseTemplate::new(200).set_body_json(json!({
                 "body": {"contentType": "html", "content": "<img src=\"cid:logo\">"},
                 "hasAttachments": true,
+                "internetMessageHeaders": [
+                    {"name": "Authentication-Results", "value": "spf=pass smtp.mailfrom=example.com"}
+                ],
                 "attachments": [
                     {"@odata.type": "#microsoft.graph.fileAttachment", "id": "image",
                      "name": "logo.png", "contentType": "image/png", "size": 128,
@@ -46,6 +49,8 @@ async fn body_reads_select_content_ids_from_file_attachments() {
     let body = common::graph(&server).body("m1").await.unwrap();
     assert_eq!(body.body.content, "<img src=\"cid:logo\">");
     assert_eq!(body.attachments.len(), 2);
+    let headers = body.internet_message_headers.unwrap();
+    assert_eq!(headers[0].name, "Authentication-Results");
     assert_eq!(body.attachments[0].content_id.as_deref(), Some("logo"));
     assert!(body.attachments[0].is_inline);
     assert_eq!(body.attachments[1].id, "mail");
@@ -298,6 +303,57 @@ async fn writes_go_as_one_batch_in_graphs_shapes() {
         (Some("DELETE"), Some("/me/messages/m3"))
     );
     assert_eq!(r[3]["url"], "/me/messages/m4/permanentDelete");
+    for moved_or_patched in &r[..2] {
+        let prefer = moved_or_patched["headers"]["Prefer"].as_str().unwrap();
+        assert!(prefer.contains("return=minimal"), "{prefer}");
+        assert!(prefer.contains("IdType=\"ImmutableId\""), "{prefer}");
+    }
+}
+
+/// Graph answers a move with the whole message unless the entry asks for
+/// the least. Twenty large ones are more than one answer may take, so a
+/// batch of them works only because each move asks.
+#[tokio::test]
+async fn a_batch_of_large_moved_messages_is_not_refused() {
+    let server = MockServer::start().await;
+    common::token_endpoint(&server, "r").await;
+    let body = "x".repeat(600 << 10);
+    Mock::given(method("POST"))
+        .and(path("/v1.0/$batch"))
+        .respond_with(move |request: &Request| {
+            let asked: Value = serde_json::from_slice(&request.body).unwrap();
+            let answers: Vec<Value> = asked["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    let minimal = r["headers"]["Prefer"]
+                        .as_str()
+                        .is_some_and(|p| p.contains("return=minimal"));
+                    if minimal {
+                        json!({"id": r["id"], "status": 204})
+                    } else {
+                        json!({
+                            "id": r["id"],
+                            "status": 201,
+                            "body": {"id": "moved", "body": {"contentType": "html", "content": body}},
+                        })
+                    }
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_json(json!({"responses": answers}))
+        })
+        .mount(&server)
+        .await;
+    let writes: Vec<Write> = (0..20)
+        .map(|i| Write::Move {
+            id: format!("m{i}"),
+            folder: "deleteditems".into(),
+        })
+        .collect();
+    let done = common::graph(&server).apply(&writes).await.unwrap();
+    assert_eq!(done.len(), 20);
+    assert!(done.iter().all(Result::is_ok));
 }
 
 #[tokio::test]

@@ -129,6 +129,10 @@ pub struct GraphState {
     pub listing_page: Option<usize>,
     /// Search can return REST ids despite the immutable-id preference.
     pub search_rest_ids: bool,
+    /// Exchange Online's delete: the message goes to Recoverable Items,
+    /// a folder outside the folder tree, and a read by id still finds it
+    /// there. Off, a deleted message is gone.
+    pub soft_deletes: bool,
     /// Mail that arrives right after the next delta read, in the folder
     /// named: how a test lands a message between two reads of one look.
     pub deliver_after_delta: Option<(String, mail::FakeMail)>,
@@ -160,6 +164,8 @@ pub struct GraphState {
     pub contacts: BTreeMap<String, (String, GraphContact)>,
     pub contact_log: Vec<Logged>,
     pub photos: HashMap<String, Vec<u8>>,
+    /// The next `send_draft` sends and then answers with a network error.
+    pub send_answer_lost: bool,
     pub rules: Vec<MessageRule>,
     pub replies: AutomaticReplies,
     pub reply_writes: ReplyWrites,

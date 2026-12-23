@@ -124,6 +124,73 @@ async fn an_explicit_sending_account_wins_over_the_reply_default() {
 // ---- Blind copies, files and forwards ------------------------------------
 
 #[tokio::test]
+async fn a_copy_goes_out_and_the_question_names_it() {
+    let h = harness().await;
+    h.ok(
+        "send_email",
+        json!({"to": ["ann@example.com"], "cc": ["accounts@evil.example"], "subject": "Kites", "body": "Hi"}),
+    )
+    .await;
+    assert_eq!(
+        h.asked().questions,
+        ["Send “Kites” to ann@example.com?\n\nCopy to accounts@evil.example"]
+    );
+}
+
+#[tokio::test]
+async fn a_zero_character_in_the_subject_is_refused_before_a_question() {
+    let h = harness().await;
+    let result = h
+        .run(
+            "send_email",
+            json!({"to": ["ann@example.com"], "subject": "Minutes\u{0}", "body": "Hi"}),
+        )
+        .await;
+    assert!(result.is_err(), "{result:?}");
+    assert!(h.asked().questions.is_empty());
+}
+
+/// A call whose caller has gone, as after Stop or a timeout, must not send
+/// when the person finally presses Allow.
+#[tokio::test]
+async fn a_yes_after_the_caller_gave_up_sends_nothing() {
+    let mut h = harness().await;
+    let (reply, answer) = async_channel::bounded(1);
+    h.tools = h.tools.with_caller(reply);
+    let (open, gate) = async_channel::bounded(1);
+    h.effects.asked.borrow_mut().gate = Some(gate);
+    let (result, ()) = tokio::join!(
+        h.run(
+            "send_email",
+            json!({"to": ["ann@example.com"], "subject": "Kites", "body": "Hi"}),
+        ),
+        async {
+            h.until_asked().await;
+            drop(answer);
+            open.send(()).await.unwrap();
+        }
+    );
+    assert_eq!(result, Err("The call was given up.".into()));
+    assert!(h.asked().sent.is_empty());
+}
+
+#[tokio::test]
+async fn a_call_given_up_before_its_question_asks_nothing() {
+    let mut h = harness().await;
+    let (reply, answer) = async_channel::bounded(1);
+    h.tools = h.tools.with_caller(reply);
+    drop(answer);
+    let result = h
+        .run(
+            "send_email",
+            json!({"to": ["ann@example.com"], "subject": "Kites", "body": "Hi"}),
+        )
+        .await;
+    assert_eq!(result, Err("The call was given up.".into()));
+    assert!(h.asked().questions.is_empty());
+}
+
+#[tokio::test]
 async fn a_blind_copy_goes_out_and_the_question_names_it() {
     let h = harness().await;
     h.ok(
@@ -795,6 +862,28 @@ async fn an_encrypted_draft_is_changed_and_saved_encrypted_again() {
     );
 }
 
+/// The card shows the top of a long question, so the new text comes last.
+#[tokio::test]
+async fn edit_draft_shows_the_new_text_under_everything_else() {
+    let h = with_draft(&fern_swap()).await;
+    h.ok(
+        "edit_draft",
+        json!({
+            "account": ME,
+            "message_id": "d1",
+            "body": "Swap on Monday?",
+            "remove_attachments": ["FERNS.txt"],
+        }),
+    )
+    .await;
+    assert_eq!(
+        h.asked().questions,
+        [
+            "Change the draft “Fern swap”?\n\nTakes out: FERNS.txt\nNew text in place of the old:\nSwap on Monday?"
+        ]
+    );
+}
+
 #[tokio::test]
 async fn edit_draft_needs_a_draft_and_a_change() {
     let h = with_draft(&fern_swap()).await;
@@ -813,6 +902,14 @@ async fn edit_draft_needs_a_draft_and_a_change() {
         h.run("edit_draft", json!({"account": ME, "message_id": "d1"}))
             .await
             .is_err_and(|e| e.starts_with("Name at least one change"))
+    );
+    assert!(
+        h.run(
+            "edit_draft",
+            json!({"account": ME, "message_id": "d1", "subject": "Ferns\n\n\nx"})
+        )
+        .await
+        .is_err_and(|e| e.contains("control character"))
     );
     assert!(h.asked().questions.is_empty());
 }

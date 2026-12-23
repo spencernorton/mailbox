@@ -244,10 +244,16 @@ fn protected_line(draft: &Draft) -> Option<String> {
 }
 
 /// The lines under a question about a message that say what else it
-/// carries: who gets a blind copy, what it forwards, its files, the files
-/// it reads from this computer, and how it is protected.
-fn extras(draft: &Draft, local: &[LocalFile]) -> Vec<String> {
+/// carries: who gets a copy or a blind copy, what it forwards, its files,
+/// the files it reads from this computer, and how it is protected.
+pub(super) fn extras(draft: &Draft, local: &[LocalFile]) -> Vec<String> {
     let mut lines = Vec::new();
+    if !draft.cc.is_empty() {
+        lines.push(fill(
+            &gettext("Copy to {recipients}"),
+            &[("recipients", &compose::format_recipients(&draft.cc))],
+        ));
+    }
     if !draft.bcc.is_empty() {
         lines.push(fill(
             &gettext("Blind copy to {recipients}"),
@@ -288,7 +294,7 @@ fn from_this_computer(local: &[LocalFile]) -> String {
 }
 
 /// A question with its lines under it.
-fn with_lines(question: String, lines: &[String]) -> String {
+pub(super) fn with_lines(question: String, lines: &[String]) -> String {
     match lines.is_empty() {
         true => question,
         false => format!("{question}\n\n{}", lines.join("\n")),
@@ -447,6 +453,12 @@ impl<A: Accounts> Tools<A> {
         draft.cc = addresses(input, "cc").unwrap_or_default();
         draft.bcc = addresses(input, "bcc").unwrap_or_default();
         draft.subject = text(input, "subject").unwrap_or_default();
+        let named = [&draft.to, &draft.cc, &draft.bcc].into_iter().flatten();
+        on_one_line(
+            named
+                .flat_map(|a| [a.email.as_str(), a.name.as_deref().unwrap_or_default()])
+                .chain([draft.subject.as_str()]),
+        )?;
         draft.markdown = input
             .get("body")
             .and_then(Value::as_str)
@@ -552,6 +564,7 @@ impl<A: Accounts> Tools<A> {
             &original,
             &text,
             html.as_deref(),
+            &[],
             &[],
         );
         if draft.subject.is_empty() {
@@ -810,6 +823,13 @@ impl<A: Accounts> Tools<A> {
             sign: flag(input, "sign"),
             encrypt: flag(input, "encrypt"),
         };
+        let named = [&edits.to, &edits.cc, &edits.bcc].into_iter().flatten();
+        on_one_line(
+            named
+                .flatten()
+                .flat_map(|a| [a.email.as_str(), a.name.as_deref().unwrap_or_default()])
+                .chain(edits.subject.as_deref()),
+        )?;
         let lines = edit_lines(&edits);
         if lines.is_empty() {
             return Err("Name at least one change: to, cc, bcc, subject, body, attachments, remove_attachments, sign or encrypt.".into());
@@ -966,7 +986,8 @@ impl<A: Accounts> Tools<A> {
 }
 
 /// What `edit_draft`'s question says under its first line: one line per
-/// change.
+/// change, and the new text last, since the card shows the top of a long
+/// question.
 fn edit_lines(edits: &Edits) -> Vec<String> {
     let mut lines = Vec::new();
     let named = |said: &str, list: &[Address]| {
@@ -990,9 +1011,6 @@ fn edit_lines(edits: &Edits) -> Vec<String> {
             &gettext("Subject: {subject}"),
             &[("subject", &subject_of(subject))],
         ));
-    }
-    if edits.body.is_some() {
-        lines.push(gettext("New text in place of the old"));
     }
     if !edits.remove.is_empty() {
         lines.push(fill(
@@ -1019,6 +1037,12 @@ fn edit_lines(edits: &Edits) -> Vec<String> {
         Some(true) => lines.push(gettext("Goes out signed")),
         Some(false) => lines.push(gettext("Goes out unsigned")),
         None => {}
+    }
+    if let Some(body) = &edits.body {
+        lines.push(fill(
+            &gettext("New text in place of the old:\n{body}"),
+            &[("body", body)],
+        ));
     }
     lines
 }

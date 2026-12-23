@@ -17,8 +17,9 @@ pub fn provenance(header: impl Fn(&str) -> Option<String>) -> Provenance {
     let authentication = header("Authentication-Results").unwrap_or_default();
     Provenance {
         delivered_to: None,
+        reply_to: None,
         mailed_by: mailed_by(header("Return-Path").as_deref(), &authentication),
-        signed_by: signed_by(header("DKIM-Signature").as_deref(), &authentication),
+        signed_by: signed_by(&authentication),
         encrypted: encrypted(header("Received").as_deref()),
     }
 }
@@ -36,19 +37,25 @@ fn mailed_by(return_path: Option<&str>, authentication: &str) -> Option<String> 
     value_after(authentication, "smtp.mailfrom=").and_then(|from| domain_of(&from))
 }
 
-/// The domain whose key signed the message: the `d=` of its DKIM
-/// signature, or the one the recipient's server says passed.
-fn signed_by(dkim: Option<&str>, authentication: &str) -> Option<String> {
-    // `dkim=pass header.d=example.com` is the checked answer, so it wins
-    // over a signature header that may not have verified.
-    if let Some(domain) = value_after(authentication, "header.d=") {
-        return Some(domain.to_ascii_lowercase());
-    }
-    let tags = dkim?;
-    tags.split(';')
-        .map(str::trim)
-        .find_map(|tag| tag.strip_prefix("d="))
-        .map(|domain| domain.trim().to_ascii_lowercase())
+/// The domain whose key signed the message, as the recipient's server
+/// says it checked: the first `dkim=pass` clause, by its `header.d`, or
+/// the part after the `@` of its `header.i`, which is all Gmail writes.
+/// The signature header is the sender's own claim, so with no verdict
+/// there is no signer.
+fn signed_by(authentication: &str) -> Option<String> {
+    let domain = authentication
+        .split(';')
+        .map(str::trim_start)
+        .filter(|clause| clause.starts_with("dkim=pass"))
+        .find_map(|clause| {
+            value_after(clause, "header.d=").or_else(|| {
+                let signer = value_after(clause, "header.i=")?;
+                signer
+                    .rsplit_once('@')
+                    .map(|(_, domain)| domain.to_string())
+            })
+        })?;
+    Some(domain.trim_end_matches('.').to_ascii_lowercase())
 }
 
 /// Whether the last hop used TLS. `Received` records how the server took
@@ -117,19 +124,27 @@ mod tests {
     }
 
     #[test]
-    fn the_checked_dkim_domain_beats_the_signature_header() {
-        let header = "v=1; a=rsa-sha256; c=relaxed/relaxed; d=forged.example; s=k1";
-        // The signature claims one domain; the server says another passed.
+    fn only_a_checked_dkim_pass_names_the_signer() {
+        // The signature header says paypal.com; nobody checked it.
+        assert_eq!(signed_by(""), None);
+        for failed in [
+            "mx.google.com; dkim=fail header.i=@paypal.com",
+            "mx.google.com; dkim=fail header.d=paypal.com",
+        ] {
+            assert_eq!(signed_by(failed), None, "{failed}");
+        }
         assert_eq!(
-            signed_by(
-                Some(header),
-                "mx.google.com; dkim=pass header.d=real.example"
-            ),
+            signed_by("mx.google.com; dkim=pass header.d=real.example"),
             Some("real.example".into())
         );
-        // With nothing checked, the signature is all there is.
-        assert_eq!(signed_by(Some(header), ""), Some("forged.example".into()));
-        assert_eq!(signed_by(None, ""), None);
+    }
+
+    #[test]
+    fn a_forged_signature_header_with_no_verdict_shows_no_signer() {
+        let p = provenance(|name| {
+            (name == "DKIM-Signature").then(|| "v=1; d=paypal.com; s=k1".to_string())
+        });
+        assert_eq!(p.signed_by, None);
     }
 
     #[test]

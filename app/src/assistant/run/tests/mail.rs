@@ -43,6 +43,7 @@ async fn an_assistant_reply_uses_the_recipient_suffix_and_excludes_our_addresses
                     &MessageBody {
                         provenance: mailrs_domain::Provenance {
                             delivered_to: Some(vec![alias.into()]),
+                            reply_to: Some(vec![]),
                             ..Default::default()
                         },
                         ..Default::default()
@@ -165,7 +166,7 @@ async fn delete_forever_asks_then_erases() {
     assert_eq!(done["deleted"], 1);
     assert_eq!(
         h.asked().questions,
-        ["Delete 1 conversation forever? Gmail cannot bring it back."]
+        ["Delete 1 conversation forever? Gmail cannot bring it back.\n“Half price kites”"]
     );
     assert!(
         h.gmail
@@ -638,6 +639,28 @@ async fn send_later_keeps_a_saved_drafts_blind_copy_and_files() {
     assert_eq!(draft.bcc, written.bcc);
     assert_eq!(draft.in_reply_to, written.in_reply_to);
     assert_eq!(draft.attachments, written.attachments);
+    let question = &asked.questions[0];
+    assert!(
+        question.contains("Blind copy to bo@example.com"),
+        "{question}"
+    );
+    assert!(question.contains("Attached: ferns.txt"), "{question}");
+}
+
+#[tokio::test]
+async fn the_question_before_send_later_names_every_recipient() {
+    let h = harness().await;
+    h.ok(
+        "send_later",
+        json!({"to": ["ann@example.com"], "cc": ["cy@example.com"], "bcc": ["di@example.com"],
+               "subject": "Kites", "body": "Hi", "at": later()}),
+    )
+    .await;
+    let question = &h.asked().questions[0];
+    assert!(
+        question.ends_with("Copy to cy@example.com\nBlind copy to di@example.com"),
+        "{question}"
+    );
 }
 
 #[tokio::test]
@@ -812,6 +835,22 @@ async fn a_pdf_reads_through_pdftotext_when_there_is_one() {
         Ok(None) => {}
         Err(err) => panic!("pdftotext failed: {err}"),
     }
+}
+
+/// `yes` stands in for a `pdftotext` that never stops writing.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_text_of_a_pdf_is_cut_where_the_limit_says() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("pdftotext");
+    std::fs::write(&program, "#!/bin/sh\nexec yes text\n").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let text = super::super::mail::run_pdftotext(&program, Vec::new(), 10_000)
+        .await
+        .unwrap()
+        .expect("yes runs");
+    assert_eq!(text.len(), 10_000);
 }
 
 #[tokio::test]

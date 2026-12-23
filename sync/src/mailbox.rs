@@ -712,21 +712,25 @@ impl RemoteListing {
             && self.at.elapsed() < REMOTE_FRESH
     }
 
-    /// Whether every account has metadata for `wanted` distinct messages, or
-    /// has no more ids to fetch.
+    /// Whether no account has more to give toward `wanted` messages each.
     fn complete(&self, wanted: usize) -> bool {
-        !self.pages.is_empty()
-            && self
-                .pages
-                .iter()
-                .all(|p| p.done() || p.metas.len() >= wanted)
+        !self.pages.is_empty() && self.pages.iter().all(|p| p.complete(wanted))
     }
 }
 
 impl RemotePage {
-    /// Whether Gmail has no more ids to fetch metadata for.
-    fn done(&self) -> bool {
-        self.listed && self.fetched >= self.ids.len()
+    /// Whether the account has metadata for `wanted` distinct messages, or
+    /// has no more ids to fetch.
+    fn complete(&self, wanted: usize) -> bool {
+        self.metas.len() >= wanted || self.listed && self.fetched >= self.ids.len()
+    }
+
+    /// The page of an account that gives nothing more to this listing. What
+    /// it gave stays, since the next page starts by count.
+    fn ended(mut self) -> RemotePage {
+        self.listed = true;
+        self.ids.truncate(self.fetched);
+        self
     }
 }
 
@@ -2050,24 +2054,19 @@ impl<A: Accounts> Mailboxes<A> {
 
         // Grouping messages into conversations can leave a page with fewer
         // rows than it fetched messages, so keep asking until the page the
-        // reader wants has rows in it or Gmail has no more ids.
-        let mut wanted = if rank_for.is_some() {
-            limit
-        } else {
-            (from + REMOTE_PAGE).min(limit)
-        };
+        // reader wants is full or Gmail has no more ids. Scrolling asks for
+        // the next page, which a page too short to scroll never does.
+        let page = (from + REMOTE_PAGE).min(limit);
+        let mut wanted = if rank_for.is_some() { limit } else { page };
         let mut rows = Self::rows(&listing, view, limit, rank_for, evidence);
-        while (rows.len() <= from || rank_for.is_some())
-            && !listing.complete(wanted)
+        while (rows.len() < page || rank_for.is_some())
+            && !listing.complete(limit)
             && !stop.stopped()
         {
             self.fetch_page(&mut listing, &targets, limit, wanted, stop)
                 .await;
             rows = Self::rows(&listing, view, limit, rank_for, evidence);
             wanted = (wanted + REMOTE_PAGE).min(limit);
-            if wanted >= limit && listing.complete(wanted) {
-                break;
-            }
         }
 
         let more = rows.len() < limit && !listing.complete(limit);
@@ -2103,15 +2102,17 @@ impl<A: Accounts> Mailboxes<A> {
                 let sync = self.accounts.account(account.id);
                 async move {
                     let Some(sync) = sync else {
-                        page.listed = true;
-                        return Ok((page, false));
+                        return Ok((page.ended(), false));
                     };
                     let mut store_only = false;
                     if stop.stopped() {
                         return Ok((page, store_only));
                     }
                     if !page.listed {
-                        let found = sync.search_listing(query, limit).await?;
+                        let found = match sync.search_listing(query, limit).await {
+                            Ok(found) => found,
+                            Err(err) => return Err((page, err)),
+                        };
                         page.ids = found.refs;
                         store_only = found.store_only;
                         page.listed = true;
@@ -2119,7 +2120,10 @@ impl<A: Accounts> Mailboxes<A> {
                     let take = (page.fetched + wanted.saturating_sub(page.metas.len()))
                         .min(page.ids.len());
                     if take > page.fetched && !stop.stopped() {
-                        let next = sync.metadata_of(&page.ids[page.fetched..take]).await?;
+                        let next = match sync.metadata_of(&page.ids[page.fetched..take]).await {
+                            Ok(next) => next,
+                            Err(err) => return Err((page, err)),
+                        };
                         // An alias on this page can resolve to a message an earlier
                         // page already holds. Keep row offsets based on unique mail.
                         let mut held: HashSet<String> =
@@ -2131,7 +2135,7 @@ impl<A: Accounts> Mailboxes<A> {
                     Ok((page, store_only))
                 }
             });
-        let results: Vec<Result<(RemotePage, bool), SyncError>> =
+        let results: Vec<Result<(RemotePage, bool), (RemotePage, SyncError)>> =
             futures::future::join_all(loads).await;
         for (account, result) in targets.iter().zip(results) {
             match result {
@@ -2149,12 +2153,9 @@ impl<A: Accounts> Mailboxes<A> {
                 // The account is done for this listing: a page left
                 // unlisted would be asked again at once, and an account
                 // whose search keeps failing would keep the loop going.
-                Err(err) => {
+                Err((page, err)) => {
                     listing.notices.push(load_notice(&account.email, &err));
-                    listing.pages.push(RemotePage {
-                        listed: true,
-                        ..RemotePage::default()
-                    });
+                    listing.pages.push(page.ended());
                 }
             }
         }
@@ -2176,6 +2177,13 @@ impl<A: Accounts> Mailboxes<A> {
             .collect();
         let mut rows = search::ranked_rows(hits, view.threading, rank_for, evidence);
         if rank_for.is_none() {
+            // Older rows wait until the mail still to come from another
+            // account cannot sort above them: a later page starts by count.
+            let oldest = |page: &RemotePage| page.metas.iter().map(|m| m.date).min();
+            let going_on = listing.pages.iter().filter(|p| !p.complete(limit));
+            if let Some(end) = going_on.filter_map(oldest).max() {
+                rows.retain(|row| row.last_message_at >= end);
+            }
             rows.truncate(limit);
         }
         rows
@@ -2805,6 +2813,44 @@ mod tests {
         let labels: Vec<String> = labels.iter().map(|l| l.to_string()).collect();
         mailrs_gmail::labels::set_label_ids(&mut meta, &labels);
         meta
+    }
+
+    /// A search can find more ids than the listing takes. The account is
+    /// asked for nothing more by then, so it holds back no other's rows.
+    #[test]
+    fn an_account_read_to_the_limit_holds_back_no_rows() {
+        let page = |name: &str, found: usize, newest: i64, read: i64| super::RemotePage {
+            listed: true,
+            ids: (0..found)
+                .map(|n| crate::RemoteRef {
+                    id: format!("{name}{n}"),
+                    thread_id: format!("{name}{n}"),
+                })
+                .collect(),
+            fetched: read as usize,
+            metas: (0..read)
+                .map(|n| {
+                    let thread = format!("{name}{}", n / 10);
+                    hit(&format!("{name}{n}"), &thread, newest - n, "", &[])
+                })
+                .collect(),
+        };
+        let listing = super::RemoteListing {
+            queries: vec![],
+            accounts: vec![1, 2],
+            changes: vec![],
+            at: std::time::Instant::now(),
+            pages: vec![page("typed", 100, 1000, 50), page("older", 20, 100, 20)],
+            notices: vec![],
+        };
+        let view = super::View {
+            threading: true,
+            ..super::View::default()
+        };
+        let rows = super::Mailboxes::<crate::SyncEngine>::rows(&listing, &view, 50, None, None);
+        assert_eq!(rows.len(), 7);
+        // Nor does one that stopped partway keep the others waiting.
+        assert!(page("stopped", 60, 100, 25).ended().complete(50));
     }
 
     #[test]
