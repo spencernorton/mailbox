@@ -8,6 +8,7 @@ Penguin Mail it carries on from. GitHub shows the same text on the
 
 ### Fixed
 
+- Mailbox no longer reads its whole search index again at every check for mail. An idle Mailbox with a few accounts read more than a megabyte every second, for as long as it was open; it now looks again when mail arrives or changes.
 - Preparing a long message for search by meaning no longer leaves Mailbox holding more than a gigabyte of memory until it is closed. It now keeps less than a quarter of that, and search finds the same mail as before.
 
 ## 1.1.1 — 2026-12-17
