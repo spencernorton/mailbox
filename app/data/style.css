@@ -1189,6 +1189,11 @@ button.event-block.unanswered:hover,
 .event-block.declined .title { text-decoration: line-through; }
 .event-block:focus-visible { outline: 2px solid var(--accent-color); outline-offset: 1px; }
 .all-day-strip button.event-block { border-radius: 6px; }
+/* The 24 px card's content needs 19 px, which 3 px of padding each side
+   leaves 1 px short; 2 px of padding and 1 px more bar margin keep the
+   same look. */
+.all-day-strip button.event-block { padding-top: 2px; padding-bottom: 2px; }
+.all-day-strip button.event-block .bar { margin: 1px 0; }
 /* Availability lives in the edge. The card keeps its calendar or category tint. */
 .event-block:not(.unanswered).calendar-free .bar {
   background-color: var(--view-bg-color);

@@ -2192,12 +2192,22 @@ fn built_raw(state: &FakeState, id: &str) -> Result<Vec<u8>, GmailError> {
     for address in provenance.delivery_addresses() {
         message = message.header("Delivered-To", Raw::new(address.as_str()));
     }
+    if let Some(list) = provenance.reply_to.as_ref().filter(|l| !l.is_empty()) {
+        let list: Vec<String> = list
+            .iter()
+            .map(|a| match &a.name {
+                Some(name) => format!("\"{name}\" <{}>", a.email),
+                None => a.email.clone(),
+            })
+            .collect();
+        message = message.header("Reply-To", Raw::new(list.join(", ")));
+    }
     if let Some(domain) = &provenance.mailed_by {
         message = message.header("Return-Path", Raw::new(format!("<bounces@{domain}>")));
     }
     if let Some(domain) = &provenance.signed_by {
-        let signature = format!("v=1; a=rsa-sha256; d={domain}; s=fake");
-        message = message.header("DKIM-Signature", Raw::new(signature));
+        let checked = format!("mx.example; dkim=pass header.d={domain}");
+        message = message.header("Authentication-Results", Raw::new(checked));
     }
     if let Some(encrypted) = provenance.encrypted {
         let with = if encrypted { "ESMTPS" } else { "SMTP" };

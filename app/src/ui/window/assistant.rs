@@ -34,9 +34,11 @@ impl MainWindow {
         name: &str,
         input: Value,
         picked_files: std::sync::Arc<[PathBuf]>,
+        reply: &async_channel::Sender<ToolOutcome>,
     ) -> ToolOutcome {
         self.tools()
             .with_picked_files(picked_files)
+            .with_caller(reply.clone())
             .run(name, input)
             .await
     }
@@ -207,6 +209,7 @@ impl Effects for Ports {
     }
 
     fn show_thread(&self, summary: ThreadSummary) {
+        self.0.show_mail();
         self.0.open_thread(summary);
     }
 

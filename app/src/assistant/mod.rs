@@ -197,6 +197,22 @@ pub fn assistant_toggle(ai: &AiSettings, panel_open: bool) -> AssistantToggle {
     }
 }
 
+/// `text` with every character a label would hide or misread swapped for a
+/// visible `⟨U+XXXX⟩` mark: control characters (GTK stops reading at a zero
+/// byte) and the invisible and direction-changing ones. Line breaks and tabs
+/// stay. Every approval question goes through this before it is shown.
+pub fn show_marks(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        if mailrs_mime::is_hidden(c) && !matches!(c, '\n' | '\r' | '\t') {
+            shown.push_str(&format!("⟨U+{:04X}⟩", c as u32));
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
 /// The `claude` command, from `PATH` or its usual install places.
 pub fn find_claude() -> Option<PathBuf> {
     let on_path = std::env::var_os("PATH").and_then(|paths| {
@@ -304,6 +320,13 @@ pub fn analysis_context(
 mod tests {
     use super::*;
     use crate::settings::Use;
+
+    #[test]
+    fn a_question_shows_control_and_hidden_characters_as_marks() {
+        assert_eq!(show_marks("Minutes\u{0}x"), "Minutes⟨U+0000⟩x");
+        assert_eq!(show_marks("a\u{202E}b\u{200B}"), "a⟨U+202E⟩b⟨U+200B⟩");
+        assert_eq!(show_marks("one\n\ttwo é"), "one\n\ttwo é");
+    }
 
     #[test]
     fn analysis_reads_only_displayed_messages_and_requires_their_bodies() {

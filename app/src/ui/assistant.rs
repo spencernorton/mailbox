@@ -720,17 +720,24 @@ impl AssistantPane {
             .spacing(10)
             .css_classes(["card", "assistant-confirm"])
             .build();
+        let words = gtk::Label::builder()
+            .label(crate::assistant::show_marks(question))
+            .wrap(true)
+            // A web address or a command line has no spaces to break
+            // at, and the person has to read all of it.
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .xalign(0.0)
+            .margin_top(12)
+            .margin_start(12)
+            .margin_end(12)
+            .build();
+        // A long question scrolls inside the card instead of cutting its end.
         card.append(
-            &gtk::Label::builder()
-                .label(question)
-                .wrap(true)
-                // A web address or a command line has no spaces to break
-                // at, and the person has to read all of it.
-                .wrap_mode(gtk::pango::WrapMode::WordChar)
-                .xalign(0.0)
-                .margin_top(12)
-                .margin_start(12)
-                .margin_end(12)
+            &gtk::ScrolledWindow::builder()
+                .child(&words)
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .propagate_natural_height(true)
+                .max_content_height(280)
                 .build(),
         );
         let buttons = gtk::Box::builder()

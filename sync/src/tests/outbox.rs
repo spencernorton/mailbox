@@ -58,6 +58,31 @@ async fn a_saved_draft_shows_its_own_words_in_the_fake() {
     assert_eq!(snippet, "Here are the maps.");
 }
 
+/// Autosave gives a Gmail draft a new message each time. The old message
+/// leaves the store with the save, not at the next history pass.
+#[tokio::test]
+async fn saving_a_gmail_draft_again_takes_its_old_message_out_of_the_store() {
+    let h = harness().await;
+    let first = h
+        .sync
+        .save_draft(b"draft one".to_vec(), None, None)
+        .await
+        .unwrap();
+    store_draft_message(&h, &first.message_id).await;
+    let second = h
+        .sync
+        .save_draft(b"draft two".to_vec(), None, Some(first.draft_id.clone()))
+        .await
+        .unwrap();
+    assert_ne!(first.message_id, second.message_id);
+    let (account_id, wanted) = (h.account_id, vec![first.message_id.clone()]);
+    let left =
+        h.db.read(move |c| messages::existing_ids(c, account_id, &wanted))
+            .await
+            .unwrap();
+    assert!(left.is_empty(), "the replaced message stays: {left:?}");
+}
+
 #[tokio::test]
 async fn sending_a_saved_draft_deletes_the_draft() {
     let h = harness().await;
@@ -410,10 +435,16 @@ async fn a_scheduled_draft_sends_once() {
         .save_draft(b"later".to_vec(), None, None)
         .await
         .unwrap();
-    assert!(h.sync.send_draft(&saved.draft_id).await.unwrap().is_some());
+    assert!(matches!(
+        h.sync.send_draft(&saved.draft_id).await.unwrap(),
+        crate::DraftSent::Sent(_)
+    ));
     assert_eq!(h.fake.with(|s| s.sent.clone()), [(b"later".to_vec(), None)]);
     assert!(h.fake.with(|s| s.drafts.is_empty()));
-    assert_eq!(h.sync.send_draft(&saved.draft_id).await.unwrap(), None);
+    assert_eq!(
+        h.sync.send_draft(&saved.draft_id).await.unwrap(),
+        crate::DraftSent::Gone
+    );
 }
 
 #[tokio::test]
@@ -1033,6 +1064,141 @@ async fn a_message_sent_by_hand_while_the_pass_sends_it_goes_out_once() {
     assert!(h.db.read(outbox::list).await.unwrap().is_empty());
 }
 
+/// Delete, or Edit, pressed while a try runs. The try holds the claim, so
+/// the delete is refused: a failed try used to write the row back after it.
+#[tokio::test]
+async fn deleting_a_message_while_a_try_runs_is_refused_and_the_row_stays_single() {
+    let h = harness().await;
+    let mut waiting = message(h.account_id, "Report");
+    waiting.problem = Some("Network error".into());
+    waiting.attempts = 1;
+    let id = h.db.write(move |c| outbox::put(c, &waiting)).await.unwrap();
+    let outbox = queue(&h);
+    h.fake.fail_next(GmailError::Network("offline".into()));
+    let mut held = h.fake.hold("users.messages.send");
+
+    let trying = outbox.send_due(now_millis());
+    let deleting = async {
+        held.entered().await;
+        let dropped = outbox.drop_one(id).await;
+        held.release();
+        dropped
+    };
+    let (drained, dropped) = tokio::join!(trying, deleting);
+
+    drained.unwrap();
+    let refused = dropped.expect_err("a message being sent cannot be deleted");
+    assert_eq!(
+        refused.to_string(),
+        "refused: It is being sent right now, so it could not be deleted."
+    );
+    let rows = h.db.read(outbox::list).await.unwrap();
+    assert_eq!(rows.len(), 1, "one row, not two: {rows:?}");
+    assert_eq!(rows[0].id, id);
+}
+
+/// Gmail deletes a draft it sends, so a draft missing on a later try is a
+/// draft that went out. On the first try nothing went from here, and a
+/// missing draft is one someone deleted.
+#[tokio::test]
+async fn a_missing_gmail_draft_is_sent_on_a_later_try_and_gone_on_the_first() {
+    let h = harness().await;
+    let outbox = queue(&h);
+    let mut later = message(h.account_id, "Monday");
+    later.send_at = now_millis() + 60_000;
+    let at = later.send_at;
+    outbox.schedule(later).await.unwrap();
+    h.fake.with(|s| s.drafts.clear());
+
+    let drained = outbox.send_due(at + 1).await.unwrap();
+    assert!(drained.sent.is_empty(), "{drained:?}");
+    let row = h.db.read(outbox::stuck).await.unwrap().remove(0);
+    assert!(
+        row.problem
+            .as_deref()
+            .is_some_and(|p| p.contains("no longer in Drafts"))
+    );
+
+    // The same row on a retry: the first try may have gone out.
+    let id = row.id;
+    h.db.write(move |c| {
+        let mut row = outbox::find(c, id)?.unwrap();
+        (row.problem, row.attempts, row.send_at) = (None, 1, at);
+        outbox::update(c, &row).map(drop)
+    })
+    .await
+    .unwrap();
+    let drained = outbox.send_due(at + 1).await.unwrap();
+    assert_eq!(drained.sent.len(), 1, "{drained:?}");
+    assert!(h.db.read(outbox::list).await.unwrap().is_empty());
+}
+
+/// Two hours of sleep: the claim on the row reads as lapsed.
+async fn lapse_claim(h: &Harness, id: i64) {
+    h.db.write(move |c| {
+        c.execute(
+            "UPDATE outbox_claims SET claimed_at = 1 WHERE id = ?1",
+            [id],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+/// A laptop that slept past the claim's two minutes renewed nothing, but the
+/// try is still running in this process: no pass claims it again.
+#[tokio::test]
+async fn a_try_running_here_is_never_claimed_again_after_the_laptop_slept() {
+    let h = harness().await;
+    let mut waiting = message(h.account_id, "Report");
+    waiting.problem = Some("Network error".into());
+    waiting.attempts = 1;
+    let id = h.db.write(move |c| outbox::put(c, &waiting)).await.unwrap();
+    let outbox = queue(&h);
+    let mut held = h.fake.hold("users.messages.send");
+
+    let trying = outbox.send_due(now_millis());
+    let waking = async {
+        held.entered().await;
+        lapse_claim(&h, id).await;
+        let second = outbox.send_due(now_millis()).await.unwrap();
+        held.release();
+        second
+    };
+    let (first, second) = tokio::join!(trying, waking);
+
+    assert_eq!(first.unwrap().sent.len(), 1);
+    assert!(second.sent.is_empty(), "{second:?}");
+    assert_eq!(h.fake.with(|s| s.sent.len()), 1, "once");
+}
+
+/// Cancelling a message Gmail never had uploads it to Drafts, which can
+/// outlast the claim: a pass at its hour must not send it meanwhile.
+#[tokio::test]
+async fn a_message_on_its_way_back_to_drafts_is_not_sent_at_its_hour() {
+    let h = harness().await;
+    let due = message(h.account_id, "Report");
+    let id = h.db.write(move |c| outbox::put(c, &due)).await.unwrap();
+    let outbox = queue(&h);
+    let mut held = h.fake.hold("users.drafts.create");
+
+    let row = [Target::thread(h.account_id, outbox_row(id))];
+    let cancelling = outbox.cancel_scheduled(&row);
+    let its_hour = async {
+        held.entered().await;
+        lapse_claim(&h, id).await;
+        let pass = outbox.send_due(now_millis()).await.unwrap();
+        held.release();
+        pass
+    };
+    let (cancelled, pass) = tokio::join!(cancelling, its_hour);
+
+    assert_eq!(cancelled.unwrap().in_drafts, 1);
+    assert!(pass.sent.is_empty(), "{pass:?}");
+    assert!(h.fake.with(|s| s.sent.is_empty()));
+}
+
 /// A message whose claim outlived a crash is not stuck for good: the
 /// claim lapses and the next pass sends it.
 #[tokio::test]
@@ -1218,4 +1384,64 @@ async fn a_message_sent_during_a_switch_waits_for_the_switch_to_end() {
     let posted = posting.await.unwrap().unwrap();
     assert!(matches!(posted, Posted::Sent(_)), "{posted:?}");
     assert_eq!(h.fake.with(|s| s.sent.len()), 1);
+}
+
+/// Send Later with a large file: the hour comes while the draft uploads. The
+/// row is claimed while it is handed over, so the pass leaves it alone and
+/// the message goes out once, from its draft, after the upload.
+#[tokio::test]
+async fn a_message_whose_hour_comes_during_its_upload_goes_out_once() {
+    let h = harness().await;
+    let outbox = queue(&h);
+    let mut later = message(h.account_id, "Report");
+    later.raw = Some(b"Message-ID: <up1@example.com>\r\nSubject: Report\r\n\r\nhello".to_vec());
+    later.send_at = now_millis() + 60_000;
+    let hour = later.send_at;
+    let mut held = h.fake.hold("users.drafts.create");
+
+    let scheduling = outbox.schedule(later);
+    let passing = async {
+        held.entered().await;
+        // Past the hour, and past the minute a lost hold waits to be found.
+        let early = outbox.send_due(hour + 120_000).await.unwrap();
+        held.release();
+        early
+    };
+    let (scheduled, early) = tokio::join!(scheduling, passing);
+
+    assert!(matches!(scheduled.unwrap(), Posted::Waiting(_)));
+    assert!(early.sent.is_empty(), "the upload still runs: {early:?}");
+    assert_eq!(h.fake.with(|s| s.sent.len()), 0);
+    let later = outbox.send_due(hour + 120_000).await.unwrap();
+    assert_eq!(later.sent.len(), 1);
+    assert_eq!(h.fake.with(|s| s.sent.len()), 1, "Gmail got it once");
+    assert!(h.db.read(outbox::list).await.unwrap().is_empty());
+}
+
+/// A new hour picked while the message goes out is refused, rather than
+/// written over the row the sender holds.
+#[tokio::test]
+async fn a_new_hour_for_a_message_being_sent_is_refused() {
+    let h = harness().await;
+    let outbox = queue(&h);
+    let mut later = message(h.account_id, "Report");
+    later.send_at = now_millis() + 60_000;
+    let hour = later.send_at;
+    let Posted::Waiting(id) = outbox.schedule(later).await.unwrap() else {
+        panic!("Send Later keeps the message");
+    };
+    let mut held = h.fake.hold("users.drafts.send");
+
+    let sending = outbox.send_due(hour + 1);
+    let moving = async {
+        held.entered().await;
+        let moved = outbox.reschedule(id, hour + 86_400_000).await;
+        held.release();
+        moved
+    };
+    let (drained, moved) = tokio::join!(sending, moving);
+
+    assert_eq!(drained.unwrap().sent.len(), 1);
+    assert!(moved.is_err(), "{moved:?}");
+    assert!(h.db.read(outbox::list).await.unwrap().is_empty());
 }

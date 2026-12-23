@@ -10,6 +10,44 @@ Penguin Mail it carries on from. GitHub shows the same text on the
 
 - Mailbox no longer reads its whole search index again at every check for mail. An idle Mailbox with a few accounts read more than a megabyte every second, for as long as it was open; it now looks again when mail arrives or changes.
 - Preparing a long message for search by meaning no longer leaves Mailbox holding more than a gigabyte of memory until it is closed. It now keeps less than a quarter of that, and search finds the same mail as before.
+- A calendar change is no longer lost, and a message is no longer given up on, when Microsoft's servers have a bad moment. Mailbox keeps it and tries again, as it does when you are offline.
+- Reply goes to the address a message asks for in its Reply-To header, such as a help desk or a contact form, and the composer says where it goes when that is not the sender's own domain. It went to the sender before, which for these messages is an address nobody reads.
+- Deleting or moving many Microsoft 365 messages at once no longer fails when some of them are large.
+- Writing in the rich composer no longer freezes on paste or delete in a message with a long signature or list.
+- Saving a draft again no longer leaves the older versions in the conversation or in search results.
+- Pressing Edit Draft twice brings the open composer forward instead of opening a second one on the same draft.
+- Deleting or editing a message in the Outbox while it is being sent no longer brings it back, and a large message that takes long to send goes out once.
+- An encrypted message goes to the key the composer checked. A key you vouched for wins over another key with the same address.
+- A message that was only signed no longer says it arrived encrypted, and a signed message no longer shows the card and the text of another account's message that has the same id.
+- Removing a Gmail account you added with an app password also deletes that password from the keyring.
+- Opening a calendar file or a mail with an invitation no longer closes Mailbox when the file holds an absurdly long event length or a repeat rule with an odd weekday.
+- A meeting invitation you sent yourself no longer asks you to answer it in the conversation.
+- In Week view, dragging an event that runs past midnight keeps its whole length, moving one across the night the clocks go forward keeps its length, and dropping an event and pressing again at once no longer puts it back where it was.
+- Changing a new event while it is still being created on Outlook no longer jumps it back to its old time, and Undo no longer leaves a second copy of it in your calendar.
+- A calendar change that waited through an update of Mailbox goes out once instead of at every check, and an account whose sign-in expired no longer retries its calendar every 15 seconds.
+- A new rule runs on the mail that comes after it, not on the mail you already have, and a rule that forwards does not forward a message twice after Mailbox was closed in the middle.
+- A conversation with a reminder stays until the reminder comes, however old its mail is.
+- Clicking a notification shows its message whatever is on screen: the calendar, another mailbox or a filter that hides it.
+- A reply that arrives while you have its conversation open opens, and is no longer marked as read before you see it.
+- Opening a conversation whose messages are not downloaded yet no longer jumps as each message replaces its Loading… line.
+- Unsubscribe skips a broken link and uses the next way out the message offers. When a list's server refuses the one-click request, Open Page leads to the list's own page, where you can finish it.
+- Opening a file or a link while Mailbox is running always reaches the window that is open.
+- The copy of the mail store that Mailbox takes before an update survives a power cut while it is put back.
+- Mailbox gives memory back to the system. After a few minutes with nothing of a message on screen, the part that draws messages restarts, and the next one you open appears as usual.
+- Before the assistant sends a message, its question names everyone who gets a copy. For Send Later it also names blind copies, attached files and a forwarded message. The question for any other tool shows all of what it is about to do, and names the event, the rule or the mail from what Mailbox has stored.
+- After you press Stop, nothing the assistant still had waiting runs, and Undo in the assistant takes back the action its question named. When it changes an event's guests, the ones who stay keep their answers. Mail it exports always goes to your Downloads folder under a new name, so an export never replaces a file.
+- A link in an assistant's answer shows where it leads, and only web and mail links open.
+- A file name no longer hides its kind with direction marks and other invisible characters. The row, the save dialog and the saved file show the same name.
+- Details names a signing domain only when the signature passed, and Outlook mail downloaded ahead of time keeps its sender checks. A message that was signed and then encrypted names its signer.
+- The message list keeps your place when it loads again while you are far down in it.
+- A message with many inline pictures no longer freezes the window each time it draws.
+- A hidden calendar no longer redraws at every sync. It catches up when you open it.
+- A key pressed right after you open another conversation acts on that one, not on the one you just left.
+- A Send Later message that is on its way can no longer go out twice or get a new hour, also after the computer slept in the middle. One whose draft you deleted in another mail program says so instead of being reported as sent.
+- A message goes out once when the connection drops right after it was sent: a large one through Outlook, a draft through Gmail with an app password, and one from a POP3 account.
+- An Outlook draft with files of more than 3 MB saves. The people a large Outlook message goes to see their names as you wrote them, accents included.
+- Inline pictures show also when a message writes their address in capitals.
+- A calendar change the server turned down is always reported, also when a later change in the same send fails, and when the assistant or an answer to an invitation made it.
 
 ## 1.1.1 — 2026-12-17
 

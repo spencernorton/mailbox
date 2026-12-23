@@ -653,33 +653,46 @@ pub fn rename_event(
         )
         .optional()?;
     if let Some((steps, before)) = held {
-        let rename = |event: &mut Event| {
-            if event.calendar == calendar && event.id == from {
-                event.id = to.to_string();
-            }
-            if event.calendar == calendar && event.series.as_deref() == Some(from) {
-                event.series = Some(to.to_string());
-            }
-        };
         let mut steps: Vec<Step> = parse(&steps);
-        for step in &mut steps {
-            match step {
-                Step::Save(event) | Step::Cancel(event) => rename(event),
-                Step::Remove { calendar: on, id } | Step::Move { to: on, id, .. } => {
-                    if on == calendar && id == from {
-                        *id = to.to_string();
-                    }
-                }
-            }
-        }
         let mut before: Vec<Event> = before.as_deref().map(parse).unwrap_or_default();
-        before.iter_mut().for_each(rename);
+        rename_in_hold(&mut steps, &mut before, calendar, from, to);
         conn.execute(
             "UPDATE calendar_holds SET steps = ?2, before = ?3 WHERE account_id = ?1",
             params![account_id, json(&steps), json(&before)],
         )?;
     }
     Ok(())
+}
+
+/// Follows the rename of event `from` to `to` through a held change's
+/// steps and the rows it saved to put back. The copy keeps the change in
+/// memory too, so it calls this on that copy as well.
+pub fn rename_in_hold(
+    steps: &mut [Step],
+    before: &mut [Event],
+    calendar: &str,
+    from: &str,
+    to: &str,
+) {
+    let rename = |event: &mut Event| {
+        if event.calendar == calendar && event.id == from {
+            event.id = to.to_string();
+        }
+        if event.calendar == calendar && event.series.as_deref() == Some(from) {
+            event.series = Some(to.to_string());
+        }
+    };
+    for step in steps {
+        match step {
+            Step::Save(event) | Step::Cancel(event) => rename(event),
+            Step::Remove { calendar: on, id } | Step::Move { to: on, id, .. } => {
+                if on == calendar && id == from {
+                    *id = to.to_string();
+                }
+            }
+        }
+    }
+    before.iter_mut().for_each(rename);
 }
 
 /// Finds an event by its id alone, when which calendar holds it is not
@@ -2100,7 +2113,15 @@ pub fn finish_change(
             enqueue(conn, account_id, ChangeKind::Remove, &gone)?;
             Ok(false)
         }
-        Some(body) if body.as_deref() == Some(json(attempted).as_str()) => {
+        // The body is compared as an event: one queued by an older version
+        // lacks a field the new one writes, and is the same event.
+        Some(body)
+            if body
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<Event>(text).ok())
+                .as_ref()
+                == Some(attempted) =>
+        {
             conn.execute("DELETE FROM calendar_changes WHERE seq = ?1", params![seq])?;
             Ok(true)
         }
@@ -3546,6 +3567,27 @@ mod tests {
         let lunch = event("primary", "lunch", MONDAY, 1);
         enqueue(&conn, id, ChangeKind::Create, &lunch).unwrap();
         let seq = queued(&conn, id).unwrap()[0].seq;
+        assert!(finish_change(&conn, id, seq, &lunch, "\"2\"").unwrap());
+        assert!(queued(&conn, id).unwrap().is_empty());
+    }
+
+    /// An update that adds a field to `Event` leaves a queued body without
+    /// it. The body still means the same event, so the change comes off the
+    /// queue instead of going out again at every tick.
+    #[test]
+    fn a_queued_body_from_an_older_version_still_finishes_when_the_event_is_unchanged() {
+        let (conn, id) = store();
+        let lunch = event("primary", "lunch", MONDAY, 1);
+        enqueue(&conn, id, ChangeKind::Create, &lunch).unwrap();
+        let seq = queued(&conn, id).unwrap()[0].seq;
+        let mut body: serde_json::Value = serde_json::from_str(&json(&lunch)).unwrap();
+        let fields = body.as_object_mut().unwrap();
+        assert!(fields.remove("meet_request").is_some(), "a field to lack");
+        conn.execute(
+            "UPDATE calendar_changes SET body = ?2 WHERE seq = ?1",
+            params![seq, body.to_string()],
+        )
+        .unwrap();
         assert!(finish_change(&conn, id, seq, &lunch, "\"2\"").unwrap());
         assert!(queued(&conn, id).unwrap().is_empty());
     }

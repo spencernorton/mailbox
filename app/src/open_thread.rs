@@ -32,6 +32,8 @@ pub struct Answering {
     pub account_id: AccountId,
     pub target: MessageMeta,
     pub delivered_to: Vec<String>,
+    /// The original's `Reply-To` addresses.
+    pub reply_to: Vec<Address>,
     /// The words to quote.
     pub text: String,
     pub html: Option<String>,
@@ -242,6 +244,9 @@ impl OpenThread {
             delivered_to: body
                 .map(|b| b.provenance.delivery_addresses().to_vec())
                 .unwrap_or_default(),
+            reply_to: body
+                .and_then(|b| b.provenance.reply_to.clone())
+                .unwrap_or_default(),
             text: match body {
                 Some(body) => crate::compose::body_text(body),
                 None => target.snippet.clone(),
@@ -429,16 +434,22 @@ impl OpenThread {
             .filter(|m| self.only_message.as_ref().is_none_or(|id| &m.id == id))
             .cloned()
             .collect();
-        for meta in &fresh {
-            if !self.messages.iter().any(|m| m.id == meta.id) && meta.is_unread() {
-                self.expanded.insert(meta.id.clone());
-            }
-        }
         if !fresh.is_empty() {
+            self.open_arrivals(&fresh);
             self.restrict_images(&fresh);
             self.messages = fresh;
         }
         self.missing_bodies()
+    }
+
+    /// Opens the messages of `fresh` that were not here before and arrived
+    /// unread: the reader has not seen them.
+    fn open_arrivals(&mut self, fresh: &[MessageMeta]) {
+        for meta in fresh {
+            if !self.messages.iter().any(|m| m.id == meta.id) && meta.is_unread() {
+                self.expanded.insert(meta.id.clone());
+            }
+        }
     }
 
     /// The messages whose bodies are still to fetch: none stored, or one
@@ -449,7 +460,7 @@ impl OpenThread {
             .iter()
             .filter(|m| match self.bodies.get(&m.id) {
                 None => true,
-                Some(Ok(body)) => body.provenance.delivered_to.is_none(),
+                Some(Ok(body)) => !body.provenance.outer_headers_read(),
                 Some(Err(_)) => false,
             })
             .map(|m| m.id.clone())
@@ -465,6 +476,7 @@ impl OpenThread {
             .map(|m| &m.id)
             .eq(fresh.iter().map(|m| &m.id));
         let was_allowed = self.images_allowed;
+        self.open_arrivals(&fresh);
         self.restrict_images(&fresh);
         self.messages = fresh;
         !same || was_allowed != self.images_allowed
@@ -483,10 +495,10 @@ impl OpenThread {
                 && let Some(Ok(current)) = self.bodies.get_mut(&id)
             {
                 if let Ok(fresh) = body
-                    && let Some(delivered_to) = &fresh.provenance.delivered_to
-                    && current.provenance.delivered_to.as_ref() != Some(delivered_to)
+                    && fresh.provenance.outer_headers_read()
+                    && current.provenance != fresh.provenance
                 {
-                    Arc::make_mut(current).provenance.delivered_to = Some(delivered_to.clone());
+                    Arc::make_mut(current).provenance = fresh.provenance.clone();
                 }
                 continue;
             }
@@ -513,10 +525,12 @@ impl OpenThread {
         let Some(mut body) = read.body else {
             return false;
         };
-        // Delivery belongs to the outer transport headers, not the signed part.
-        if let Some(Ok(original)) = self.bodies.get(&message_id) {
-            body.provenance.delivered_to = original.provenance.delivered_to.clone();
-        }
+        // Who sent it is what the outer headers say. Inside the signed or
+        // sealed part the sender could write a server's verdict of their own.
+        body.provenance = match self.bodies.get(&message_id) {
+            Some(Ok(original)) => original.provenance.clone(),
+            _ => Default::default(),
+        };
         if read.sealed {
             self.sealed.insert(message_id.clone());
         }
@@ -607,13 +621,16 @@ impl OpenThread {
             .iter()
             .filter_map(|(id, body)| Some((id, body.as_ref().ok()?)))
             .filter(|(_, body)| {
-                body.attachments.iter().any(|a| {
+                let missing = |a: &mailrs_domain::Attachment| {
                     a.attachment_id
                         .as_deref()
                         .is_some_and(|id| !self.thumbnails.contains_key(id))
                         && a.mime_type.starts_with("image/")
-                        && !crate::render::shown_in_body(a, body)
-                })
+                };
+                body.attachments.iter().any(missing) && {
+                    let shown = crate::render::shown_images(body);
+                    (body.attachments.iter().enumerate()).any(|(i, a)| missing(a) && !shown[i])
+                }
             })
             .map(|(id, body)| (id.clone(), Arc::clone(body)))
             .collect()
@@ -779,6 +796,10 @@ mod tests {
             Ok(std::sync::Arc::new(mailrs_domain::MessageBody {
                 provenance: mailrs_domain::Provenance {
                     delivered_to: Some(vec!["alias@example.com".into()]),
+                    reply_to: Some(vec![mailrs_domain::Address {
+                        name: None,
+                        email: "desk@example.org".into(),
+                    }]),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -792,11 +813,30 @@ mod tests {
         let answering = open.answering(None, false).expect("something to answer");
         assert!(answering.secret);
         assert_eq!(answering.delivered_to, ["alias@example.com"]);
+        // The outer headers outlive the engine's answer, which replaces the body.
+        assert_eq!(answering.reply_to[0].email, "desk@example.org");
         assert_eq!(answering.text, "The key is under the mat.");
         assert!(
             open.answering(Some("m1"), true)
                 .is_some_and(|forward| forward.secret)
         );
+    }
+
+    /// What is inside a sealed or signed part is the sender's to write, a
+    /// receiving server's verdict included.
+    #[test]
+    fn who_sent_a_message_is_never_read_from_inside_it() {
+        for original in [Ok(Default::default()), Err("gone".to_string())] {
+            let mut open = thread(vec![message("m1", false)]);
+            open.bodies.insert("m1".into(), original);
+            let mut read = engine_read("Opened content", true);
+            let inside = read.body.as_mut().unwrap();
+            inside.provenance.signed_by = Some("bank.example".into());
+            open.take_engine_answer("m1".into(), read);
+            let body = open.bodies["m1"].as_ref().unwrap();
+            assert_eq!(body.text.as_deref(), Some("Opened content"));
+            assert_eq!(body.provenance, Default::default());
+        }
     }
 
     #[test]
@@ -809,6 +849,10 @@ mod tests {
                 for refresh_fails in [false, true] {
                     let mut open = thread(vec![message("m1", false)]);
                     let original = MessageBody {
+                        provenance: mailrs_domain::Provenance {
+                            signed_by: Some("claimed.example".into()),
+                            ..Default::default()
+                        },
                         text: Some("Original protected body".into()),
                         html: Some("<p>Original protected body</p>".into()),
                         ..Default::default()
@@ -843,6 +887,10 @@ mod tests {
                     let id = "m1".to_string();
                     let mut fresh = original;
                     fresh.provenance.delivered_to = Some(vec!["alias@example.com".into()]);
+                    fresh.provenance.reply_to = Some(vec![]);
+                    // No server vouches for what an older cache took from
+                    // the sender's own signature header.
+                    fresh.provenance.signed_by = None;
                     let fresh = Arc::new(fresh);
                     let cleaned = super::ToClean::of(1, [(&id, &fresh)]).clean();
                     let result = if refresh_fails {
@@ -865,6 +913,7 @@ mod tests {
                         body.provenance.delivered_to,
                         (!refresh_fails).then(|| vec!["alias@example.com".into()])
                     );
+                    assert_eq!(body.provenance.signed_by.is_some(), refresh_fails);
                     assert!(open.to_clean().is_empty());
                     let reply = open.answering(None, false).unwrap();
                     assert_eq!(reply.text, "Opened content");
@@ -994,7 +1043,12 @@ mod tests {
             .insert("m1".into(), Ok(std::sync::Arc::new(cached.clone())));
         assert_eq!(open.take_messages(&[]), ["m1"]);
         assert_eq!(open.answering(None, false).unwrap().text, "Cached text");
+        // A body kept since delivery headers were read still lacks Reply-To.
         cached.provenance.delivered_to = Some(vec![]);
+        open.bodies
+            .insert("m1".into(), Ok(std::sync::Arc::new(cached.clone())));
+        assert_eq!(open.take_messages(&[]), ["m1"]);
+        cached.provenance.reply_to = Some(vec![]);
         open.bodies
             .insert("m1".into(), Ok(std::sync::Arc::new(cached)));
         assert!(open.take_messages(&[]).is_empty());

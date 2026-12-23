@@ -244,10 +244,10 @@ impl AccountSync {
     /// Previews and rules keep using body(), which never refreshes a cache hit.
     pub async fn body_with_delivery(&self, message_id: &str) -> Result<MessageBody, SyncError> {
         let mut body = self.body(message_id).await?;
-        if body.provenance.delivered_to.is_none() {
+        if !body.provenance.outer_headers_read() {
             match self.download_body(message_id, true).await {
                 Ok((fresh, true)) => {
-                    body.provenance.delivered_to = fresh.provenance.delivered_to;
+                    body.provenance = fresh.provenance;
                     self.store_body(message_id, &body, now_millis(), false)
                         .await?;
                 }
@@ -337,7 +337,7 @@ impl AccountSync {
                 let size = size.filter(|s| *s > 0 && *s < RAW_LIMIT)?;
                 let usable = cached
                     .as_ref()
-                    .is_some_and(|body| body.provenance.delivered_to.is_some());
+                    .is_some_and(|body| body.provenance.outer_headers_read());
                 (!usable && self.cached_raw(&id).is_none()).then_some((id, cached, size))
             })
             .collect();
@@ -364,11 +364,11 @@ impl AccountSync {
                     Arc::clone(&bytes),
                 );
                 let fresh = mailrs_mime::read(&bytes);
-                // A body kept from before keeps everything but the delivery
-                // headers, as `body_with_delivery` keeps it.
+                // A body kept from before keeps everything but what the
+                // headers say, as `body_with_delivery` keeps it.
                 let body = match cached.clone() {
                     Some(mut kept) => {
-                        kept.provenance.delivered_to = fresh.provenance.delivered_to;
+                        kept.provenance = fresh.provenance;
                         kept
                     }
                     None => fresh,

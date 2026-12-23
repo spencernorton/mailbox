@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use async_imap::imap_proto::{
     BodyContentCommon, BodyContentSinglePart, BodyParams, BodyStructure as Wire, ContentEncoding,
 };
-use mail_parser::MessageParser;
+use mailrs_mime::address::encoded_words;
 use mailrs_mime::charset::decode_charset;
 use mailrs_mime::{MAX_DEPTH, Part, Parts, content_id, numbered};
 
@@ -237,19 +237,6 @@ fn percent_decoded(text: &str) -> Vec<u8> {
         }
     }
     out
-}
-
-/// `value` with any RFC 2047 encoded words decoded. mail-parser decodes
-/// them in a Subject header, so the value goes through as one.
-fn encoded_words(value: &str) -> String {
-    if !value.contains("=?") {
-        return value.to_string();
-    }
-    let header = format!("Subject: {value}\r\n\r\n");
-    MessageParser::default()
-        .parse_headers(header.as_bytes())
-        .and_then(|m| m.subject().map(str::to_string))
-        .unwrap_or_else(|| value.to_string())
 }
 
 #[cfg(test)]

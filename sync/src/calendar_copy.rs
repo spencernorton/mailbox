@@ -173,6 +173,9 @@ pub struct CalendarCopy<A: Accounts> {
     /// Numbers each held change, so a commit or revert of one that was
     /// already committed can tell.
     serial: AtomicU64,
+    /// Changes turned down in a send nobody waited for (`send_soon`), kept
+    /// for the next `refresh_due` to report.
+    unreported: Mutex<Vec<TurnedDown>>,
 }
 
 /// A change written to the copy and not queued yet, while its Undo toast
@@ -293,6 +296,7 @@ impl<A: Accounts> CalendarCopy<A> {
             landed: Arc::new(Mutex::new(Vec::new())),
             waiting: tokio::sync::Mutex::new(None),
             serial: AtomicU64::new(0),
+            unreported: Mutex::new(Vec::new()),
         }
     }
 
@@ -379,7 +383,10 @@ impl<A: Accounts> CalendarCopy<A> {
         } else {
             READ_EVERY_TRAY
         };
-        let mut total = Refreshed::default();
+        let mut total = Refreshed {
+            turned_down: std::mem::take(&mut *self.unreported.lock().expect("copy poisoned")),
+            ..Refreshed::default()
+        };
         for &account_id in accounts {
             // An account still starting, signed out or just removed has
             // nothing to read with, and the app ticks every 15 seconds.
@@ -400,11 +407,10 @@ impl<A: Accounts> CalendarCopy<A> {
             // waiting for the read after it. Calls
             // the version that assumes the run lock is already held,
             // since `send`'s own lock is not reentrant.
-            match self.send_locked(account_id).await {
-                Ok(turned_down) => total.turned_down.extend(turned_down),
-                Err(err) => {
-                    tracing::warn!(account = account_id, %err, "could not send the calendar queue");
-                }
+            let (turned_down, failed) = self.send_locked(account_id).await;
+            total.turned_down.extend(turned_down);
+            if let Some(err) = failed {
+                tracing::warn!(account = account_id, %err, "could not send the calendar queue");
             }
             let last = self
                 .last_read
@@ -426,6 +432,16 @@ impl<A: Accounts> CalendarCopy<A> {
                 // accounts after it from being read.
                 Err(err) => {
                     tracing::warn!(account = account_id, %err, "could not refresh the calendar copy");
+                    // A revoked sign-in fails the same way until the person
+                    // signs in again, so it waits for the cadence instead of
+                    // failing, and logging, at every 15-second tick. Other
+                    // failures, such as the network, try again next tick.
+                    if matches!(err, SyncError::Backend(BackendError::NeedsReauth)) {
+                        self.last_read
+                            .lock()
+                            .expect("copy poisoned")
+                            .insert(account_id, now);
+                    }
                 }
             }
         }
@@ -535,11 +551,16 @@ impl<A: Accounts> CalendarCopy<A> {
     /// [`Self::send`]). Spawned rather than awaited, so the caller's
     /// answer does not wait on the network round trip; a failed send
     /// leaves the change queued for the next tick, as any other network
-    /// failure does.
+    /// failure does, and the next tick also reports what was turned down.
     pub fn send_soon(self: &Arc<Self>, account_id: AccountId) {
         let copy = Arc::clone(self);
         tokio::spawn(async move {
-            if let Err(err) = copy.send(account_id).await {
+            let (turned_down, failed) = copy.send_reporting(account_id).await;
+            copy.unreported
+                .lock()
+                .expect("copy poisoned")
+                .extend(turned_down);
+            if let Some(err) = failed {
                 tracing::warn!(account = account_id, %err, "could not send a calendar change made here");
             }
         });
@@ -1121,6 +1142,18 @@ impl<A: Accounts> CalendarCopy<A> {
     /// account stops the send and leaves that change and the rest queued
     /// for next time.
     pub async fn send(&self, account_id: AccountId) -> Result<Vec<TurnedDown>, SyncError> {
+        match self.send_reporting(account_id).await {
+            (_, Some(err)) => Err(err),
+            (turned_down, None) => Ok(turned_down),
+        }
+    }
+
+    /// [`Self::send`] that hands over the changes it dropped also when a
+    /// later step fails, since the person has to hear of each of them.
+    pub async fn send_reporting(
+        &self,
+        account_id: AccountId,
+    ) -> (Vec<TurnedDown>, Option<SyncError>) {
         let _run = self.running.lock().await;
         self.send_locked(account_id).await
     }
@@ -1128,13 +1161,25 @@ impl<A: Accounts> CalendarCopy<A> {
     /// `send`'s body, for a caller that already holds `running`:
     /// `refresh_due` takes it once for the whole pass and calls this
     /// directly, since the lock is not reentrant.
-    async fn send_locked(&self, account_id: AccountId) -> Result<Vec<TurnedDown>, SyncError> {
+    async fn send_locked(&self, account_id: AccountId) -> (Vec<TurnedDown>, Option<SyncError>) {
+        let mut turned_down = Vec::new();
+        let failed = self.send_queue(account_id, &mut turned_down).await.err();
+        (turned_down, failed)
+    }
+
+    /// Walks the queue. Each change turned down goes into `turned_down` as
+    /// it happens, so an error later in the walk does not lose it.
+    async fn send_queue(
+        &self,
+        account_id: AccountId,
+        turned_down: &mut Vec<TurnedDown>,
+    ) -> Result<(), SyncError> {
         let Some(calendar) = self.calendar(account_id)? else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         // The list goes first: an event below may sit on a calendar made
         // here, which has Google's id only once its creation went out.
-        let mut turned_down = self.send_list(&calendar, account_id).await?;
+        self.send_list(&calendar, account_id, turned_down).await?;
         self.retry_waiting_for_access(account_id).await?;
         self.note_switch(&calendar, account_id).await?;
         let mut after = 0;
@@ -1164,7 +1209,7 @@ impl<A: Accounts> CalendarCopy<A> {
             }
             if change.kind == store::ChangeKind::Move {
                 let turned_before = turned_down.len();
-                if let Some(first) = self.send_move(&calendar, &change, &mut turned_down).await? {
+                if let Some(first) = self.send_move(&calendar, &change, turned_down).await? {
                     after = after.min(first - 1);
                 }
                 if turned_down.len() > turned_before {
@@ -1174,8 +1219,7 @@ impl<A: Accounts> CalendarCopy<A> {
             }
             if change.kind == store::ChangeKind::Answer {
                 let turned_before = turned_down.len();
-                self.send_answer(&calendar, &change, &mut turned_down)
-                    .await?;
+                self.send_answer(&calendar, &change, turned_down).await?;
                 if turned_down.len() > turned_before {
                     after = 0;
                 }
@@ -1247,6 +1291,14 @@ impl<A: Accounts> CalendarCopy<A> {
                         attempted.id = sent.id.clone();
                     }
                     let (held, landed) = (Arc::clone(&self.held), Arc::clone(&self.landed));
+                    let (local, provider_id) = (renamed.clone(), attempted.id.clone());
+                    // The held change, which `commit` and `revert` read, has
+                    // to follow the rename together with the rows, so none
+                    // of them runs between the two.
+                    let mut waiting_change = match &local {
+                        Some(_) => Some(self.waiting.lock().await),
+                        None => None,
+                    };
                     let waiting = self
                         .db
                         .write(move |c| {
@@ -1268,7 +1320,11 @@ impl<A: Accounts> CalendarCopy<A> {
                             if store::finish_change(c, account_id, seq, &attempted, &new_etag)? {
                                 // A held change owns the row, and its commit
                                 // or revert settles it with this answer.
-                                if owns(&held, account_id, &sent.calendar, &sent.id) {
+                                let owned = owns(&held, account_id, &sent.calendar, &sent.id)
+                                    || renamed.as_deref().is_some_and(|local| {
+                                        owns(&held, account_id, &sent.calendar, local)
+                                    });
+                                if owned {
                                     keep_landed(&landed, account_id, sent);
                                 } else {
                                     store::save_events(
@@ -1282,6 +1338,29 @@ impl<A: Accounts> CalendarCopy<A> {
                             store::first_waiting_on(c, seq)
                         })
                         .await?;
+                    if let Some(local) = &local {
+                        let calendar = &change.calendar;
+                        for key in self.held.lock().expect("copy poisoned").iter_mut() {
+                            if key.account_id == account_id
+                                && key.calendar == *calendar
+                                && key.id == *local
+                            {
+                                key.id.clone_from(&provider_id);
+                            }
+                        }
+                        if let Some(Some(held)) = waiting_change.as_deref_mut()
+                            && held.account_id == account_id
+                        {
+                            store::rename_in_hold(
+                                &mut held.steps,
+                                &mut held.before,
+                                calendar,
+                                local,
+                                &provider_id,
+                            );
+                        }
+                    }
+                    drop(waiting_change);
                     // A change waiting on this one that the send already
                     // walked past, because it sat earlier in the queue,
                     // goes out now.
@@ -1362,7 +1441,7 @@ impl<A: Accounts> CalendarCopy<A> {
                 after = 0;
             }
         }
-        Ok(turned_down)
+        Ok(())
     }
 
     /// Whether the account's list was last read from the kind of server
@@ -1609,9 +1688,15 @@ impl<A: Accounts> CalendarCopy<A> {
                 store::set_token(c, account_id, &cal, None, 0)
             })
             .await?;
+        // The token is cleared, so a read that fails here comes again at
+        // the next tick. It must not hide that the change was dropped.
         let now = crate::now_millis();
-        self.read_calendar(calendar, account_id, &change.calendar, now)
-            .await?;
+        if let Err(err) = self
+            .read_calendar(calendar, account_id, &change.calendar, now)
+            .await
+        {
+            tracing::warn!(account = account_id, %err, "could not read the calendar after turning a change down");
+        }
         Ok(TurnedDown {
             account_id,
             calendar: change.calendar.clone(),

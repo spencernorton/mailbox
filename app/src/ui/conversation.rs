@@ -388,6 +388,11 @@ pub struct ConversationView {
     /// Counts the threads asked for, so a store read that answers after a
     /// later click can tell it lost.
     loading: Cell<u64>,
+    /// The thread on its way into this view, until it shows or the view
+    /// clears. Keys and buttons act on it, not on the thread being left.
+    loading_for: RefCell<Option<Target>>,
+    /// When the page was last drawn again after a crash.
+    crash_redraw: Cell<Option<std::time::Instant>>,
     scroll_to: RefCell<Option<String>>,
     /// The message the page scrolled to once parsed. Pictures arriving
     /// later can push it down, so it is scrolled to again when the load
@@ -812,6 +817,8 @@ impl ConversationView {
             filter: RefCell::new(None),
             open: RefCell::new(None),
             loading: Cell::new(0),
+            loading_for: RefCell::new(None),
+            crash_redraw: Cell::new(None),
             scroll_to: RefCell::new(None),
             scrolled: RefCell::new(None),
             loads: Cell::new(0),
@@ -873,7 +880,20 @@ impl ConversationView {
             // Whatever the page held went with the process, so the next
             // change draws the whole page rather than patching nothing.
             if let Some(view) = weak.upgrade() {
+                let parsed = view.ready.get() == view.loads.get();
                 view.change(OpenThread::page_lost);
+                // WebKit ends the process of an unseen window or pane to
+                // give its memory back, and the person finds the open
+                // conversation as it was. A page that went before it was
+                // parsed is not drawn again, or it would end the process
+                // in a loop.
+                // A page that crashes again soon after its redraw is drawing
+                // the crash itself, a broken image for one, and stays blank.
+                let now = std::time::Instant::now();
+                if parsed && may_redraw_after_crash(view.crash_redraw.get(), now) {
+                    view.crash_redraw.set(Some(now));
+                    view.render(false);
+                }
             }
         });
         let weak = Rc::downgrade(&view);
@@ -1302,6 +1322,7 @@ impl ConversationView {
     pub fn clear(&self) {
         super::link_preview::clear(&self.webview);
         self.find.close();
+        *self.loading_for.borrow_mut() = None;
         *self.open.borrow_mut() = None;
         self.refuse_held();
         self.stack.set_visible_child_name("empty");
@@ -1409,6 +1430,16 @@ impl ConversationView {
         let ticket = self.loading.get() + 1;
         self.loading.set(ticket);
         ticket
+    }
+
+    /// Notes the thread now on its way into this view.
+    pub fn loading_thread(&self, target: Target) {
+        *self.loading_for.borrow_mut() = Some(target);
+    }
+
+    /// The thread on its way into this view, if one is.
+    pub fn loading_target(&self) -> Option<Target> {
+        self.loading_for.borrow().clone()
     }
 
     /// Whether `ticket` is still the latest thread asked for.
@@ -1631,6 +1662,7 @@ impl ConversationView {
         self.find.close();
         // The card belongs to the thread that is leaving.
         self.translate.hide();
+        *self.loading_for.borrow_mut() = None;
         *self.open.borrow_mut() = Some(thread);
         // What the page before asked for belongs to the thread before.
         self.refuse_held();
@@ -2333,9 +2365,29 @@ pub(crate) fn check_custom_theme_accent() {
     }
 }
 
+/// How soon after a redraw a page that crashes again stays as it is.
+const CRASH_REDRAW_GAP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether a page that crashed at `now` is drawn again, given when it was
+/// last drawn after a crash.
+fn may_redraw_after_crash(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= CRASH_REDRAW_GAP)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::script_id;
+    use super::{CRASH_REDRAW_GAP, may_redraw_after_crash, script_id};
+
+    #[test]
+    fn a_page_that_crashes_again_at_once_is_not_drawn_again() {
+        let first = std::time::Instant::now();
+        assert!(may_redraw_after_crash(None, first));
+        assert!(!may_redraw_after_crash(Some(first), first));
+        assert!(may_redraw_after_crash(
+            Some(first),
+            first + CRASH_REDRAW_GAP
+        ));
+    }
 
     #[test]
     fn message_scripts_keep_imap_paths_and_quote_special_characters() {
