@@ -424,7 +424,7 @@ fn has_alt(tag: &str) -> bool {
 /// that only apply in dark mode, or on a dark page applies them whatever
 /// the page asks, drops the `color-scheme` declarations that ask for one,
 /// and points `html` and `body` selectors at the elements that stand in
-/// for those tags. Everything else stays as it was. Also says whether any
+/// for those tags. What is left is [`contained`]. Also says whether any
 /// selector changed.
 fn restyle(html: &str, scheme: Scheme) -> (String, bool) {
     if !html.contains("<style") {
@@ -452,13 +452,38 @@ fn restyle(html: &str, scheme: Scheme) -> (String, bool) {
         };
         let (css, hit) = point_at_stand_ins(&css);
         rewrote |= hit;
-        // Taking a rule out can join a `<` to a `/`, and `</style` ends the
-        // element. CSS reads `<\/` as the same text, and HTML reads on.
-        out.push_str(&css.replace("</", "<\\/"));
+        out.push_str(&contained(&css));
         rest = &rest[end..];
     }
     out.push_str(rest);
     (out, rewrote)
+}
+
+/// A stylesheet written so that nothing in it reaches past the message.
+///
+/// Taking a rule out can join a `<` to a `/`, and `</style` ends the
+/// element. And WebKit gives a font that a message defines to the whole
+/// page, where one named like the window's own would redraw the sender's
+/// name and address. An escaped `/` or `@` is plain text to CSS, so the
+/// addresses and quoted words that hold one stay the same.
+///
+/// A sheet the message fetches from the web would not pass here, so the
+/// page's policy lets it fetch pictures alone.
+fn contained(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(at) = rest.find('@') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphabetic() && c != '-')
+            .unwrap_or(rest.len());
+        // An escape can spell the letters of the name another way.
+        let font = rest[..end].eq_ignore_ascii_case("font-face") || rest[end..].starts_with('\\');
+        out.push_str(if font { "\\40 " } else { "@" });
+    }
+    out.push_str(rest);
+    out.replace("</", "<\\/")
 }
 
 /// A stylesheet with its `html` and `body` selectors pointed at the
@@ -747,10 +772,27 @@ mod dark_tests {
     #[test]
     fn other_at_rules_survive() {
         let html =
-            "<style>@media (max-width:600px){.a{width:100%}}@font-face{font-family:x}</style>";
-        let out = clean(html);
-        assert!(out.contains("max-width:600px"), "{out}");
-        assert!(out.contains("@font-face"), "{out}");
+            "<style>@media (max-width:600px){.a{width:100%}}@keyframes x{from{color:red}}</style>";
+        assert_eq!(clean(html), html);
+    }
+
+    #[test]
+    fn a_message_brings_no_font_of_its_own() {
+        for rule in [
+            "@font-face{font-family:x}",
+            "@FONT-FACE {font-family:x}",
+            "@f\\6fnt-face{font-family:x}",
+            "@color-scheme:x;font-face{font-family:x}",
+            "@media print{@font-face{font-family:x}}",
+        ] {
+            let picture = ".a{background:url(https://example.com/@b/@2x.png)}";
+            let cleaning = super::Cleaning::new(&format!("<style>{rule}{picture}</style>"), None);
+            for page in [cleaning.light(), cleaning.dark()] {
+                assert!(page.contains("\\40 "), "{page}");
+                assert!(!page.to_ascii_lowercase().contains("@f"), "{page}");
+                assert!(page.contains(picture), "{page}");
+            }
+        }
     }
 
     #[test]
@@ -1090,7 +1132,7 @@ mod body_tests {
             "tbody td{padding:1px}",
             "@media (max-width:600px){.mailrs-body{font-size:12px}}",
             ".a{background:url(body.png)}",
-            "@font-face{font-family:body}",
+            "\\40 font-face{font-family:body}",
         ] {
             assert!(out.contains(kept), "{kept} in {out}");
         }
