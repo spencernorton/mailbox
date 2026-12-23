@@ -618,6 +618,37 @@ async fn one_click_unsubscribe_posts_the_form() {
         .unwrap();
 }
 
+/// A list's answer can send the request on. It goes on to https only, so
+/// never to a device on this network. A list that took the request and only
+/// points at a page to read next is left; one that wants the request sent
+/// elsewhere is not.
+#[tokio::test]
+async fn a_one_click_request_is_not_sent_on_to_a_plain_address() {
+    let device = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&device)
+        .await;
+    for (status, answer) in [
+        (303, Ok(())),
+        (
+            307,
+            Err(mailrs_gmail::OneClickError::Refused {
+                host: "127.0.0.1".to_string(),
+                status: 307,
+            }),
+        ),
+    ] {
+        let list = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(status).insert_header("Location", device.uri()))
+            .mount(&list)
+            .await;
+        assert_eq!(mailrs_gmail::one_click_unsubscribe(&list.uri()).await, answer);
+    }
+}
+
 #[tokio::test]
 async fn a_one_click_refusal_names_the_lists_server_and_its_answer() {
     let server = MockServer::start().await;

@@ -7,6 +7,7 @@ use base64::engine::general_purpose::{URL_SAFE_NO_PAD, URL_SAFE_NO_PAD_INDIFFERE
 use mailrs_domain::{Filter, Vacation};
 use mailrs_mime::html::html_to_text;
 use reqwest::header::RETRY_AFTER;
+use reqwest::redirect::Policy;
 use reqwest::{RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -1094,6 +1095,11 @@ fn api_disabled(body: &str) -> Option<GmailError> {
 pub async fn one_click_unsubscribe(url: &str) -> Result<(), OneClickError> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
+        // Only to https: a plain address could be a device on this network.
+        .redirect(Policy::custom(|next| match next.url().scheme() {
+            "https" => Policy::default().redirect(next),
+            _ => next.stop(),
+        }))
         .build()
         .map_err(|e| OneClickError::unreachable(url, e))?;
     let response = client
@@ -1103,10 +1109,10 @@ pub async fn one_click_unsubscribe(url: &str) -> Result<(), OneClickError> {
         .send()
         .await
         .map_err(|e| OneClickError::unreachable(url, e))?;
-    if response.status().is_success() {
-        Ok(())
-    } else {
-        Err(OneClickError::refused(url, response.status().as_u16()))
+    match response.status().as_u16() {
+        // 301 to 303: the list took the request and points at a plain page.
+        200..=299 | 301..=303 => Ok(()),
+        status => Err(OneClickError::refused(url, status)),
     }
 }
 

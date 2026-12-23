@@ -24,12 +24,14 @@ const RESERVED_TLDS: &[&str] = &[
     "example",
     "home",
     "internal",
+    "intranet",
     "invalid",
     "lan",
     "local",
     "localdomain",
     "localhost",
     "onion",
+    "private",
     "test",
 ];
 
@@ -237,7 +239,9 @@ pub(crate) fn target(address: &str) -> Option<SenderTarget> {
     }
 
     let suffix = psl::suffix(host.as_bytes())?;
-    if !suffix.is_known() {
+    // A free host such as github.io hands out names, so one made for a
+    // single message would tell its owner that the message arrived.
+    if suffix.typ() != Some(psl::Type::Icann) {
         return None;
     }
     let registrable = psl::domain_str(&host)?;
@@ -407,6 +411,13 @@ mod tests {
             let resolved = target(addr).unwrap_or_else(|| panic!("expected target for {addr}"));
             assert_eq!(resolved.domain, expected, "{addr}");
         }
+    }
+
+    #[test]
+    fn a_name_anyone_can_take_on_a_free_host_has_no_logo() {
+        let at = |host: &str| target(&format!("news@{host}"));
+        assert!(at("offer-1234.github.io").is_none());
+        assert!(at("brand.co.uk").is_some());
     }
 
     #[test]

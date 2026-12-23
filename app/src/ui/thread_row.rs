@@ -517,7 +517,7 @@ impl ThreadRow {
         &self,
         thread: &ThreadSummary,
         layout: Option<AvatarLayout>,
-        contact_photo: Option<&gdk::Texture>,
+        picture: Option<&gdk::Texture>,
     ) {
         let imp = self.imp();
         let face = imp.avatar.get().expect("avatar exists");
@@ -543,12 +543,9 @@ impl ThreadRow {
             _ => {}
         }
         let (name, email) = person(thread);
-        let image = contact_photo
-            .cloned()
-            .or_else(|| super::sender_logo::texture(email));
         face.set_text(Some(display_name(thread)));
-        face.set_custom_image(image.as_ref());
-        if image.is_none() {
+        face.set_custom_image(picture);
+        if picture.is_none() {
             set_avatar_hue(face, name, email);
         }
     }
@@ -559,10 +556,10 @@ impl ThreadRow {
         show_account: bool,
         vip: bool,
         layout: Option<AvatarLayout>,
-        contact_photo: Option<&gdk::Texture>,
+        picture: Option<&gdk::Texture>,
     ) {
         let imp = self.imp();
-        self.bind_avatar(thread, layout, contact_photo);
+        self.bind_avatar(thread, layout, picture);
         imp.vip.get().expect("vip star exists").set_visible(vip);
         let get = |cell: &OnceCell<gtk::Label>| {
             cell.get()
@@ -764,18 +761,13 @@ pub(crate) fn check_appearance() {
 
     // A single recycled widget switches between pictures and initials.
     // A saved contact photo wins even for a recognized company address.
-    thread.from_email = "notifications@GitHub.Com".into();
-    row.bind(&thread, false, false, inline, None);
-    let github = face.custom_image().unwrap().downcast::<gdk::Texture>().unwrap();
+    let mark = super::sender_logo::texture;
+    let github = mark("notifications@GitHub.Com").unwrap();
     assert_eq!((github.width(), github.height()), (96, 96));
+    row.bind(&thread, false, false, inline, Some(&github));
     assert_eq!(face.size(), 24);
     assert_eq!(face.parent(), Some(row.imp().sender_line.get().unwrap().clone().upcast()));
-    thread.from_email = "notifications@mail.github.com".into();
-    row.bind(&thread, false, false, column, None);
-    assert_eq!(
-        face.custom_image().unwrap(),
-        github.clone().upcast::<gdk::Paintable>()
-    );
+    assert_eq!(mark("notifications@mail.github.com"), Some(github.clone()));
     for address in [
         "team@figma.com",
         "team@email.figma.com",
@@ -783,12 +775,10 @@ pub(crate) fn check_appearance() {
         "team@microsoft.com",
         "security@accountprotection.microsoft.com",
     ] {
-        thread.from_email = address.into();
-        row.bind(&thread, false, false, column, None);
-        let logo = face.custom_image().unwrap();
-        assert_ne!(logo, github.clone().upcast::<gdk::Paintable>());
-        row.bind(&thread, false, false, column, Some(&github));
-        assert_eq!(face.custom_image().unwrap(), github.clone().upcast::<gdk::Paintable>());
+        let logo = mark(address).unwrap();
+        assert_ne!(logo, github);
+        row.bind(&thread, false, false, column, Some(&logo));
+        assert_eq!(face.custom_image(), Some(logo.upcast()));
     }
     assert_eq!(face.size(), 34);
     assert_eq!(face.parent(), Some(row.clone().upcast()));
@@ -801,10 +791,7 @@ pub(crate) fn check_appearance() {
         "mail@github.com.example.org", "mail@github.io", "me@gmail.com",
         "me@outlook.com", "mail@example.org@github.com", "@github.com", "",
     ] {
-        thread.from_email = address.into();
-        row.bind(&thread, false, false, inline, None);
-        assert!(face.is_visible());
-        assert!(face.custom_image().is_none(), "{address}");
+        assert!(mark(address).is_none(), "{address}");
     }
     for lines in [
         PreviewLines::Two,

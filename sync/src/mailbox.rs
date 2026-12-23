@@ -2695,6 +2695,7 @@ fn row_of(hit: &MessageMeta, alone: bool) -> ThreadSummary {
         starred: hit.is_flagged(),
         has_attachments: hit.has_attachments,
         muted: hit.is_muted(),
+        junk: hit.in_role(Role::Junk),
         flag_color: None,
         from_email: hit
             .from
@@ -2879,6 +2880,13 @@ mod tests {
         assert_eq!(plans.last_message_at, 200);
         assert_eq!(plans.preview_message_id.as_deref(), Some("a2"));
         assert!(plans.message_id.is_none());
+    }
+
+    #[test]
+    fn a_row_is_junk_when_the_message_it_shows_is() {
+        let spam = hit("b1", "tb", 300, "Prize", &["SPAM"]);
+        let rows = summarize_search(vec![hit("a1", "ta", 100, "Plans", &[]), spam], true);
+        assert!(rows[0].junk && !rows[1].junk);
     }
 
     #[test]

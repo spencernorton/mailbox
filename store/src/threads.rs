@@ -68,15 +68,10 @@ fn keys(conn: &Connection, account: Option<AccountId>, sql: &str, value: &str) -
 const NAMED_KEYS: &str = "SELECT key FROM mailboxes WHERE named = 1 AND hidden = 0 \
      AND kind IN ('folder', 'label') AND lower(name) = lower(?1)";
 
-/// The keys of the Trash and Spam of the accounts in question. Gmail
-/// shows trashed and spam mail only in those two lists, so every other
-/// list leaves it out. The keys are few and bound into each query as
-/// constants, which lets SQLite plan against them.
-fn hidden_keys(conn: &Connection, account: Option<AccountId>) -> Result<Vec<i64>> {
+/// The keys of the mailboxes in `role` of the accounts in question.
+fn role_keys(conn: &Connection, account: Option<AccountId>, role: Role) -> Result<Vec<i64>> {
     let by_role = "SELECT key FROM mailboxes WHERE role = ?1";
-    let mut hidden = keys(conn, account, by_role, Role::Trash.as_str())?;
-    hidden.extend(keys(conn, account, by_role, Role::Junk.as_str())?);
-    Ok(hidden)
+    keys(conn, account, by_role, role.as_str())
 }
 
 /// A filter's mail set, resolved.
@@ -87,6 +82,8 @@ struct Resolved {
     /// The Trash and Spam keys a list leaves out: all of them, less the
     /// set's own, since listing the Trash keeps trashed mail.
     hidden: Vec<i64>,
+    /// The set is a Spam, so its rows are junk.
+    junk: bool,
 }
 
 impl Resolved {
@@ -567,9 +564,16 @@ impl ThreadFilter {
                 .map(|s| Named::of(conn, self.account_id, s))
                 .transpose()?,
         };
-        let mut hidden = hidden_keys(conn, self.account_id)?;
+        // Gmail shows trashed and spam mail only in those two lists, so
+        // every other list leaves it out. The keys are few and bound into
+        // each query as constants, which lets SQLite plan against them.
+        let mut hidden = role_keys(conn, self.account_id, Role::Trash)?;
+        let spam = role_keys(conn, self.account_id, Role::Junk)?;
+        hidden.extend(&spam);
+        let mut junk = false;
         if let Some(Named::Mailboxes(own)) = &label {
             hidden.retain(|key| !own.contains(key));
+            junk = spam.iter().any(|key| own.contains(key));
         }
         Ok(Resolved {
             label,
@@ -584,6 +588,7 @@ impl ThreadFilter {
                 .map(|c| Named::Category(c.clone()))
                 .collect(),
             hidden,
+            junk,
         })
     }
 
@@ -1048,6 +1053,7 @@ fn to_summary(row: &Row<'_>) -> rusqlite::Result<ThreadSummary> {
         flag_color: flag_color(row, 10)?,
         from_email: row.get(11)?,
         muted: row.get(12)?,
+        junk: false,
         invitation: row.get(13)?,
         scheduled: false,
         held: false,
@@ -1189,7 +1195,10 @@ fn threads_walking(
         filter.query_walking(resolved, Rows::Threads, &format!("SELECT {COLUMNS}"), &walk);
     Rows::Threads.order(&mut sql, page);
     let mut stmt = conn.prepare_cached(&sql.text)?;
-    let rows = stmt.query_map(params_from_iter(&sql.params), to_summary)?;
+    let rows = stmt.query_map(params_from_iter(&sql.params), |row| {
+        let junk = resolved.junk;
+        to_summary(row).map(|shown| ThreadSummary { junk, ..shown })
+    })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -1245,6 +1254,7 @@ fn to_message_row(row: &Row<'_>) -> rusqlite::Result<ThreadSummary> {
         flag_color: flag_color(row, 10)?,
         from_email: row.get(11)?,
         muted: row.get(12)?,
+        junk: false,
         invitation: row.get(13)?,
         scheduled: false,
         held: false,
@@ -1298,7 +1308,10 @@ fn messages_walking(
     );
     Rows::Messages.order(&mut sql, page);
     let mut stmt = conn.prepare_cached(&sql.text)?;
-    let rows = stmt.query_map(params_from_iter(&sql.params), to_message_row)?;
+    let rows = stmt.query_map(params_from_iter(&sql.params), |row| {
+        let junk = resolved.junk;
+        to_message_row(row).map(|shown| ThreadSummary { junk, ..shown })
+    })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 

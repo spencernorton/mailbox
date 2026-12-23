@@ -372,6 +372,18 @@ impl OpenThread {
             .collect()
     }
 
+    /// The senders whose pictures the page may show. A message in Junk
+    /// shows initials: a forged sender wears no company's logo, and no
+    /// lookup tells the sender's site that the message arrived.
+    pub fn pictured_senders(&self) -> Vec<String> {
+        self.messages
+            .iter()
+            .filter(|m| !m.in_role(Role::Junk))
+            .filter_map(|m| m.from.as_ref().map(|a| a.email.clone()))
+            .filter(|address| !address.is_empty())
+            .collect()
+    }
+
     /// Distinct sender addresses covered by a thread-wide image permission.
     /// An empty entry keeps messages without a sender in the decision.
     pub fn image_senders(&self) -> Vec<String> {
@@ -972,6 +984,14 @@ mod tests {
         open.take_messages(&[first, sent_by("m2", "ann@example.com")]);
         assert!(open.images_allowed);
         assert_eq!(open.image_senders(), ["ann@example.com"]);
+    }
+
+    #[test]
+    fn a_message_in_junk_shows_no_picture_of_its_sender() {
+        let mut junk = sent_by("m2", "offers@example.org");
+        junk.roles.push(mailrs_domain::Role::Junk);
+        let open = thread(vec![sent_by("m1", "ann@example.com"), junk]);
+        assert_eq!(open.pictured_senders(), ["ann@example.com"]);
     }
 
     #[test]

@@ -27,7 +27,7 @@ pub fn inspect(href: &str, text: &str) -> Option<Link> {
     let concern = if href.chars().any(hidden)
         || text
             .chars()
-            .any(|c| hidden(c) && !matches!(c, '\n' | '\r' | '\t'))
+            .any(|c| hidden(c) && !matches!(c, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}'))
     {
         Some(Concern::HiddenCharacters)
     } else if !url.username().is_empty() || url.password().is_some() {
@@ -158,6 +158,12 @@ mod tests {
         let link = inspect("https://exämple.org/path", "Read more").unwrap();
         assert_eq!(link.site, "xn--exmple-cua.org");
         assert_eq!(link.address, "https://xn--exmple-cua.org/path");
+        assert_eq!(link.concern, None);
+    }
+
+    #[test]
+    fn a_line_separator_in_the_text_is_no_alarm() {
+        let link = inspect("https://example.com/", "Read\u{2028}more").unwrap();
         assert_eq!(link.concern, None);
     }
 

@@ -86,6 +86,34 @@ fn web_link(link: &str) -> bool {
         })
 }
 
+/// The words a request to leave a list is made of.
+const REQUEST: [&str; 10] = [
+    "unsubscribe",
+    "unsub",
+    "remove",
+    "leave",
+    "signoff",
+    "optout",
+    "opt",
+    "out",
+    "stop",
+    "list",
+];
+
+/// Whether a request mail holds only the words and codes a list asks for.
+/// The sender wrote it and it goes out in the person's name, so a run that
+/// shows no dialog sends nothing that could read as a message from them:
+/// only the words above, and numbers or hexadecimal codes.
+pub fn only_a_code(subject: &str, body: &str) -> bool {
+    [subject, body].iter().all(|text| {
+        text.split(|c: char| c.is_whitespace() || "-_:=+".contains(c))
+            .all(|piece| {
+                piece.chars().all(|c| c.is_ascii_hexdigit())
+                    || REQUEST.iter().any(|word| piece.eq_ignore_ascii_case(word))
+            })
+    })
+}
+
 /// The request a `mailto:` link describes, when it is one Penguin Mail
 /// will send. It goes from the person's own account, so the link may name
 /// one plain address and no other recipient; a link that names more, in
@@ -409,6 +437,26 @@ mod tests {
             Some(Unsubscribe::Page("http://plain.example/u".into()))
         );
         assert_eq!(choose("", false), None);
+    }
+
+    #[test]
+    fn a_request_mail_with_a_sentence_or_a_link_is_not_only_a_code() {
+        assert!(only_a_code("unsubscribe", "unsubscribe"));
+        assert!(only_a_code("93f2_a7 ", "unsubscribe:93f2-a7=="));
+        assert!(only_a_code("Opt out", ""));
+        for text in [
+            "I resign\ntoday",
+            "I_resign_today",
+            "I-accept-the-offer-of-2026",
+            "IHerebyResign",
+            "IResign2026",
+            "我今天辞职",
+            "https://offer.example/x",
+            "www.offer1.example",
+        ] {
+            assert!(!only_a_code("unsubscribe", text), "{text}");
+            assert!(!only_a_code(text, "unsubscribe"), "{text}");
+        }
     }
 
     /// A request goes from the person's own account, so it may go to one

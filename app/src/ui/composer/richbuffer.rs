@@ -972,6 +972,8 @@ mod tests {
         }
         #[cfg(target_os = "linux")]
         crate::web::check_scheme_after_last_view_closes();
+        #[cfg(target_os = "linux")]
+        crate::web::check_only_a_click_leaves_the_page();
         crate::ui::conversation::check_custom_theme_accent();
         let context = gtk::glib::MainContext::default();
         context.block_on(async {

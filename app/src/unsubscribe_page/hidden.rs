@@ -101,15 +101,41 @@ pub struct State {
     starting: RefCell<Option<oneshot::Sender<()>>>,
     /// Whoever is waiting for the page to finish loading.
     waiting: RefCell<Option<oneshot::Sender<Result<(), String>>>>,
+    /// Whether the address the run was given is on this network itself, as
+    /// a company's own list can be.
+    local: Cell<bool>,
+}
+
+/// Whether `address` names this computer or a device on its network.
+/// Known gap: a public name that resolves to a private address does not
+/// count.
+pub fn on_this_network(address: &str) -> bool {
+    use crate::sender_logos::domain::{is_public_ip, is_reserved_tld};
+    match url::Url::parse(address)
+        .ok()
+        .as_ref()
+        .and_then(url::Url::host)
+    {
+        Some(url::Host::Ipv4(ip)) => !is_public_ip(ip.into()),
+        Some(url::Host::Ipv6(ip)) => !is_public_ip(ip.into()),
+        Some(url::Host::Domain(name)) => name
+            .trim_end_matches('.')
+            .rsplit_once('.')
+            .is_none_or(|(_, last)| is_reserved_tld(last)),
+        None => false,
+    }
 }
 
 impl State {
-    /// Whether the page may go somewhere: while the first page is still
+    /// Whether the page may go to `address`: while the first page is still
     /// settling, and while a submission is on its way. A page that goes
     /// somewhere on its own, once it has been read and before anything
-    /// was pressed, is a page taking the reader out of the run.
-    pub fn may_navigate(&self) -> bool {
-        !self.settled.get() || self.pressing.get()
+    /// was pressed, is a page taking the reader out of the run. A page out
+    /// on the internet never leads to this network, where a router's own
+    /// form would be read and pressed like any other.
+    pub fn may_navigate(&self, address: &str) -> bool {
+        (!self.settled.get() || self.pressing.get())
+            && (self.local.get() || !on_this_network(address))
     }
 
     /// Whether a confirm() the page asks gets OK. The person already said
@@ -296,6 +322,7 @@ impl<E: Engine> Browser for Hidden<E> {
         Box::pin(async move {
             self.state.settled.set(false);
             self.state.pressing.set(false);
+            self.state.local.set(on_this_network(&url));
             let settled = self.watch();
             self.engine.load(&url);
             self.arrive(settled, LIMIT).await?;
@@ -376,6 +403,29 @@ impl<E> Hidden<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_public_page_never_leads_to_this_network() {
+        let state = State::default();
+        for inside in [
+            // A home router's address, written as one number.
+            "http://3232235777/apply",
+            "http://127.0.0.1:631/",
+            "http://[::1]/",
+            "http://localhost:8080/",
+            "http://router/",
+            "http://nas.local/",
+            "http://wiki.intranet/",
+            "http://wiki.private/",
+        ] {
+            assert!(on_this_network(inside), "{inside}");
+            assert!(!state.may_navigate(inside), "{inside}");
+        }
+        assert!(state.may_navigate("https://news.example.com/gone"));
+        // A list on this network may move around in it.
+        state.local.set(true);
+        assert!(state.may_navigate("http://nas.local/lists/gone"));
+    }
 
     /// An engine whose page never answers a script, as one whose script
     /// hangs its web process.

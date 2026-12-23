@@ -1187,23 +1187,23 @@ msgstr ""
 "Claude Code nu este instalat. Instalați-l și conectați-vă, apoi încercați "
 "din nou."
 
-#: app/src/assistant/mod.rs:242
+#: app/src/assistant/mod.rs:256
 msgid "Summarize this conversation"
 msgstr "Rezumă această conversație"
 
-#: app/src/assistant/mod.rs:243
+#: app/src/assistant/mod.rs:257
 msgid "Explain this conversation"
 msgstr "Explică această conversație"
 
-#: app/src/assistant/mod.rs:276
+#: app/src/assistant/mod.rs:290
 msgid "Wait for the conversation to finish loading, then try again."
 msgstr "Așteaptă să se termine încărcarea conversației, apoi încearcă din nou."
 
-#: app/src/assistant/mod.rs:301
+#: app/src/assistant/mod.rs:315
 msgid "This message's headers are too large to analyze."
 msgstr "Antetele acestui mesaj sunt prea mari pentru a fi analizate."
 
-#: app/src/assistant/mod.rs:311
+#: app/src/assistant/mod.rs:325
 msgid "Open a conversation first."
 msgstr "Deschide mai întâi o conversație."
 
@@ -2263,7 +2263,7 @@ msgstr "Prioritare"
 msgid "Penguin Mail keeps syncing with no window open"
 msgstr "Penguin Mail continuă sincronizarea fără nicio fereastră deschisă"
 
-#: app/src/compose.rs:680 app/src/compose.rs:3688
+#: app/src/compose.rs:680 app/src/compose.rs:3689
 msgid "Add at least one recipient."
 msgstr "Adăugați cel puțin un destinatar."
 
@@ -2271,7 +2271,7 @@ msgstr "Adăugați cel puțin un destinatar."
 msgid "“{address}” is not an email address."
 msgstr "„{address}” nu este o adresă de e-mail."
 
-#: app/src/compose.rs:915 app/src/compose.rs:3694
+#: app/src/compose.rs:915 app/src/compose.rs:3695
 msgid "Choose a time in the future"
 msgstr "Alegeți un moment din viitor"
 
@@ -4465,8 +4465,8 @@ msgstr "Acel cont nu este conectat."
 msgid "Could not save: {reason}"
 msgstr "Nu s-a putut salva: {reason}"
 
-#: app/src/protection/draft.rs:212 app/src/ui/window.rs:3349
-#: app/src/ui/window.rs:3372
+#: app/src/protection/draft.rs:212 app/src/ui/window.rs:3353
+#: app/src/ui/window.rs:3376
 msgid "Could not open the draft: {reason}"
 msgstr "Nu s-a putut deschide ciorna: {reason}"
 
@@ -4485,53 +4485,53 @@ msgstr "Rezumă"
 msgid "Explain"
 msgstr "Explică"
 
-#: app/src/render.rs:301 app/src/ui/thread_row.rs:578
+#: app/src/render.rs:305 app/src/ui/thread_row.rs:575
 msgid "Unknown sender"
 msgstr "Expeditor necunoscut"
 
-#: app/src/render.rs:319
+#: app/src/render.rs:323
 msgid "Show or hide this message"
 msgstr "Afișează sau ascunde acest mesaj"
 
-#: app/src/render.rs:321 app/src/ui/contact_card.rs:48
+#: app/src/render.rs:325 app/src/ui/contact_card.rs:48
 msgid "Contact"
 msgstr "Contact"
 
-#: app/src/render.rs:326
+#: app/src/render.rs:330
 msgid "Contact card for {person}"
 msgstr "Fișă de contact pentru {person}"
 
-#: app/src/render.rs:395 app/src/ui/thread_row.rs:205
+#: app/src/render.rs:399 app/src/ui/thread_row.rs:205
 msgid "Invitation"
 msgstr "Invitație"
 
-#: app/src/render.rs:409
+#: app/src/render.rs:413
 msgid "{date}, {time}"
 msgstr "{date}, {time}"
 
-#: app/src/render.rs:430
+#: app/src/render.rs:434
 msgid "Loading…"
 msgstr "Se încarcă…"
 
-#: app/src/render.rs:435
+#: app/src/render.rs:439
 msgid "This message could not be loaded: {reason}"
 msgstr "Acest mesaj nu a putut fi încărcat: {reason}"
 
-#: app/src/render.rs:447
+#: app/src/render.rs:451
 msgid "This message could not be displayed"
 msgstr "Acest mesaj nu a putut fi afișat"
 
-#: app/src/render.rs:449 app/src/ui/conversation.rs:275
+#: app/src/render.rs:453 app/src/ui/conversation.rs:275
 #: app/src/ui/conversation.rs:562 app/src/ui/conversation.rs:668
 #: app/src/ui/toolbar/customize.rs:28
 msgid "View Source"
 msgstr "Vezi sursa"
 
-#: app/src/render.rs:464
+#: app/src/render.rs:468
 msgid "Possible phishing links"
 msgstr "Posibile legături de phishing"
 
-#: app/src/render.rs:466
+#: app/src/render.rs:470
 msgid ""
 "This message contains potentially deceptive links. Check the destination "
 "before opening them."
@@ -4539,106 +4539,106 @@ msgstr ""
 "Acest mesaj conține legături posibil înșelătoare. Verificați destinația "
 "înainte de a le deschide."
 
-#: app/src/render.rs:524 app/src/ui/calendar/quick.rs:546
+#: app/src/render.rs:528 app/src/ui/calendar/quick.rs:546
 msgid "Details"
 msgstr "Detalii"
 
-#: app/src/render.rs:545
+#: app/src/render.rs:549
 msgid "from"
 msgstr "de la"
 
-#: app/src/render.rs:556
+#: app/src/render.rs:560
 msgid "to"
 msgstr "către"
 
-#: app/src/render.rs:570
+#: app/src/render.rs:574
 msgid "delivered-to"
 msgstr "adresă de livrare"
 
-#: app/src/render.rs:573
+#: app/src/render.rs:577
 msgid "cc"
 msgstr "cc"
 
-#: app/src/render.rs:577
+#: app/src/render.rs:581
 msgid "date"
 msgstr "dată"
 
-#: app/src/render.rs:579
+#: app/src/render.rs:583
 msgid "subject"
 msgstr "subiect"
 
-#: app/src/render.rs:581
+#: app/src/render.rs:585
 msgid "mailed-by"
 msgstr "trimis prin"
 
-#: app/src/render.rs:587
+#: app/src/render.rs:591
 msgid "signed-by"
 msgstr "semnat de"
 
-#: app/src/render.rs:591
+#: app/src/render.rs:595
 msgid "security"
 msgstr "securitate"
 
-#: app/src/render.rs:593
+#: app/src/render.rs:597
 msgid "Standard encryption (TLS)"
 msgstr "Criptare standard (TLS)"
 
-#: app/src/render.rs:598
+#: app/src/render.rs:602
 msgid "Not encrypted in transit"
 msgstr "Necriptat în tranzit"
 
-#: app/src/render.rs:636 app/src/ui/composer/mod.rs:2260
+#: app/src/render.rs:640 app/src/ui/composer/mod.rs:2260
 msgid "{count} attachment"
 msgid_plural "{count} attachments"
 msgstr[0] "{count} atașament"
 msgstr[1] "{count} atașamente"
 msgstr[2] "{count} de atașamente"
 
-#: app/src/render.rs:668
+#: app/src/render.rs:672
 msgid "Quick Look"
 msgstr "Previzualizare rapidă"
 
-#: app/src/render.rs:669 app/src/ui/window/attachments.rs:285
+#: app/src/render.rs:673 app/src/ui/window/attachments.rs:285
 #: app/src/ui/window/attachments.rs:451 app/src/ui/window/attachments.rs:457
 #: app/src/ui/window/detached.rs:305
 msgid "Save As…"
 msgstr "Salvează ca…"
 
-#: app/src/render.rs:671
+#: app/src/render.rs:675
 msgid "Open {file}, {size}"
 msgstr "Deschide {file}, {size}"
 
-#: app/src/render.rs:678
+#: app/src/render.rs:682
 msgid "Save {file}…"
 msgstr "Salvează {file}…"
 
-#: app/src/render.rs:685
+#: app/src/render.rs:689
 msgid "Save All ({count})"
 msgid_plural "Save All ({count})"
 msgstr[0] "Salvează tot ({count})"
 msgstr[1] "Salvează tot ({count})"
 msgstr[2] "Salvează tot ({count})"
 
-#: app/src/render.rs:696
+#: app/src/render.rs:700
 msgid "Save every attachment to a folder"
 msgstr "Salvează toate atașamentele într-un dosar"
 
-#: app/src/render.rs:773
+#: app/src/render.rs:777
 msgid "undisclosed recipients"
 msgstr "destinatari nedezvăluiți"
 
-#: app/src/render.rs:776
+#: app/src/render.rs:780
 msgid "{named}, and {count} other"
 msgid_plural "{named}, and {count} others"
 msgstr[0] "{named} și încă {count}"
 msgstr[1] "{named} și încă {count}"
 msgstr[2] "{named} și încă {count}"
 
-#: app/src/render.rs:789
+#: app/src/render.rs:793
 msgid "me"
 msgstr "eu"
 
-#: app/src/render.rs:799 app/src/ui/composer/mod.rs:656
+#: app/src/render.rs:803 app/src/ui/composer/mod.rs:656
 #: app/src/ui/composer/mod.rs:660
 msgid "Show trimmed content"
 msgstr "Afișează conținutul ascuns"
@@ -4753,7 +4753,7 @@ msgstr "Configurați un alt proiect"
 
 #. Translators: Google is a name; keep it as it is.
 #: app/src/route_choice.rs:199 app/src/ui/add_account.rs:3921
-#: app/src/ui/window.rs:3716
+#: app/src/ui/window.rs:3720
 msgid "Set up your own Google project"
 msgstr "Configurați propriul proiect Google"
 
@@ -4928,8 +4928,8 @@ msgstr "API Anthropic"
 msgid "Claude Subscription"
 msgstr "Abonament Claude"
 
-#: app/src/settings/mod.rs:328 app/src/ui/window.rs:4129
-#: app/src/ui/window.rs:4217
+#: app/src/settings/mod.rs:328 app/src/ui/window.rs:4133
+#: app/src/ui/window.rs:4221
 msgid "Assistant"
 msgstr "Asistent"
 
@@ -5358,11 +5358,11 @@ msgstr "Deschide Penguin Mail"
 
 #: app/src/tray.rs:249 app/src/ui/composer/mod.rs:377
 #: app/src/ui/composer/mod.rs:712 app/src/ui/composer/mod.rs:1606
-#: app/src/ui/contact_card.rs:197 app/src/ui/thread_list.rs:571
+#: app/src/ui/contact_card.rs:195 app/src/ui/thread_list.rs:571
 msgid "New Message"
 msgstr "Mesaj nou"
 
-#: app/src/tray.rs:250 app/src/ui/sidebar.rs:2657 app/src/ui/window.rs:4135
+#: app/src/tray.rs:250 app/src/ui/sidebar.rs:2657 app/src/ui/window.rs:4139
 msgid "Check for Mail"
 msgstr "Verifică corespondența"
 
@@ -5380,7 +5380,7 @@ msgstr "Noutăți în {version}"
 msgid "Check for Updates"
 msgstr "Caută actualizări"
 
-#: app/src/tray.rs:266 app/src/ui/window.rs:4156
+#: app/src/tray.rs:266 app/src/ui/window.rs:4160
 #: app/src/ui/window/shortcuts.rs:654
 msgid "Quit"
 msgstr "Ieșire"
@@ -5403,7 +5403,7 @@ msgstr "Noutăți"
 msgid "Website"
 msgstr "Site web"
 
-#: app/src/ui/about.rs:188 app/src/ui/window.rs:4155
+#: app/src/ui/about.rs:188 app/src/ui/window.rs:4159
 msgid "Donate"
 msgstr "Donează"
 
@@ -5411,7 +5411,7 @@ msgstr "Donează"
 msgid "License"
 msgstr "Licență"
 
-#: app/src/ui/about.rs:212 app/src/ui/window.rs:4154
+#: app/src/ui/about.rs:212 app/src/ui/window.rs:4158
 msgid "About Penguin Mail"
 msgstr "Despre Penguin Mail"
 
@@ -5853,12 +5853,12 @@ msgstr "Se caută…"
 msgid "Sign In Again"
 msgstr "Conectare din nou"
 
-#: app/src/ui/add_account.rs:3901 app/src/ui/window.rs:3713
+#: app/src/ui/add_account.rs:3901 app/src/ui/window.rs:3717
 msgid "This copy of Penguin Mail was built without Google sign-in."
 msgstr "Această copie a Penguin Mail a fost compilată fără conectare Google."
 
 #: app/src/ui/add_account.rs:3937 app/src/ui/own_project.rs:761
-#: app/src/ui/preferences/google_route.rs:259 app/src/ui/window.rs:2552
+#: app/src/ui/preferences/google_route.rs:259 app/src/ui/window.rs:2556
 msgid "Open Google Cloud"
 msgstr "Deschide Google Cloud"
 
@@ -5949,13 +5949,13 @@ msgstr "Scrie o ciornă de răspuns la conversația deschisă"
 msgid "Choose a Model"
 msgstr "Alege un model"
 
-#: app/src/ui/assistant.rs:127 app/src/ui/window.rs:4264
-#: app/src/ui/window.rs:4265
+#: app/src/ui/assistant.rs:127 app/src/ui/window.rs:4268
+#: app/src/ui/window.rs:4269
 msgid "Detach"
 msgstr "Detașează"
 
 #: app/src/ui/assistant.rs:128 app/src/ui/key_import.rs:213
-#: app/src/ui/key_import.rs:217 app/src/ui/window.rs:4980
+#: app/src/ui/key_import.rs:217 app/src/ui/window.rs:4984
 msgid "Close"
 msgstr "Închide"
 
@@ -6182,7 +6182,7 @@ msgstr "Editează {server}"
 
 #: app/src/ui/assistant_mcp_prefs.rs:137 app/src/ui/calendar/editor.rs:2116
 #: app/src/ui/composer/mod.rs:2313 app/src/ui/composer/recipients.rs:326
-#: app/src/ui/sender_prefs.rs:215 app/src/ui/window.rs:3876
+#: app/src/ui/sender_prefs.rs:215 app/src/ui/window.rs:3880
 msgid "Remove"
 msgstr "Elimină"
 
@@ -7143,7 +7143,7 @@ msgstr "legătura către întâlnire"
 msgid "The plugin gave no meeting link"
 msgstr "legătura către întâlnire"
 
-#: app/src/ui/calendar/editor.rs:2956 app/src/ui/window/plugins.rs:649
+#: app/src/ui/calendar/editor.rs:2956 app/src/ui/window/plugins.rs:678
 #, fuzzy
 #| msgid "gpg failed: {reason}"
 msgid "Plugin failed: {reason}"
@@ -9278,27 +9278,27 @@ msgstr "Adaugă în dicționar"
 msgid "Ignore"
 msgstr "Ignoră"
 
-#: app/src/ui/contact_card.rs:144 app/src/ui/window/plugins.rs:408
+#: app/src/ui/contact_card.rs:142 app/src/ui/window/plugins.rs:410
 msgid "Email"
 msgstr "E-mail"
 
-#: app/src/ui/contact_card.rs:146
+#: app/src/ui/contact_card.rs:144
 msgid "Other email"
 msgstr "Alt e-mail"
 
-#: app/src/ui/contact_card.rs:167
+#: app/src/ui/contact_card.rs:165
 msgid "Phone"
 msgstr "Telefon"
 
-#: app/src/ui/contact_card.rs:207 app/src/ui/sidebar.rs:1435
+#: app/src/ui/contact_card.rs:205 app/src/ui/sidebar.rs:1435
 msgid "Remove from VIPs"
 msgstr "Elimină din contactele VIP"
 
-#: app/src/ui/contact_card.rs:209
+#: app/src/ui/contact_card.rs:207
 msgid "Add to VIPs"
 msgstr "Adaugă la contactele VIP"
 
-#: app/src/ui/contact_card.rs:220
+#: app/src/ui/contact_card.rs:218
 msgid "All Their Mail"
 msgstr "Toată corespondența lor"
 
@@ -9440,7 +9440,7 @@ msgid "Export…"
 msgstr "Exportă…"
 
 #: app/src/ui/conversation.rs:279 app/src/ui/conversation.rs:672
-#: app/src/ui/window.rs:4145
+#: app/src/ui/window.rs:4149
 msgid "Customize Toolbar…"
 msgstr "Personalizează bara de instrumente…"
 
@@ -10003,7 +10003,7 @@ msgstr ""
 msgid "Allow Hide My Email"
 msgstr "Permite Hide My Email"
 
-#: app/src/ui/hide_my_email.rs:652 app/src/ui/window.rs:4358
+#: app/src/ui/hide_my_email.rs:652 app/src/ui/window.rs:4362
 msgid "Add an account first"
 msgstr "Adăugați mai întâi un cont"
 
@@ -11473,7 +11473,7 @@ msgstr "Mută {account} în jos"
 #: app/src/ui/preferences/dialog.rs:27 app/src/ui/preferences/dialog.rs:33
 #: app/src/ui/preferences/dialog.rs:82 app/src/ui/preferences/dialog.rs:83
 #: app/src/ui/preferences/dialog.rs:353 app/src/ui/preferences/dialog.rs:355
-#: app/src/ui/window.rs:4152 app/src/ui/window/shortcuts.rs:626
+#: app/src/ui/window.rs:4156 app/src/ui/window/shortcuts.rs:626
 msgid "Preferences"
 msgstr "Preferințe"
 
@@ -12051,7 +12051,7 @@ msgstr "Răspuns automat…"
 msgid "Rules…"
 msgstr "Reguli…"
 
-#: app/src/ui/sidebar.rs:2564 app/src/ui/window.rs:4138
+#: app/src/ui/sidebar.rs:2564 app/src/ui/window.rs:4142
 msgid "Hide My Email…"
 msgstr "Hide My Email…"
 
@@ -12431,7 +12431,7 @@ msgstr "Invitație, {sender}, {subject}, {snippet}"
 msgid "{sender}, {subject}, {snippet}"
 msgstr "{sender}, {subject}, {snippet}"
 
-#: app/src/ui/thread_row.rs:656
+#: app/src/ui/thread_row.rs:653
 msgid "On the server, {lines}"
 msgstr "Pe server, {lines}"
 
@@ -12721,7 +12721,7 @@ msgstr "Corespondența nu a putut fi încărcată: {reason}"
 msgid "Added {account}. Downloading mail…"
 msgstr "S-a adăugat {account}. Se descarcă corespondența…"
 
-#: app/src/ui/window.rs:382 app/src/ui/window.rs:3465
+#: app/src/ui/window.rs:382 app/src/ui/window.rs:3469
 msgid "{account} is signed in again."
 msgstr "{account} este din nou conectat."
 
@@ -12881,57 +12881,57 @@ msgstr "Penguin Mail (demonstrație)"
 msgid "Could not read accounts: {reason}"
 msgstr "Conturile nu au putut fi citite: {reason}"
 
-#: app/src/ui/window.rs:2423
+#: app/src/ui/window.rs:2428
 msgid "Could not delete the mail: {reason}"
 msgstr "Corespondența nu a putut fi ștearsă: {reason}"
 
-#: app/src/ui/window.rs:2550
+#: app/src/ui/window.rs:2554
 msgid "Turn On the {service}"
 msgstr "Activați {service}"
 
-#: app/src/ui/window.rs:2783 app/src/ui/window.rs:2786
+#: app/src/ui/window.rs:2787 app/src/ui/window.rs:2790
 msgid "Move to Inbox"
 msgstr "Mută în Mesaje primite"
 
-#: app/src/ui/window.rs:2956 app/src/ui/window.rs:2961
+#: app/src/ui/window.rs:2960 app/src/ui/window.rs:2965
 #, fuzzy
 #| msgid "Search models"
 msgid "Search all folders"
 msgstr "Caută modele"
 
-#: app/src/ui/window.rs:3030
+#: app/src/ui/window.rs:3034
 msgid "Select mail from one account to tag it."
 msgstr "Selectați mesaje dintr-un singur cont pentru a le eticheta."
 
-#: app/src/ui/window.rs:3042
+#: app/src/ui/window.rs:3046
 msgid "This account has no tags yet. Make one in Outlook."
 msgstr "Acest cont nu are încă etichete. Creați una în Outlook."
 
-#: app/src/ui/window.rs:3135
+#: app/src/ui/window.rs:3139
 msgid "Add an account to reply or forward"
 msgstr "Adăugați un cont pentru a răspunde sau a redirecționa"
 
-#: app/src/ui/window.rs:3242
+#: app/src/ui/window.rs:3246
 msgid "Could not include {file}: {reason}"
 msgstr "{file} nu a putut fi inclus: {reason}"
 
-#: app/src/ui/window.rs:3328
+#: app/src/ui/window.rs:3332
 msgid "The server had already sent this message."
 msgstr "Serverul trimisese deja acest mesaj."
 
-#: app/src/ui/window.rs:3333
+#: app/src/ui/window.rs:3337
 msgid "This message was canceled in another app and is no longer in Drafts."
 msgstr "Acest mesaj a fost anulat în altă aplicație și nu mai este în Ciorne."
 
-#: app/src/ui/window.rs:3645
+#: app/src/ui/window.rs:3649
 msgid "Continue in your browser"
 msgstr "Continuați în navigator"
 
-#: app/src/ui/window.rs:3735
+#: app/src/ui/window.rs:3739
 msgid "Get a Release"
 msgstr "Obține o versiune oficială"
 
-#: app/src/ui/window.rs:3862
+#: app/src/ui/window.rs:3866
 msgid ""
 "Could not check for messages the server holds to send later, so {account} "
 "stays: {reason}"
@@ -12939,86 +12939,86 @@ msgstr ""
 "Nu s-a putut verifica dacă serverul păstrează mesaje de trimis mai târziu, "
 "așa că {account} rămâne: {reason}"
 
-#: app/src/ui/window.rs:3873
+#: app/src/ui/window.rs:3877
 msgid "Remove {account}?"
 msgstr "Eliminați {account}?"
 
-#: app/src/ui/window.rs:3892
+#: app/src/ui/window.rs:3896
 msgid "Remove Anyway"
 msgstr "Elimină oricum"
 
-#: app/src/ui/window.rs:3905
+#: app/src/ui/window.rs:3909
 msgid "Removed {account}"
 msgstr "{account} a fost eliminat"
 
-#: app/src/ui/window.rs:3907
+#: app/src/ui/window.rs:3911
 msgid "Could not remove {account}: {reason}"
 msgstr "{account} nu a putut fi eliminat: {reason}"
 
-#: app/src/ui/window.rs:4116
+#: app/src/ui/window.rs:4120
 msgid "Refresh"
 msgstr "Reîmprospătează"
 
-#: app/src/ui/window.rs:4120
+#: app/src/ui/window.rs:4124
 msgid "Show Declined Events"
 msgstr "Arată evenimentele refuzate"
 
-#: app/src/ui/window.rs:4136
+#: app/src/ui/window.rs:4140
 msgid "Add Account…"
 msgstr "Adaugă un cont…"
 
-#: app/src/ui/window.rs:4137
+#: app/src/ui/window.rs:4141
 msgid "New Smart Mailbox…"
 msgstr "Căsuță inteligentă nouă…"
 
-#: app/src/ui/window.rs:4149
+#: app/src/ui/window.rs:4153
 #, fuzzy
 #| msgid "Customize Toolbar…"
 msgid "Customize Mailboxes…"
 msgstr "Personalizează bara de instrumente…"
 
-#: app/src/ui/window.rs:4153 app/src/ui/window/shortcuts.rs:827
+#: app/src/ui/window.rs:4157 app/src/ui/window/shortcuts.rs:827
 msgid "Keyboard Shortcuts"
 msgstr "Scurtături de tastatură"
 
-#: app/src/ui/window.rs:4162 app/src/ui/window.rs:4164
+#: app/src/ui/window.rs:4166 app/src/ui/window.rs:4168
 msgid "Main Menu"
 msgstr "Meniu principal"
 
-#: app/src/ui/window.rs:4229 app/src/ui/window.rs:4230
+#: app/src/ui/window.rs:4233 app/src/ui/window.rs:4234
 msgid "Dock"
 msgstr "Andochează"
 
-#: app/src/ui/window.rs:4359
+#: app/src/ui/window.rs:4363
 msgid "Add a mail account first"
 msgstr "Adăugați mai întâi un cont de e-mail"
 
 #. Translators: {account} is an email address.
-#: app/src/ui/window.rs:4624
+#: app/src/ui/window.rs:4628
 msgid "The calendar and contacts of {account} are connected."
 msgstr "Calendarul și contactele pentru {account} sunt conectate."
 
-#: app/src/ui/window.rs:4740
+#: app/src/ui/window.rs:4744
 msgid "Open a message from the person first"
 msgstr "Deschideți mai întâi un mesaj de la persoana respectivă"
 
-#: app/src/ui/window.rs:4863
+#: app/src/ui/window.rs:4867
 msgid "Penguin Mail shows the new language after a restart"
 msgstr "Penguin Mail afișează noua limbă după o repornire"
 
-#: app/src/ui/window.rs:4865 app/src/update/mod.rs:130
+#: app/src/ui/window.rs:4869 app/src/update/mod.rs:130
 msgid "Restart"
 msgstr "Repornește"
 
-#: app/src/ui/window.rs:4929
+#: app/src/ui/window.rs:4933
 msgid "Show Rules"
 msgstr "Arată regulile"
 
-#: app/src/ui/window.rs:4955
+#: app/src/ui/window.rs:4959
 msgid "Messages That Will Not Download"
 msgstr "Mesaje care nu se descarcă"
 
-#: app/src/ui/window.rs:4957
+#: app/src/ui/window.rs:4961
 msgid ""
 "Penguin Mail could not download these from {address}'s server. It tries "
 "again at each check, except for a message too large to download."
@@ -13471,41 +13471,51 @@ msgstr "Șters. Nu va fi trimis."
 msgid "Deleted. They will not be sent."
 msgstr "Șterse. Nu vor fi trimise."
 
-#: app/src/ui/window/plugins.rs:283 app/src/ui/window/plugins.rs:812
+#: app/src/ui/window/plugins.rs:285 app/src/ui/window/plugins.rs:841
 #, fuzzy
 #| msgid "Unsubscribing"
 msgid "Unsubscribing…"
 msgstr "Se face dezabonarea"
 
-#: app/src/ui/window/plugins.rs:330
+#: app/src/ui/window/plugins.rs:332
 #, fuzzy
 #| msgid "This message has no unsubscribe link"
 msgid "This conversation has no messages to unsubscribe from"
 msgstr "Acest mesaj nu are o legătură de dezabonare"
 
-#: app/src/ui/window/plugins.rs:378
+#: app/src/ui/window/plugins.rs:380
 msgid "No unsubscribe link found"
 msgstr ""
 
-#: app/src/ui/window/plugins.rs:389
+#: app/src/ui/window/plugins.rs:391
 #, fuzzy
 #| msgid "Unsubscribed from {sender}"
 msgid "No unsubscribe link found for {sender}"
 msgstr "V-ați dezabonat de la {sender}"
 
-#: app/src/ui/window/plugins.rs:407
+#: app/src/ui/window/plugins.rs:409
 msgid "One-Click"
 msgstr ""
 
-#: app/src/ui/window/plugins.rs:410
+#: app/src/ui/window/plugins.rs:412
 msgid "Web page"
 msgstr ""
 
-#: app/src/ui/window/plugins.rs:420
+#: app/src/ui/window/plugins.rs:425 app/src/ui/window/plugins.rs:523
+msgid "Needs manual confirmation"
+msgstr ""
+
+#: app/src/ui/window/plugins.rs:431
+msgid ""
+"{sender} wants a written request. Open the message and press Unsubscribe to "
+"read it first."
+msgstr ""
+
+#: app/src/ui/window/plugins.rs:449
 msgid "Unsubscribe email waiting in Outbox"
 msgstr ""
 
-#: app/src/ui/window/plugins.rs:432 app/src/ui/window/senders.rs:159
+#: app/src/ui/window/plugins.rs:461 app/src/ui/window/senders.rs:159
 msgid ""
 "The request to leave {sender} waits in the Outbox. It goes out as soon as it "
 "can."
@@ -13513,21 +13523,17 @@ msgstr ""
 "Cererea de dezabonare de la {sender} așteaptă în „De trimis”. Va fi trimisă "
 "cât mai curând posibil."
 
-#: app/src/ui/window/plugins.rs:455
+#: app/src/ui/window/plugins.rs:484
 #, fuzzy
 #| msgid "Unsubscribed from {sender}"
 msgid "Unsubscribed ({method})"
 msgstr "V-ați dezabonat de la {sender}"
 
-#: app/src/ui/window/plugins.rs:494
-msgid "Needs manual confirmation"
-msgstr ""
-
-#: app/src/ui/window/plugins.rs:506
+#: app/src/ui/window/plugins.rs:535
 msgid "{sender} needs confirmation on its unsubscribe page"
 msgstr ""
 
-#: app/src/ui/window/plugins.rs:514
+#: app/src/ui/window/plugins.rs:543
 #, fuzzy
 #| msgid "gpg failed: {reason}"
 msgid "Failed: {reason}"
@@ -14117,27 +14123,27 @@ msgstr[1] "Au fost șterse {count} mesaje din coșul de gunoi pentru {account}"
 msgstr[2] ""
 "Au fost șterse {count} de mesaje din coșul de gunoi pentru {account}"
 
-#: app/src/unsubscribe_page.rs:183
+#: app/src/unsubscribe_page.rs:184
 msgid "the page took longer than 20 seconds"
 msgstr "pagina a durat mai mult de 20 de secunde"
 
-#: app/src/unsubscribe_page.rs:185
+#: app/src/unsubscribe_page.rs:186
 msgid "the page did not load: {reason}"
 msgstr "pagina nu s-a încărcat: {reason}"
 
-#: app/src/unsubscribe_page.rs:189
+#: app/src/unsubscribe_page.rs:190
 msgid "the page could not be read: {reason}"
 msgstr "pagina nu a putut fi citită: {reason}"
 
-#: app/src/unsubscribe_page.rs:192
+#: app/src/unsubscribe_page.rs:193
 msgid "the page changed while it was waiting to be asked"
 msgstr "pagina s-a schimbat în timp ce aștepta să fie întrebată"
 
-#: app/src/unsubscribe_page/hidden.rs:245
+#: app/src/unsubscribe_page/hidden.rs:271
 msgid "the view went away"
 msgstr "vizualizarea a dispărut"
 
-#: app/src/unsubscribe_page/hidden.rs:343
+#: app/src/unsubscribe_page/hidden.rs:370
 msgid "the plan would type something other than the address"
 msgstr "planul ar fi tastat altceva decât adresa"
 
@@ -15426,6 +15432,17 @@ msgstr "Marchează ca nefiind spam"
 msgid "Move to {folder}"
 msgstr "Mută în {folder}"
 
+#~ msgid ""
+#~ "Turn on the automatic reply for {account}{dates}?\n"
+#~ "\n"
+#~ "“{subject}”\n"
+#~ "{body}"
+#~ msgstr ""
+#~ "Activați răspunsul automat pentru {account}{dates}?\n"
+#~ "\n"
+#~ "„{subject}”\n"
+#~ "{body}"
+
 #~ msgid "Delete a rule from {account}?"
 #~ msgstr "Ștergeți o regulă din {account}?"
 
@@ -15617,3 +15634,12 @@ msgstr "Mută în {folder}"
 #~ msgstr[0] "{count} cont Gmail are nevoie de o nouă metodă de conectare"
 #~ msgstr[1] "{count} conturi Gmail au nevoie de o nouă metodă de conectare"
 #~ msgstr[2] "{count} de conturi Gmail au nevoie de o nouă metodă de conectare"
+
+#~ msgid "Change “{title}” on the calendar for {account}?"
+#~ msgstr "Modificați „{title}” în calendarul pentru {account}?"
+
+#~ msgid "Delete “{title}” from the calendar for {account}?"
+#~ msgstr "Ștergeți „{title}” din calendarul pentru {account}?"
+
+#~ msgid "New text in place of the old"
+#~ msgstr "Text nou în locul celui vechi"

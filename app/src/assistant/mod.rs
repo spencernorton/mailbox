@@ -200,11 +200,25 @@ pub fn assistant_toggle(ai: &AiSettings, panel_open: bool) -> AssistantToggle {
 /// `text` with every character a label would hide or misread swapped for a
 /// visible `⟨U+XXXX⟩` mark: control characters (GTK stops reading at a zero
 /// byte) and the invisible and direction-changing ones. Line breaks and tabs
-/// stay. Every approval question goes through this before it is shown.
+/// stay, but a long run of blanks ends in `⟨…⟩`: it would push what follows
+/// out of sight. Every approval question goes through this before it is
+/// shown.
 pub fn show_marks(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
+    let mut blank = 0;
     for c in text.chars() {
-        if mailrs_mime::is_hidden(c) && !matches!(c, '\n' | '\r' | '\t') {
+        blank = match c {
+            '\n' | '\r' | '\t' => blank + 10,
+            _ if c.is_whitespace() => blank + 1,
+            // The Hangul fillers and the empty Braille cell draw blank too.
+            '\u{115f}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}' => blank + 1,
+            _ => 0,
+        };
+        if blank > 40 {
+            if !shown.ends_with("⟨…⟩") {
+                shown.push_str("⟨…⟩");
+            }
+        } else if mailrs_mime::is_hidden(c) && !matches!(c, '\n' | '\r' | '\t') {
             shown.push_str(&format!("⟨U+{:04X}⟩", c as u32));
         } else {
             shown.push(c);
@@ -326,6 +340,12 @@ mod tests {
         assert_eq!(show_marks("Minutes\u{0}x"), "Minutes⟨U+0000⟩x");
         assert_eq!(show_marks("a\u{202E}b\u{200B}"), "a⟨U+202E⟩b⟨U+200B⟩");
         assert_eq!(show_marks("one\n\ttwo é"), "one\n\ttwo é");
+        assert_eq!(show_marks("a\u{2028}b"), "a⟨U+2028⟩b");
+        let padded = |blank: &str| show_marks(&format!("Lunch{}Guests", blank.repeat(400)));
+        assert_eq!(padded("\n"), "Lunch\n\n\n\n⟨…⟩Guests");
+        let braille = "\n\u{2800}".repeat(3);
+        assert_eq!(padded("\n\u{2800}"), format!("Lunch{braille}⟨…⟩Guests"));
+        assert_eq!(padded(" \u{a0}").chars().count(), 5 + 40 + 3 + 6);
     }
 
     #[test]

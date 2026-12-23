@@ -502,10 +502,9 @@ impl ThreadRun {
         }
         thread.unsubscribed = left;
         let senders = thread.senders();
-        let named: Vec<String> = senders.iter().filter(|s| !s.is_empty()).cloned().collect();
         thread.images_always_allowed = self.desk.images_always_allowed();
         thread.images_allowed = self.desk.images_allowed(&senders);
-        thread.photos = self.desk.photos(&named);
+        thread.photos = self.desk.photos(&thread.pictured_senders());
         thread.flag_color = summary.flag_color;
         let vip = thread
             .other_sender()

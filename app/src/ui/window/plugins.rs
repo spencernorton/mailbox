@@ -20,8 +20,10 @@ use crate::plugins::{
 use crate::ui::Mailbox;
 use crate::ui::conversation::ConversationView;
 use crate::ui::unsubscribe::{self, summary};
-use crate::unsubscribe::{Unsubscribe, choose_with_body};
-use crate::unsubscribe_page::{Adviser, Outcome, PageBrowser, finish, model_adviser, prepare};
+use crate::unsubscribe::{Unsubscribe, choose_with_body, only_a_code};
+use crate::unsubscribe_page::{
+    Adviser, Outcome, PageBrowser, finish, model_adviser, on_this_network, prepare,
+};
 
 impl MainWindow {
     /// What the enabled plugins add, read from the registry once.
@@ -411,7 +413,34 @@ impl MainWindow {
                     }
                 };
 
+                // This run shows no dialog. Words the sender chose, and a page
+                // on this network, wait for the person instead.
                 let outcome = match &method {
+                    Unsubscribe::Email { subject, body, .. } if !only_a_code(subject, body) => {
+                        this.finish_plugin_items(
+                            &plugin_id,
+                            &folder_id,
+                            finished,
+                            "needs_review",
+                            &gettext("Needs manual confirmation"),
+                            None,
+                        )
+                        .await;
+                        this.toast(&fill(
+                            &gettext(
+                                "{sender} wants a written request. Open the message and press Unsubscribe to read it first.",
+                            ),
+                            &[("sender", &sender)],
+                        ));
+                        continue;
+                    }
+                    Unsubscribe::OneClick(url)
+                    | Unsubscribe::Page(url)
+                    | Unsubscribe::BodyLink(url)
+                        if on_this_network(url) && !this.core.demo =>
+                    {
+                        Outcome::OpenInBrowser(url.clone())
+                    }
                     Unsubscribe::OneClick(_) | Unsubscribe::Email { .. } => {
                         match this.leave_list(account_id, method.clone(), &address).await {
                             Left::Ended(outcome) => outcome,

@@ -8,7 +8,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
-use mailrs_domain::{Address, MessageBody, MessageMeta, Provenance, ReadReport};
+use mailrs_domain::{Address, MessageBody, MessageMeta, Provenance, ReadReport, Role};
 
 use crate::format::{avatar_hue, full_date, header_date, human_size, initials};
 use crate::quoted;
@@ -191,7 +191,7 @@ pub fn head(conversation: &Head, theme: &Theme) -> String {
     let _ = write!(
         html,
         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'none'; \
-         style-src 'unsafe-inline'{remote}; img-src data: mailrs-cid:{remote}; font-src data:{remote}\">"
+         style-src 'unsafe-inline'{remote}; img-src data: mailrs-cid:{remote}; font-src data:{remote}; form-action 'none'; base-uri 'none'\">"
     );
     let _ = write!(html, "<style>{}</style></head><body>", page_css(theme));
     html.push_str("<div id=\"mailrs-link-preview\" role=\"status\" aria-live=\"polite\" aria-atomic=\"true\" hidden></div>");
@@ -249,9 +249,13 @@ impl<'a> Face<'a> {
     }
 }
 
-/// The address a message's face stands for.
+/// The address a message's face stands for. A message in Junk has none,
+/// since its sender may be forged.
 pub fn sender_address(meta: &MessageMeta) -> &str {
-    meta.from.as_ref().map_or("", |from| from.email.as_str())
+    match &meta.from {
+        Some(from) if !meta.in_role(Role::Junk) => &from.email,
+        _ => "",
+    }
 }
 
 /// The face of a message from `address`, after messages from `earlier`.

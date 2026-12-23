@@ -13,6 +13,17 @@ pub struct WebkitEngine {
     view: webkit::WebView,
 }
 
+/// Where a navigation asks to go.
+fn address(decision: &webkit::PolicyDecision) -> String {
+    decision
+        .downcast_ref::<webkit::NavigationPolicyDecision>()
+        .and_then(|navigation| navigation.navigation_action())
+        .and_then(|action| action.request())
+        .and_then(|request| request.uri())
+        .map(|uri| uri.to_string())
+        .unwrap_or_default()
+}
+
 impl Drop for WebkitEngine {
     fn drop(&mut self) {
         // A script a hung page never answers holds the view, so only ending the process frees it.
@@ -92,7 +103,7 @@ impl Engine for WebkitEngine {
                     decision.ignore();
                     true
                 }
-                Kind::NavigationAction if !navigating.may_navigate() => {
+                Kind::NavigationAction if !navigating.may_navigate(&address(decision)) => {
                     decision.ignore();
                     true
                 }
