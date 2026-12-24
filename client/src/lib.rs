@@ -37,6 +37,7 @@ pub mod offered;
 pub mod open_thread;
 pub mod own_project;
 pub mod packaging;
+pub mod parcels;
 pub mod permission;
 pub mod pgp;
 pub mod plugins;

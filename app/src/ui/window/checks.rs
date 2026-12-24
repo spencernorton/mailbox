@@ -46,6 +46,7 @@ pub(crate) async fn run() {
     letters_leave_a_dialog_alone(&win).await;
     a_click_on_mail_brings_the_mail_space_up(&win).await;
     a_thread_no_row_holds_still_opens(&win).await;
+    a_page_hides_the_mail_until_something_asks_for_it(&win).await;
     leaving_the_queue_keeps_what_was_opened_since(&win);
     going_back_drops_the_conversation_on_its_way(&win);
     the_first_screen_copies_the_keyring_command(&win).await;
@@ -148,6 +149,48 @@ async fn a_thread_no_row_holds_still_opens(win: &std::rc::Rc<MainWindow>) {
         win.conversation.loading_target(),
         win.conversation.read(|open| open.target())
     );
+}
+
+/// Packages takes the place of the list and the conversation. No key of
+/// theirs reaches them there, and a search, a thread and the inbox bring
+/// them back.
+async fn a_page_hides_the_mail_until_something_asks_for_it(win: &std::rc::Rc<MainWindow>) {
+    let none = gdk::ModifierType::empty();
+    let child = || win.spaces.visible_child_name().map(String::from);
+    let packages = || child().as_deref() == Some("packages");
+    let mail = || child().as_deref() == Some("mail") && !win.on_page();
+    win.conversation.show(opened("b"), false);
+    win.show_parcel(None);
+    assert!(wait_for(packages).await, "{:?} is on screen", child());
+    assert!(win.on_page());
+    assert_eq!(win.space(), Space::Mail, "it is one of the mailboxes");
+    assert!(
+        win.conversation.read(|_| ()).is_none(),
+        "a conversation nobody sees stays open"
+    );
+    for key in [gdk::Key::e, gdk::Key::BackSpace, gdk::Key::r] {
+        assert_eq!(
+            win.letter_pressed(key, none),
+            gtk::glib::Propagation::Proceed,
+            "{key:?} went to mail the page hides"
+        );
+    }
+    win.show_space(Space::Calendar);
+    win.show_space(Space::Mail);
+    assert!(packages(), "the switch goes back to the page");
+
+    win.open_search();
+    assert!(wait_for(mail).await, "a search needs the list");
+    win.list.search_entry.set_text("lease");
+    assert!(win.list.search_open());
+    win.show_parcel(None);
+    assert!(wait_for(packages).await);
+    assert!(!win.list.search_open(), "the search stays behind");
+    gtk::glib::timeout_future(Duration::from_millis(600)).await;
+    assert!(packages(), "what was typed still ran a search");
+    win.reveal(1, "no-such-row".to_string(), Reveal::Read);
+    assert!(wait_for(mail).await, "a thread needs the conversation");
+    win.conversation.leave();
 }
 
 /// The queue ending for a message the reader left does not close the one

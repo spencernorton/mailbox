@@ -564,6 +564,7 @@ pub(crate) async fn tick(
     let local = sync.services().mail.capabilities().local_mailboxes;
     if local && Instant::now() >= *next_prune {
         sync.refresh_labels().await?;
+        sync.prune_parcels(now_millis()).await?;
         *next_prune = Instant::now() + PRUNE_INTERVAL;
         sync.set_checked_at(now_millis()).await?;
     }
@@ -579,15 +580,16 @@ pub(crate) async fn tick(
     // After the look at new mail, so a longer window never holds it up.
     sync.follow_window().await?;
     if local {
-        // Mail that lives only in the store is read for bookings too, from
-        // the store; there is nothing to prefetch or prune.
-        return reading_for_bookings(sync).await;
+        // Mail that lives only in the store is read for bookings and parcels
+        // too, from the store; there is no mail to prefetch or prune.
+        return Ok(reading_for_bookings(sync).await? | reading_for_parcels(sync).await?);
     }
     // Also after the look at new mail, for the same reason.
     sync.list_mailboxes_once().await?;
     if Instant::now() >= *next_prune {
         sync.prune(now_millis()).await?;
         sync.prune_bookings(now_millis()).await?;
+        sync.prune_parcels(now_millis()).await?;
         sync.reconcile_inbox().await?;
         sync.refresh_labels().await?;
         *next_prune = Instant::now() + PRUNE_INTERVAL;
@@ -598,7 +600,8 @@ pub(crate) async fn tick(
     }
     // One step at every pass, beside the search index's backlog below: that
     // can run for hours, and a trip or a parcel should not wait for it.
-    let more = reading_for_bookings(sync).await?;
+    // Parcels first, since their news is of the hour.
+    let more = reading_for_parcels(sync).await? | reading_for_bookings(sync).await?;
     // After the window is whole, and before the older mail, so the mail a
     // search most often looks for has its words first.
     if sync.recent_words_step().await? {
@@ -619,19 +622,33 @@ pub(crate) async fn tick(
         || more)
 }
 
-/// One step of reading mail for bookings. A failure is logged and the tick
-/// goes on, so a body that will not come never holds up the prefetch; a
-/// sign-in that needs care is the exception, since the prefetch would meet
-/// it too.
+/// One step of reading mail for bookings, see [`read_on`].
 async fn reading_for_bookings(sync: &AccountSync) -> Result<bool, SyncError> {
-    match sync.bookings_step().await {
+    read_on(sync, "bookings", sync.bookings_step().await)
+}
+
+/// One step of reading mail for parcels, see [`read_on`].
+async fn reading_for_parcels(sync: &AccountSync) -> Result<bool, SyncError> {
+    read_on(sync, "parcels", sync.parcels_step().await)
+}
+
+/// What a tick makes of one step of reading mail. A failure is logged and
+/// the tick goes on, so a body that will not come never holds up the
+/// prefetch; a sign-in that needs care is the exception, since the prefetch
+/// would meet it too.
+fn read_on(
+    sync: &AccountSync,
+    reading: &str,
+    step: Result<bool, SyncError>,
+) -> Result<bool, SyncError> {
+    match step {
         Err(
             err @ SyncError::Backend(
                 crate::BackendError::NeedsReauth | crate::BackendError::NeedsPermission,
             ),
         ) => Err(err),
         Err(err) => {
-            tracing::debug!(account = sync.account_id(), %err, "reading for bookings failed");
+            tracing::debug!(account = sync.account_id(), %err, reading, "reading arrived mail failed");
             Ok(false)
         }
         Ok(more) => Ok(more),

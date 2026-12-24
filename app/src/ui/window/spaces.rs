@@ -11,8 +11,9 @@ use mailrs_domain::translate::{fill, gettext};
 use mailrs_store::calendar as store;
 use mailrs_sync::calendar_copy::{Refreshed, TurnedDown};
 
-use super::shortcuts::{CalendarKey, Route, calendar_key, route};
+use super::shortcuts::{CalendarKey, Route, calendar_key, page_route, route};
 use super::{MainWindow, toast_title};
+use crate::ui::Mailbox;
 use crate::ui::calendar::range::ViewKind;
 use mailrs_client::settings::{Change, Space};
 
@@ -58,8 +59,14 @@ fn turned_down_words(turned_down: &TurnedDown) -> String {
     }
 }
 
+/// Whether a mailbox is a page of the app's own, such as Packages, rather
+/// than a list of mail.
+pub(super) fn is_page(mailbox: &Mailbox) -> bool {
+    matches!(mailbox, Mailbox::Plugin(plugin) if plugin.page)
+}
+
 impl MainWindow {
-    /// The space on screen.
+    /// The space on screen. A page of the app's own is part of the mail.
     pub(super) fn space(&self) -> Space {
         match self.spaces.visible_child_name().as_deref() {
             Some("calendar") => Space::Calendar,
@@ -69,10 +76,29 @@ impl MainWindow {
         }
     }
 
+    /// Where a main window action goes from what is on screen.
+    pub(super) fn route(&self, name: &str) -> Route {
+        match self.space() {
+            Space::Mail if self.on_page() => page_route(name),
+            space => route(space, name),
+        }
+    }
+
+    /// Runs an action that [`Self::route`] sends away from the mail.
+    pub(super) fn run_elsewhere(self: &Rc<Self>, to: Route, name: &str) {
+        match to {
+            Route::Calendar => self.calendar.focus_search(),
+            Route::Contacts => self.contacts_page_key(name),
+            Route::Tasks => self.tasks.focus_search(),
+            Route::Page => self.packages.undo(),
+            Route::Run | Route::Skip => {}
+        }
+    }
+
     /// Whether a main window action runs while the space on screen shows,
     /// for the actions installed outside [`super::shortcuts::MAIN_ACTIONS`].
     pub(super) fn runs_here(&self, name: &str) -> bool {
-        route(self.space(), name) == Route::Run
+        self.route(name) == Route::Run
     }
 
     /// Shows `space` through the switch, which then shows it and
@@ -103,6 +129,42 @@ impl MainWindow {
         self.show_space(Space::Mail);
     }
 
+    /// Whether the mailbox chosen in the sidebar is a page of the app's own.
+    pub(super) fn on_page(&self) -> bool {
+        is_page(&self.shown())
+    }
+
+    /// What stands beside the sidebar in the mail: the page, or the list
+    /// and the conversation.
+    fn mail_child(&self) -> &'static str {
+        match self.on_page() {
+            true => "packages",
+            false => "mail",
+        }
+    }
+
+    /// Shows the page or the mail, as the mailbox on screen asks for.
+    pub(super) fn follow_page(&self) {
+        let child = self.mail_child();
+        if self.space() != Space::Mail || self.spaces.visible_child_name().as_deref() == Some(child)
+        {
+            return;
+        }
+        self.spaces.set_visible_child_name(child);
+        self.rearrange_room();
+        if self.on_page() {
+            self.packages.shown();
+        }
+    }
+
+    /// Goes from a page to the inbox, for whatever needs the list or the
+    /// conversation.
+    pub(super) fn leave_page(self: &Rc<Self>) {
+        if self.on_page() {
+            self.show_mailbox(Mailbox::Unified(crate::ui::Standard::Inbox));
+        }
+    }
+
     /// Shows what the switch picked and remembers it for the next start.
     fn space_picked(self: &Rc<Self>) {
         let space = match self.sidebar.switch.active_name().as_deref() {
@@ -116,8 +178,11 @@ impl MainWindow {
         }
         match space {
             Space::Mail => {
-                self.spaces.set_visible_child_name("mail");
+                self.spaces.set_visible_child_name(self.mail_child());
                 self.sidebar.show_mail();
+                if self.on_page() {
+                    self.packages.shown();
+                }
             }
             Space::Calendar => {
                 self.spaces.set_visible_child_name("calendar");

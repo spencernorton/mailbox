@@ -44,6 +44,7 @@ mod muted_replies;
 mod newsletters;
 mod outbox;
 mod outgoing_heap;
+mod parcels;
 mod parity;
 mod pop3;
 mod pop3_check;

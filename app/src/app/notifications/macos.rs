@@ -181,9 +181,10 @@ fn report(error: *mut NSError) {
 
 fn options(action: Action) -> UNNotificationActionOptions {
     match action {
-        Action::Mail(notify::Button::Reply) | Action::OpenMail | Action::OpenEvent => {
-            UNNotificationActionOptions::Foreground
-        }
+        Action::Mail(notify::Button::Reply)
+        | Action::OpenMail
+        | Action::OpenEvent
+        | Action::ParcelMail => UNNotificationActionOptions::Foreground,
         _ => UNNotificationActionOptions::empty(),
     }
 }
@@ -209,7 +210,11 @@ fn categories() -> Vec<Retained<UNNotificationCategory>> {
         .map(|buttons| [vec![code], buttons.clone()].concat())
         .collect();
     layouts.extend(with_code);
-    layouts.extend([vec![Action::Join, Action::Snooze], vec![Action::Snooze]]);
+    layouts.extend([
+        vec![Action::Join, Action::Snooze],
+        vec![Action::Snooze],
+        vec![Action::ParcelMail],
+    ]);
     layouts
         .iter()
         .map(|buttons| {
@@ -316,7 +321,7 @@ mod tests {
             .iter()
             .map(|category| category.identifier().to_string())
             .collect();
-        assert_eq!(ids.len(), 29);
+        assert_eq!(ids.len(), 30);
         for category in all {
             let buttons: Vec<Action> =
                 serde_json::from_str(&category.identifier().to_string()).unwrap();

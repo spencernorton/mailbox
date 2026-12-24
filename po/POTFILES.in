@@ -49,6 +49,8 @@ client/src/open_thread/run/receipt.rs
 client/src/open_thread/run/translation.rs
 client/src/own_project.rs
 client/src/packaging.rs
+client/src/parcels.rs
+client/src/parcels/news.rs
 client/src/permission.rs
 client/src/pgp.rs
 client/src/protection/saving.rs
@@ -126,6 +128,8 @@ app/src/ui/mod.rs
 app/src/ui/moving.rs
 app/src/ui/notices.rs
 app/src/ui/own_project.rs
+app/src/ui/packages/mod.rs
+app/src/ui/packages/rows.rs
 app/src/ui/permission.rs
 app/src/ui/pgp.rs
 app/src/ui/preferences.rs
@@ -308,6 +312,7 @@ client/src/plugins/auto_unsubscribe.rs
 client/src/plugins/external.rs
 client/src/plugins/meetings.rs
 client/src/plugins/mod.rs
+client/src/plugins/packages.rs
 app/src/ui/calendar/colour_pick.rs
 app/src/ui/calendar/free_busy.rs
 app/src/ui/calendar/menu.rs

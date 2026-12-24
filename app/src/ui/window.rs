@@ -115,6 +115,7 @@ mod triage;
 mod undo_send;
 
 pub use notice::Notice;
+use spaces::is_page;
 
 /// Bodies fetched at once when a thread opens. Each one is a 5-unit Gmail
 /// call and an account may spend 250 units a second.
@@ -166,6 +167,7 @@ pub struct MainWindow {
     /// The Contacts space.
     pub contacts: Rc<super::contacts::Contacts>,
     pub tasks: Rc<super::tasks::Tasks>,
+    pub packages: Rc<super::packages::Packages>,
     /// Preferences while it is open, so another press brings it back
     /// rather than stacking a second one.
     preferences: RefCell<Option<Rc<super::preferences::dialog::Dialog>>>,
@@ -631,6 +633,7 @@ impl MainWindow {
                     .0
                     .max(self.nav.min_sidebar_width() as i32);
                 let active = match self.space() {
+                    Space::Mail if self.on_page() => FOLDED_SPACE_MIN,
                     Space::Mail => list + reading,
                     Space::Calendar => calendar,
                     Space::Contacts | Space::Tasks => FOLDED_SPACE_MIN,
@@ -975,6 +978,30 @@ impl MainWindow {
                 )
             };
             spaces.add_named(&tasks.page, Some("tasks"));
+            let packages = {
+                let (open, settings, changed) = (weak.clone(), weak.clone(), weak.clone());
+                super::packages::Packages::new(
+                    app,
+                    super::packages::Hooks {
+                        open_mail: Box::new(move |account_id, thread_id| {
+                            if let Some(win) = open.upgrade() {
+                                win.open_invitation_mail(account_id, thread_id);
+                            }
+                        }),
+                        settings: Box::new(move || {
+                            if let Some(win) = settings.upgrade() {
+                                win.show_preferences_page("plugins");
+                            }
+                        }),
+                        changed: Box::new(move || {
+                            if let Some(win) = changed.upgrade() {
+                                win.refresh_counts();
+                            }
+                        }),
+                    },
+                )
+            };
+            spaces.add_named(&packages.page, Some("packages"));
             let split = adw::OverlaySplitView::builder()
                 .sidebar_width_unit(adw::LengthUnit::Px)
                 .sidebar(&sidebar.page)
@@ -1037,6 +1064,7 @@ impl MainWindow {
             calendar.sidebar_button.set_visible(true);
             tasks.sidebar_button.set_visible(true);
             contacts.sidebar_button.set_visible(true);
+            packages.sidebar_button.set_visible(true);
             nav.bind_property("collapsed", &conversation.sidebar_button, "visible")
                 .sync_create()
                 .build();
@@ -1062,6 +1090,11 @@ impl MainWindow {
                 .build();
             split
                 .bind_property("show-sidebar", &contacts.sidebar_button, "active")
+                .bidirectional()
+                .sync_create()
+                .build();
+            split
+                .bind_property("show-sidebar", &packages.sidebar_button, "active")
                 .bidirectional()
                 .sync_create()
                 .build();
@@ -1218,7 +1251,7 @@ impl MainWindow {
                         .as_deref()
                     {
                         Some("calendar") => Some(calendar),
-                        Some("contacts" | "tasks") => Some(FOLDED_SPACE_MIN),
+                        Some("contacts" | "tasks" | "packages") => Some(FOLDED_SPACE_MIN),
                         _ => None,
                     };
                     let needs = room::Needs {
@@ -1382,6 +1415,7 @@ impl MainWindow {
                 about: RefCell::new(None),
                 contacts,
                 tasks,
+                packages,
                 preferences: RefCell::new(None),
                 keyring_banner,
                 stack,
@@ -1806,6 +1840,12 @@ impl MainWindow {
                 });
             }
             ChangeEvent::NewMail { .. } => self.listing.everything(),
+            ChangeEvent::ParcelsChanged => {
+                if self.on_page() {
+                    self.packages.reload();
+                }
+                self.refresh_counts();
+            }
             ChangeEvent::WriteFailed { message, .. } => self.toast(message),
             // Gmail can hold a bulk change up for the best part of a
             // minute. Say so, or the window looks stuck and the reader
@@ -2319,6 +2359,7 @@ impl MainWindow {
             }
         }
         if redraw.follow {
+            self.follow_page();
             let mailbox = self.shown();
             self.list
                 .set_show_accounts(mailbox.account().is_none() && self.mail_accounts().len() > 1);
@@ -2364,6 +2405,7 @@ impl MainWindow {
     }
 
     fn open_thread(self: &Rc<Self>, summary: ThreadSummary) {
+        self.leave_page();
         self.nav.set_show_content(true);
         self.follow_sender_actions(summary.account_id);
         if self.conversation.is_showing_row(&summary) {
@@ -5027,6 +5069,8 @@ impl MainWindow {
     /// (see `ui::add_account::preview`), `MAILRS_DEMO_FIRST_RUN` shows the
     /// first-run page over the sample accounts, and
     /// `MAILRS_DEMO_PREFERENCES` opens Preferences on a page by name,
+    /// `MAILRS_DEMO_PACKAGES` shows the Packages page, with the details of
+    /// the parcel at that position when it is a number,
     /// and `MAILRS_DEMO_ACTION` activates a window action such as
     /// `shortcuts`, or one with a target such as `account-rules(int64
     /// 1)`. With a thread to open, the action waits for it, so
@@ -5058,6 +5102,14 @@ impl MainWindow {
                 let tasks = Rc::clone(&this.tasks);
                 glib::timeout_add_local_once(std::time::Duration::from_millis(1500), move || {
                     tasks.demo_script(&mode);
+                });
+            }
+            if let Ok(position) = std::env::var("MAILRS_DEMO_PACKAGES") {
+                let win = Rc::clone(&this);
+                // The mail behind the parcels is read just after the start.
+                glib::timeout_add_local_once(std::time::Duration::from_millis(1500), move || {
+                    win.show_parcel(None);
+                    win.packages.demo_open(position.parse().ok());
                 });
             }
             if let Ok(query) = std::env::var("MAILRS_DEMO_SEARCH") {
@@ -5292,6 +5344,30 @@ impl MainWindow {
     pub fn show_task_by_id(self: &Rc<Self>, id: i64) {
         self.show_space(mailrs_client::settings::Space::Tasks);
         self.tasks.show_task(id);
+    }
+
+    /// Opens the Packages page, with one parcel's details when `id` names
+    /// it. A click on a package's notification lands here.
+    pub fn show_parcel(self: &Rc<Self>, id: Option<i64>) {
+        self.show_mail();
+        let page = self.plugin_contributions().folders.into_iter();
+        // The plugin may have been turned off since the notification.
+        let Some(page) = page.map(Mailbox::Plugin).find(is_page) else {
+            return;
+        };
+        if self.shown() != page {
+            self.sidebar.select(&page);
+            self.show_mailbox(page);
+        }
+        if let Some(id) = id {
+            self.packages.show_parcel(id);
+        }
+    }
+
+    /// Opens the mail a package's notification is about.
+    pub(crate) fn open_parcel_mail(self: &Rc<Self>, account_id: AccountId, thread_id: String) {
+        self.show_mail();
+        self.open_invitation_mail(account_id, thread_id);
     }
 
     /// Draws the strip of each open task made from the open conversation
@@ -6520,6 +6596,7 @@ mod tests {
             empty_title: String::new(),
             empty_description: String::new(),
             accepts_drop: true,
+            page: false,
         };
         let mb = Mailbox::Plugin(plugin.clone());
         let saved = encode_mailbox(&mb).expect("plugin mailbox encodes");

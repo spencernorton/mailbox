@@ -5,6 +5,8 @@ turns each one on or off and shows its settings. A plugin can add:
 
 - **Folders** in the sidebar that list mail from every account and take
   mail dropped from any account, several at once (`Mailbox::Plugin`).
+- **A page** of its own among the mailboxes, in place of the list and the
+  conversation (`PluginMailbox::page`). Only a built-in plugin can.
 - **Actions** in a conversation's More menu, in the main window and in a
   conversation opened in its own window (`win.plugin-action`).
 - **Meeting providers** in the event editor's Meeting row, after the
@@ -84,6 +86,56 @@ Meeting, Jitsi Meet or Whereby. A link on another host stays a plain
 location or notes line. A Zoom link counts only when it is a meeting,
 start, personal room, webinar or web client link (`/j/`, `/s/`, `/my/`,
 `/w/`, `/wc/`), so a series' calendar file or a support page is not Join.
+
+## Packages
+
+A built-in plugin, on by default. It adds the Packages page to the
+sidebar: every package the mail of any account tells of, with the day it
+is due, how far it is, its numbers and the mail that named it last. The
+badge counts the packages due today.
+
+Mailbox finds them by itself. A message whose sender or subject looks like
+shipping mail is read on this computer, by rules and by the schema.org
+details a shop builds into it, with no AI model and without asking a shop
+or a carrier anything. Turned on for the first time, it goes over the last
+six weeks. Mail in the Trash counts, since many people throw a shipping
+mail out as soon as they have seen it, and mail in Spam does not. Neither
+does mail whose sender's own domain did not sign it, by your mail
+server's word, so a forged mail cannot put a package on the page.
+
+A package is known by its tracking number, or by the shipment number in
+the links of an Amazon mail, which names no other. A shop that gives
+neither is followed by its order number. eBay names the carrier and no
+number, so its package joins the one the carrier wrote about when each is
+the only one due that day.
+
+The newest mail says where a package is:
+
+- **Today**: due today, out for delivery, or waiting for you to pick up.
+- **On the Way**: everything else that is still to come.
+- **No Delivery Notice**: no mail said that it came, and it is more than
+  three days late. One that was out for delivery moves here the next day,
+  one waiting to be picked up after a week, and one that never had a date
+  after three weeks. Mark as Delivered settles one, Mark All as Delivered
+  all of them, and after two weeks they leave the page.
+- **Delivered**: for 30 days.
+
+Press a package to see the day it passed each place, copy its numbers,
+open its mail, or remove it from the page. Track Package opens the
+carrier's own page about it, or the shop's, in your browser. Deleting the
+mail leaves the package on the page. Removing an account takes the
+packages that only its mail told of.
+
+A notification says when a package is delivered or ready to be picked up.
+It takes the place of the one for the mail that brought the news, goes up
+from an inbox whose own notifications are off, and opens the package when
+clicked. Notify Me, in Preferences → Plugins, adds one for the day it is
+out for delivery, or turns them off. Mail that was here before the plugin
+was turned on brings none.
+
+The rules are `mailrs_domain::parcel`, the reading `sync/src/account/parcels.rs`,
+the rows `store/src/parcels.rs`, and the words, groups and news
+`mailrs_client::parcels`.
 
 ## External plugins
 
@@ -361,6 +413,17 @@ the sidebar shows, at the network cost of one more folder per account.
 
 ## Known gaps
 
+- Packages knows only what a mail says. A carrier that sends no mail when
+  it delivers leaves a package under No Delivery Notice. USPS, for one,
+  sends it once you turn on package notifications in the settings of
+  Informed Delivery; UPS My Choice and FedEx Delivery Manager have
+  settings of their own.
+- Packages reads shipping mail in English. A shop that builds schema.org
+  details into its mail is read in any language.
+- A plain mail that confirms an order, with no tracking number and no
+  schema.org details, starts no package; the one that says it was sent
+  does.
+- Package notifications need Mailbox to run, in the window or in the tray.
 - Enabled scripts are not pinned by hash: a changed script runs as it now
   is.
 - Plugins that share an id are all skipped and logged, not shown in

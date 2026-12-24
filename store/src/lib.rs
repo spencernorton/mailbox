@@ -30,6 +30,7 @@ pub mod mailboxes;
 pub mod messages;
 pub mod newsletters;
 pub mod outbox;
+pub mod parcels;
 pub mod plugins;
 pub mod pop3;
 pub mod query;
