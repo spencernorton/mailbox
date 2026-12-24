@@ -2781,8 +2781,8 @@ async fn shared_calendar_named_calendar_disambiguates_with_owner_name() {
         can_edit: true,
         is_default_calendar: false,
         owner: Some(EmailAddress {
-            name: Some("Kate Bailey".into()),
-            address: Some("kate@example.com".into()),
+            name: Some("Dana Reyes".into()),
+            address: Some("dana@example.com".into()),
         }),
         ..GraphCalendar::default()
     });
@@ -2792,8 +2792,8 @@ async fn shared_calendar_named_calendar_disambiguates_with_owner_name() {
         can_edit: false,
         is_default_calendar: false,
         owner: Some(EmailAddress {
-            name: Some("Kate Bailey".into()),
-            address: Some("kate@example.com".into()),
+            name: Some("Dana Reyes".into()),
+            address: Some("dana@example.com".into()),
         }),
         ..GraphCalendar::default()
     });
@@ -2810,10 +2810,10 @@ async fn shared_calendar_named_calendar_disambiguates_with_owner_name() {
     assert_eq!(primary.name, "Calendar");
     assert_eq!(primary.access, Access::Owner);
     let shared = list.iter().find(|c| c.id == "cal-shared").unwrap();
-    assert_eq!(shared.name, "Kate Bailey");
+    assert_eq!(shared.name, "Dana Reyes");
     assert_eq!(shared.access, Access::Writer);
     let shared_custom = list.iter().find(|c| c.id == "cal-shared-custom").unwrap();
-    assert_eq!(shared_custom.name, "Team (Kate Bailey)");
+    assert_eq!(shared_custom.name, "Team (Dana Reyes)");
     assert_eq!(shared_custom.access, Access::Reader);
 }
 

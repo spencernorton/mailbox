@@ -2855,21 +2855,21 @@ async fn a_search_brings_the_mail_around_an_event_it_names() {
     let now = now_millis();
     let day = 24 * 60 * 60 * 1000;
     let trip = now - 10 * day;
-    let kate = mailrs_domain::Address {
-        name: Some("Kate Lee".into()),
-        email: "kate@example.test".into(),
+    let dana = mailrs_domain::Address {
+        name: Some("Dana Reyes".into()),
+        email: "dana@example.test".into(),
     };
     let mut words = meta("words", "words", now - 40 * day, &["INBOX"]);
-    words.subject = "Hawaii photos".into();
+    words.subject = "Madeira photos".into();
     let mut booking = meta("booking", "booking", trip - 20 * day, &["INBOX"]);
-    booking.subject = "Your stay at the Waikiki Marriott is confirmed".into();
-    let mut from_kate = meta("from-kate", "from-kate", trip - 3 * day, &["INBOX"]);
-    from_kate.subject = "Packing list".into();
-    from_kate.from = Some(kate.clone());
+    booking.subject = "Your stay at the Hotel Aurora is confirmed".into();
+    let mut from_dana = meta("from-dana", "from-dana", trip - 3 * day, &["INBOX"]);
+    from_dana.subject = "Packing list".into();
+    from_dana.from = Some(dana.clone());
     let mut long_before = meta("long-before", "long-before", trip - 200 * day, &["INBOX"]);
-    long_before.subject = "Waikiki Marriott newsletter".into();
+    long_before.subject = "Hotel Aurora newsletter".into();
     let unrelated = meta("unrelated", "unrelated", trip - 2 * day, &["INBOX"]);
-    for message in [words, booking, from_kate, long_before, unrelated] {
+    for message in [words, booking, from_dana, long_before, unrelated] {
         h.fake.seed(message);
     }
     h.bootstrap_all().await;
@@ -2879,9 +2879,9 @@ async fn a_search_brings_the_mail_around_an_event_it_names() {
         c.execute_batch(&format!(
             "INSERT INTO calendars (account_id, id, name, color, access, zone, is_primary) VALUES ({account}, 'c', 'Cal', '#000', 'owner', 'UTC', 1);
              INSERT INTO events (account_id, calendar, id, uid, etag, starts_at, ends_at, zone, all_day, title, place, description, busy, status, private)
-                 VALUES ({account}, 'c', 'e1', 'e1', '', {trip}, {end}, 'UTC', 1, 'Hawaii trip', 'Waikiki Marriott', '', 1, 'confirmed', 0);
+                 VALUES ({account}, 'c', 'e1', 'e1', '', {trip}, {end}, 'UTC', 1, 'Madeira trip', 'Hotel Aurora', '', 1, 'confirmed', 0);
              INSERT INTO event_guests (account_id, calendar, event, email, name, answer, organizer, me)
-                 VALUES ({account}, 'c', 'e1', 'kate@example.test', 'Kate', NULL, 0, 0);",
+                 VALUES ({account}, 'c', 'e1', 'dana@example.test', 'Dana', NULL, 0, 0);",
             end = trip + 5 * day
         ))?;
         Ok(())
@@ -2890,17 +2890,17 @@ async fn a_search_brings_the_mail_around_an_event_it_names() {
     .unwrap();
     let lists = lists(&h);
     let found = lists
-        .stored_search("hawaii", None, &scope(&h), &view())
+        .stored_search("madeira", None, &scope(&h), &view())
         .await
         .unwrap();
     let mut got = ids(&found);
     assert!(got.contains(&"words".to_string()), "{got:?}");
     assert!(got.contains(&"booking".to_string()), "{got:?}");
-    assert!(got.contains(&"from-kate".to_string()), "{got:?}");
+    assert!(got.contains(&"from-dana".to_string()), "{got:?}");
     assert!(!got.contains(&"long-before".to_string()), "{got:?}");
     assert!(!got.contains(&"unrelated".to_string()), "{got:?}");
     let search = Mailbox::Search {
-        query: "hawaii".into(),
+        query: "madeira".into(),
         account_id: None,
     };
     let finished = lists
@@ -2923,12 +2923,12 @@ async fn a_word_only_the_calendar_holds_still_finds_its_event() {
     let day = 24 * 60 * 60 * 1000;
     let trip = now - 10 * day;
     let mut booking = meta("booking", "booking", trip - 20 * day, &["INBOX"]);
-    booking.subject = "Your stay at the Lanai Shores is confirmed".into();
-    let mut kappa = meta("kappa", "kappa", now - 30 * day, &["INBOX"]);
-    kappa.subject = "Kappa reunion".into();
-    let mut kappa_too = meta("kappa-too", "kappa-too", now - 31 * day, &["INBOX"]);
-    kappa_too.subject = "Kappa newsletter".into();
-    for message in [booking, kappa, kappa_too] {
+    booking.subject = "Your stay at the Hotel Aurora is confirmed".into();
+    let mut sinatra = meta("sinatra", "sinatra", now - 30 * day, &["INBOX"]);
+    sinatra.subject = "Sinatra tribute".into();
+    let mut sinatra_too = meta("sinatra-too", "sinatra-too", now - 31 * day, &["INBOX"]);
+    sinatra_too.subject = "Sinatra newsletter".into();
+    for message in [booking, sinatra, sinatra_too] {
         h.fake.seed(message);
     }
     h.bootstrap_all().await;
@@ -2937,7 +2937,7 @@ async fn a_word_only_the_calendar_holds_still_finds_its_event() {
         c.execute_batch(&format!(
             "INSERT INTO calendars (account_id, id, name, color, access, zone, is_primary) VALUES ({account}, 'c', 'Cal', '#000', 'owner', 'UTC', 1);
              INSERT INTO events (account_id, calendar, id, uid, etag, starts_at, ends_at, zone, all_day, title, place, description, busy, status, private)
-                 VALUES ({account}, 'c', 'e1', 'e1', '', {trip}, {end}, 'UTC', 1, 'Kapaa trip', 'Lanai Shores', '', 1, 'confirmed', 0);",
+                 VALUES ({account}, 'c', 'e1', 'e1', '', {trip}, {end}, 'UTC', 1, 'Sintra trip', 'Hotel Aurora', '', 1, 'confirmed', 0);",
             end = trip + 5 * day
         ))?;
         Ok(())
@@ -2945,7 +2945,7 @@ async fn a_word_only_the_calendar_holds_still_finds_its_event() {
     .await
     .unwrap();
     let found = lists(&h)
-        .stored_search("kapaa", None, &scope(&h), &view())
+        .stored_search("sintra", None, &scope(&h), &view())
         .await
         .unwrap();
     let got = ids(&found);

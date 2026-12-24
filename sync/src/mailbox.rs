@@ -1028,7 +1028,7 @@ impl<A: Accounts> Mailboxes<A> {
                 // The mail lookups take the words corrected once here,
                 // rather than each looking for the nearest word to a slip
                 // again. Events keep the words as typed: the correction
-                // knows only the mail's words, and a place such as "Kapaa"
+                // knows only the mail's words, and a place such as "Sintra"
                 // that only the calendar holds is no slip.
                 let mail_terms = index::corrected(c, &terms)?;
                 let mut words: Vec<(AccountId, index::Hit)> = Vec::new();

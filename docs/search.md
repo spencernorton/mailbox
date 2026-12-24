@@ -54,8 +54,8 @@ erased, and a kept document the server no longer returns leave the index.
 words:
 
 1. **Words**: BM25, the subject weighing 10, the people 5 and the body 1.
-   Every word must match, each as the start of a word ("hawaii" finds
-   "Hawaiian"); when that finds too little, mail holding some of the
+   Every word must match, each as the start of a word ("madeira" finds
+   "Madeiran"); when that finds too little, mail holding some of the
    words follows, always under mail holding all of them. Each word is
    looked for by its stem (`search::stem`): a plural's or a past tense's
    ending comes off, so "receipts" finds "receipt" and "cancelled" finds
@@ -95,12 +95,11 @@ Measured on 2 December 2026 on a copy of a test machine's store (three Microsoft
 365 accounts, 1,093 messages, 714 events), embedded with BGE Small
 (`Xenova/bge-small-en-v1.5`) and the passages `embed::passages` makes.
 
-- **Single word, floor 0.61.** For "hawaii", relevant mail (the Honolulu
-  and Lihue flights, the Waikiki hotel, the agricultural declaration)
-  scored 0.60 to 0.66, but unrelated mail reached 0.59 (a weekly status
-  meeting held in Hawaii time) and 0.60 for "honolulu". One word says
-  little, so the floor sits above the noise and the event context brings
-  the rest.
+- **Single word, floor 0.61.** For the name of a place, relevant mail (the
+  flights there, the hotel, a travel form) scored 0.60 to 0.66, but
+  unrelated mail reached 0.59 (a meeting held in that place's time zone)
+  and 0.60 for the name of its largest city. One word says little, so the
+  floor sits above the noise and the event context brings the rest.
 - **Phrase, floor 0.60**, as the private mail search measured on 26 live
   queries. For "hotel reservation" every message at 0.62 or more was a
   hotel, restaurant or trip booking.
@@ -113,8 +112,9 @@ messages it stays under the embedding's cost.
 
 On the same store, the word matches before and after the stems, the
 joined words and the slips: "receipts" 74 to 401, "flights" 78 to 246,
-"statements" 263 to 936, "cancelled" 73 to 836, "t-mobile" 1,639 (every
-"mobile") to 148, "fidelty" and "reciept" 0 to 296 and 401.
+"statements" 263 to 936, "cancelled" 73 to 836, a name with a hyphen 1,639
+(every message holding its second half) to 148, two misspelled words 0 to
+296 and 401.
 
 ## Not done
 

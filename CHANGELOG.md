@@ -169,7 +169,7 @@ The first release of Mailbox, NorviTech's build of Penguin Mail 1.0.12.
 - The message list shows circular contact photos, company logos, or initials beside each sender. Preferences → Appearance offers a 34 px portrait column and a 24 px inline layout.
 - In the dark style, newsletters and other mail with its own colors now show in dark colors too. Text stays readable, links stay blue and brand colors keep their hue. Right-click a message and choose Show Original Colors to see it as the sender designed it, or set Dark Mail in Preferences → Appearance to keep every message on white.
 - Search ranks by relevance instead of date. It weighs where the words fall (subject, sender, recipients and the message text), what the mail means, and your calendar: searching for a trip finds the bookings, boarding passes and receipts from around the event, even when they never use the word you typed.
-- Search finds single words by meaning too, so "Hawaii" also finds the Honolulu flight check-in.
+- Search finds single words by meaning too, so the name of a place also finds the check-in for the flight there.
 - Search covers your whole Microsoft 365 mailbox, not only the last 30 days: older mail is indexed in the background, once, and a message's text stays searchable after its body is cleared from the cache.
 
 ### Improved
