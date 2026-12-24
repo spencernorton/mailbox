@@ -918,7 +918,7 @@ mod tests {
         let (_dir, conn) = store();
         message(&conn, "m1", "Fidelity statement", "fid@example.com", 100);
         message(&conn, "m2", "Your Fidelity account", "fid@example.com", 200);
-        message(&conn, "m3", "Fidelis care update", "care@example.com", 300);
+        message(&conn, "m3", "Fidelio tickets", "opera@example.com", 300);
         let hits = lexical(&conn, 1, &terms("fidelty"), None, 10).unwrap();
         assert_eq!(
             sorted(&hits),
@@ -926,7 +926,7 @@ mod tests {
             "a word one message holds is too little to guess from"
         );
         assert_eq!(
-            ids(&lexical(&conn, 1, &terms("fidelis"), None, 10).unwrap()),
+            ids(&lexical(&conn, 1, &terms("fidelio"), None, 10).unwrap()),
             ["m3"],
             "a word the index holds is searched as typed"
         );

@@ -97,9 +97,10 @@ Measured on 2 December 2026 on a copy of a test machine's store (three Microsoft
 
 - **Single word, floor 0.61.** For the name of a place, relevant mail (the
   flights there, the hotel, a travel form) scored 0.60 to 0.66, but
-  unrelated mail reached 0.59 (a meeting held in that place's time zone)
-  and 0.60 for the name of its largest city. One word says little, so the
-  floor sits above the noise and the event context brings the rest.
+  unrelated mail reached 0.59 (a meeting held in that place's time zone),
+  and 0.60 when the search was the place's largest city. One word says
+  little, so the floor sits above the noise and the event context brings
+  the rest.
 - **Phrase, floor 0.60**, as the private mail search measured on 26 live
   queries. For "hotel reservation" every message at 0.62 or more was a
   hotel, restaurant or trip booking.
@@ -110,11 +111,9 @@ Searches over that store took 40 to 130 ms on a desktop test machine, query embe
 included. The vector scan is brute force; at tens of thousands of
 messages it stays under the embedding's cost.
 
-On the same store, the word matches before and after the stems, the
-joined words and the slips: "receipts" 74 to 401, "flights" 78 to 246,
-"statements" 263 to 936, "cancelled" 73 to 836, a name with a hyphen 1,639
-(every message holding its second half) to 148, two misspelled words 0 to
-296 and 401.
+On the same store, the word matches before and after the stems:
+"receipts" 74 to 401, "flights" 78 to 246, "statements" 263 to 936 and
+"cancelled" 73 to 836.
 
 ## Not done
 
