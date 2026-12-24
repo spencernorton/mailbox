@@ -211,8 +211,8 @@ fn exactly(words: &str) -> String {
 }
 
 /// An FTS5 expression asking for every term (`all`) or any of them. A
-/// term matches the words that start with its stem, so "hawaii" finds
-/// "Hawaiian" and "receipts" finds "receipt"; a joined term matches its
+/// term matches the words that start with its stem, so "madeira" finds
+/// "Madeiran" and "receipts" finds "receipt"; a joined term matches its
 /// parts in a row or its parts written as one word, so "t-mobile" finds
 /// "T-Mobile" and "tmobile".
 fn expression(terms: &[String], all: bool) -> String {
@@ -688,7 +688,7 @@ pub struct Occasion {
 }
 
 /// The events whose title, place or notes hold the search's terms, each
-/// by its stem ([`stem`]) so "flights" finds "Flight to Lihue", newest
+/// by its stem ([`stem`]) so "flights" finds "Flight to Funchal", newest
 /// first, at most `limit`. One or two terms must all be there; of more,
 /// any two. Declined and cancelled events count: a trip planned and
 /// called off is still what the mail around it is about.
@@ -779,7 +779,7 @@ mod tests {
     fn message(conn: &Connection, id: &str, subject: &str, from: &str, date: i64) {
         conn.execute(
             "INSERT INTO messages (account_id, id, thread_id, from_name, from_addr, to_addrs, cc_addrs, subject, date, snippet, size, has_attachments, sync_gen) \
-             VALUES (1, ?1, ?2, NULL, ?3, '[{\"name\":\"Kate Lee\",\"email\":\"kate@example.com\"}]', '[]', ?4, ?5, '', 0, 0, 1)",
+             VALUES (1, ?1, ?2, NULL, ?3, '[{\"name\":\"Dana Reyes\",\"email\":\"dana@example.com\"}]', '[]', ?4, ?5, '', 0, 0, 1)",
             params![id, format!("t-{id}"), from, subject, date],
         )
         .unwrap();
@@ -799,7 +799,7 @@ mod tests {
 
     #[test]
     fn terms_drop_common_words_unless_nothing_else_is_left() {
-        assert_eq!(terms("Where did we stay in Hawaii?"), ["stay", "hawaii"]);
+        assert_eq!(terms("Where did we stay in Madeira?"), ["stay", "madeira"]);
         assert_eq!(terms("to do"), ["to", "do"]);
         assert_eq!(terms("Café  café"), ["café"]);
         assert!(terms("  ").is_empty());
@@ -811,8 +811,8 @@ mod tests {
         assert_eq!(terms("Lowe\u{2019}s receipt"), ["lowe\u{2019}s", "receipt"]);
         assert_eq!(terms("e-mail from amazon.com?"), ["e-mail", "amazon.com"]);
         assert_eq!(
-            terms("hotel/flight, (hawaii)"),
-            ["hotel", "flight", "hawaii"]
+            terms("hotel/flight, (madeira)"),
+            ["hotel", "flight", "madeira"]
         );
         assert_eq!(terms("a-b"), ["a-b"], "a joined word is never too short");
     }
@@ -839,7 +839,7 @@ mod tests {
             assert_eq!(stem(word), start, "{word}");
         }
         for whole in [
-            "status", "analysis", "news", "glass", "evening", "united", "café", "hawaii",
+            "status", "analysis", "news", "glass", "evening", "united", "café", "madeira",
             "t-mobile",
         ] {
             assert_eq!(stem(whole), whole);
@@ -918,7 +918,7 @@ mod tests {
         let (_dir, conn) = store();
         message(&conn, "m1", "Fidelity statement", "fid@example.com", 100);
         message(&conn, "m2", "Your Fidelity account", "fid@example.com", 200);
-        message(&conn, "m3", "Fidelis care update", "care@example.com", 300);
+        message(&conn, "m3", "Fidelio tickets", "opera@example.com", 300);
         let hits = lexical(&conn, 1, &terms("fidelty"), None, 10).unwrap();
         assert_eq!(
             sorted(&hits),
@@ -926,7 +926,7 @@ mod tests {
             "a word one message holds is too little to guess from"
         );
         assert_eq!(
-            ids(&lexical(&conn, 1, &terms("fidelis"), None, 10).unwrap()),
+            ids(&lexical(&conn, 1, &terms("fidelio"), None, 10).unwrap()),
             ["m3"],
             "a word the index holds is searched as typed"
         );
@@ -984,17 +984,17 @@ mod tests {
             &conn,
             "body",
             None,
-            Some("<p>We talked about Hawaii briefly.</p>"),
+            Some("<p>We talked about Madeira briefly.</p>"),
         );
         message(
             &conn,
             "subject",
-            "Hawaiian Airlines itinerary",
+            "Madeiran ferry itinerary",
             "ann@example.com",
             100,
         );
         message(&conn, "none", "Lunch", "ann@example.com", 200);
-        let hits = lexical(&conn, 1, &terms("hawaii"), None, 10).unwrap();
+        let hits = lexical(&conn, 1, &terms("madeira"), None, 10).unwrap();
         assert_eq!(ids(&hits), ["subject", "body"]);
         assert!(hits.iter().all(|h| h.stored));
     }
@@ -1002,9 +1002,9 @@ mod tests {
     #[test]
     fn every_term_ranks_before_some_terms() {
         let (_dir, conn) = store();
-        message(&conn, "both", "Hawaii trip plan", "ann@example.com", 100);
+        message(&conn, "both", "Madeira trip plan", "ann@example.com", 100);
         message(&conn, "one", "Trip trip trip", "ann@example.com", 300);
-        let hits = lexical(&conn, 1, &terms("hawaii trip"), None, 10).unwrap();
+        let hits = lexical(&conn, 1, &terms("madeira trip"), None, 10).unwrap();
         assert_eq!(ids(&hits), ["both", "one"]);
         assert!(hits[0].score > hits[1].score);
     }
@@ -1016,21 +1016,21 @@ mod tests {
             &conn,
             "airline",
             "Your booking",
-            "deals@hawaiianairlines.com",
+            "deals@lusaair.example",
             100,
         );
-        message(&conn, "kate", "Notes", "ann@example.com", 200);
+        message(&conn, "dana", "Notes", "ann@example.com", 200);
         assert_eq!(
-            ids(&lexical(&conn, 1, &terms("hawaiian"), None, 10).unwrap()),
+            ids(&lexical(&conn, 1, &terms("lusa"), None, 10).unwrap()),
             ["airline"]
         );
         assert_eq!(
-            ids(&by_people(&conn, 1, &["kate@example.com".into()], None, 10).unwrap()),
-            ["kate", "airline"]
+            ids(&by_people(&conn, 1, &["dana@example.com".into()], None, 10).unwrap()),
+            ["dana", "airline"]
         );
         assert_eq!(
-            ids(&by_people(&conn, 1, &["kate@example.com".into()], Some((150, 250)), 10).unwrap()),
-            ["kate"]
+            ids(&by_people(&conn, 1, &["dana@example.com".into()], Some((150, 250)), 10).unwrap()),
+            ["dana"]
         );
     }
 
@@ -1038,40 +1038,40 @@ mod tests {
     fn a_body_s_words_outlive_the_body_cache_and_kept_mail_outlives_the_window() {
         let (_dir, conn) = store();
         message(&conn, "m1", "Notes", "ann@example.com", 100);
-        body(&conn, "m1", Some("The lanai faces the ocean"), None);
+        body(&conn, "m1", Some("The veranda faces the ocean"), None);
         conn.execute("DELETE FROM bodies WHERE message_id = 'm1'", [])
             .unwrap();
         assert_eq!(
-            ids(&lexical(&conn, 1, &terms("lanai"), None, 10).unwrap()),
+            ids(&lexical(&conn, 1, &terms("veranda"), None, 10).unwrap()),
             ["m1"]
         );
         // A thread the window lets go stays findable, marked as not stored.
         keep_thread(&conn, 1, "t-m1").unwrap();
         conn.execute("DELETE FROM messages WHERE id = 'm1'", [])
             .unwrap();
-        let hits = lexical(&conn, 1, &terms("lanai"), None, 10).unwrap();
+        let hits = lexical(&conn, 1, &terms("veranda"), None, 10).unwrap();
         assert_eq!(ids(&hits), ["m1"]);
         assert!(!hits[0].stored);
         // Stored again, it is the same document, words and all.
         message(&conn, "m1", "Notes again", "ann@example.com", 100);
-        let hits = lexical(&conn, 1, &terms("lanai"), None, 10).unwrap();
+        let hits = lexical(&conn, 1, &terms("veranda"), None, 10).unwrap();
         assert!(hits[0].stored);
         // Mail that is simply deleted leaves the index.
         conn.execute("DELETE FROM messages WHERE id = 'm1'", [])
             .unwrap();
         assert!(
-            lexical(&conn, 1, &terms("lanai"), None, 10)
+            lexical(&conn, 1, &terms("veranda"), None, 10)
                 .unwrap()
                 .is_empty()
         );
         // So does a kept document the server no longer has.
-        message(&conn, "m2", "Lanai", "ann@example.com", 100);
+        message(&conn, "m2", "Veranda", "ann@example.com", 100);
         keep_thread(&conn, 1, "t-m2").unwrap();
         conn.execute("DELETE FROM messages WHERE id = 'm2'", [])
             .unwrap();
         forget(&conn, 1, &["m2".into()]).unwrap();
         assert!(
-            lexical(&conn, 1, &terms("lanai"), None, 10)
+            lexical(&conn, 1, &terms("veranda"), None, 10)
                 .unwrap()
                 .is_empty()
         );
@@ -1093,8 +1093,8 @@ mod tests {
             date: 10,
             rfc822_msgid: None,
             from: Some(Address {
-                name: Some("Duke's".into()),
-                email: "reservations@dukes.example".into(),
+                name: Some("Rita's".into()),
+                email: "reservations@ritas.example".into(),
             }),
             to: Vec::new(),
             cc: Vec::new(),
@@ -1120,7 +1120,7 @@ mod tests {
         assert_eq!(ids(&hits), ["old"]);
         assert!(!hits[0].stored);
         assert_eq!(
-            ids(&lexical(&conn, 1, &terms("dukes"), None, 10).unwrap()),
+            ids(&lexical(&conn, 1, &terms("ritas"), None, 10).unwrap()),
             ["old"]
         );
         assert!(
@@ -1174,7 +1174,7 @@ mod tests {
         let skip = HashSet::from(["new".to_string()]);
         assert_eq!(wordless(&conn, 1, 10, &skip).unwrap(), ["old"]);
         assert!(
-            lexical(&conn, 1, &terms("hanalei"), None, 10)
+            lexical(&conn, 1, &terms("sintra"), None, 10)
                 .unwrap()
                 .is_empty()
         );
@@ -1182,14 +1182,14 @@ mod tests {
         let texts = [
             (
                 "old".to_string(),
-                "Flights are booked. We stay in Hanalei.".to_string(),
+                "Flights are booked. We stay in Sintra.".to_string(),
             ),
             ("opened".to_string(), "Other words".to_string()),
             ("new".to_string(), "  ".to_string()),
         ];
         assert_eq!(set_words(&conn, 1, &texts).unwrap(), 1);
         assert_eq!(
-            ids(&lexical(&conn, 1, &terms("hanalei"), None, 10).unwrap()),
+            ids(&lexical(&conn, 1, &terms("sintra"), None, 10).unwrap()),
             ["old"]
         );
         let vectors: i64 = conn
@@ -1214,7 +1214,7 @@ mod tests {
             "INSERT INTO mailboxes (account_id, id, name, role, kind, named) VALUES (1, 'bin', 'Trash', 'trash', 'folder', 1);",
         )
         .unwrap();
-        message(&conn, "m1", "Lanai plans", "ann@example.com", 100);
+        message(&conn, "m1", "Veranda plans", "ann@example.com", 100);
         conn.execute(
             "INSERT INTO message_mailboxes (account_id, message_id, mailbox) \
              SELECT 1, 'm1', key FROM mailboxes WHERE id = 'bin'",
@@ -1261,26 +1261,26 @@ mod tests {
             )
             .unwrap();
         };
-        event("e1", "Trip", "Honolulu, Hawaii", "", 1000);
+        event("e1", "Trip", "Funchal, Madeira", "", 1000);
         event("e2", "Dentist", "Main St", "", 2000);
         event(
             "e3",
             "Packing",
             "",
-            "<p>Bring things for <b>Hawaii</b></p>",
+            "<p>Bring things for <b>Madeira</b></p>",
             3000,
         );
         conn.execute(
-            "INSERT INTO event_guests (account_id, calendar, event, email, name, answer, organizer, me) VALUES (1, 'c', 'e1', 'kate@example.com', 'Kate', NULL, 1, 0), (1, 'c', 'e1', 'me@example.com', NULL, NULL, 0, 1)",
+            "INSERT INTO event_guests (account_id, calendar, event, email, name, answer, organizer, me) VALUES (1, 'c', 'e1', 'dana@example.com', 'Dana', NULL, 1, 0), (1, 'c', 'e1', 'me@example.com', NULL, NULL, 0, 1)",
             [],
         )
         .unwrap();
-        let found = occasions(&conn, &terms("hawaii"), 10).unwrap();
+        let found = occasions(&conn, &terms("madeira"), 10).unwrap();
         let titles: Vec<&str> = found.iter().map(|o| o.title.as_str()).collect();
         assert_eq!(titles, ["Packing", "Trip"]);
-        assert_eq!(found[1].people, ["kate@example.com"]);
+        assert_eq!(found[1].people, ["dana@example.com"]);
         assert!(
-            occasions(&conn, &terms("hawaii dentist"), 10)
+            occasions(&conn, &terms("madeira dentist"), 10)
                 .unwrap()
                 .is_empty()
         );

@@ -255,14 +255,14 @@ mod tests {
         let plugin = AutoUnsubscribePlugin;
         let accounts = vec![
             (
-                account(1, "you@example.com"),
-                vec![folder(1, "uq-spencer", "Unsubscribe Queue")],
+                account(1, "ann@example.com"),
+                vec![folder(1, "uq-ann", "Unsubscribe Queue")],
             ),
             (
-                account(2, "accounts@example.org"),
-                vec![folder(2, "uq-accounts", "unsubscribe queue")],
+                account(2, "bo@example.org"),
+                vec![folder(2, "uq-bo", "unsubscribe queue")],
             ),
-            (account(3, "dump@example.net"), vec![]),
+            (account(3, "cy@example.net"), vec![]),
         ];
         let input = PluginDropInput {
             folder_id: FOLDER_ID.into(),
@@ -280,7 +280,7 @@ mod tests {
             plan[0],
             PluginHostAction::MoveToAccountFolder {
                 account_id: 1,
-                folder_id: "uq-spencer".into(),
+                folder_id: "uq-ann".into(),
                 folder_name: "Unsubscribe Queue".into(),
                 targets: vec![Target::thread(1, "t1")],
             }
@@ -289,7 +289,7 @@ mod tests {
             plan[1],
             PluginHostAction::MoveToAccountFolder {
                 account_id: 2,
-                folder_id: "uq-accounts".into(),
+                folder_id: "uq-bo".into(),
                 folder_name: "unsubscribe queue".into(),
                 targets: vec![Target::thread(2, "t2")],
             }
@@ -319,8 +319,8 @@ mod tests {
             folder_id: FOLDER_ID.into(),
             targets: vec![Target::thread(1, "t1")],
             accounts: vec![(
-                account(1, "you@example.com"),
-                vec![folder(1, "uq-spencer", "Unsubscribe Queue")],
+                account(1, "ann@example.com"),
+                vec![folder(1, "uq-ann", "Unsubscribe Queue")],
             )],
             config,
         };
@@ -343,12 +343,10 @@ mod tests {
         let input = PluginDropInput {
             folder_id: FOLDER_ID.into(),
             targets: vec![Target::thread(3, "t3")],
-            accounts: vec![(account(3, "dump@example.net"), vec![])],
+            accounts: vec![(account(3, "cy@example.net"), vec![])],
             config,
         };
         let plan = plugin.on_drop(&input);
-        assert!(
-            matches!(&plan[0], PluginHostAction::Toast(msg) if msg.contains("dump@example.net"))
-        );
+        assert!(matches!(&plan[0], PluginHostAction::Toast(msg) if msg.contains("cy@example.net")));
     }
 }

@@ -454,8 +454,8 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
             IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 3)),
-            IpAddr::V4(Ipv4Addr::new(100, 116, 145, 127)), // Tailscale CGNAT
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(100, 100, 1, 1)), // Tailscale CGNAT
             IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), // Cloud metadata
             IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
             IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),

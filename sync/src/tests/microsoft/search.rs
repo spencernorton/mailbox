@@ -271,7 +271,7 @@ async fn recent_mail_held_by_its_preview_takes_its_words() {
                 "We will talk it through on the call this week, once everyone is back. ",
                 "We will talk it through on the call this week, once everyone is back. ",
                 "We will talk it through on the call this week, once everyone is back. ",
-                "In the end we stay in Hanalei."
+                "In the end we stay in Sintra."
             ),
             at: now_millis() - DAY,
             ..FakeMail::default()
@@ -281,7 +281,7 @@ async fn recent_mail_held_by_its_preview_takes_its_words() {
     assert!(h.stored(&recent).await);
     let account = h.account_id;
     let find = || async {
-        let terms = mailrs_store::search::terms("hanalei");
+        let terms = mailrs_store::search::terms("sintra");
         h.db.read(move |c| mailrs_store::search::lexical(c, account, &terms, None, 10))
             .await
             .unwrap()
@@ -372,7 +372,7 @@ async fn one_refused_message_does_not_hold_up_the_rest() {
         &inbox,
         FakeMail {
             subject: "Refused",
-            text: long("Kapaa"),
+            text: long("Sintra"),
             at: now_millis() - DAY,
             ..FakeMail::default()
         },
@@ -381,7 +381,7 @@ async fn one_refused_message_does_not_hold_up_the_rest() {
         &inbox,
         FakeMail {
             subject: "Fine",
-            text: long("Poipu"),
+            text: long("Cascais"),
             at: now_millis() - 2 * DAY,
             ..FakeMail::default()
         },
@@ -390,7 +390,7 @@ async fn one_refused_message_does_not_hold_up_the_rest() {
         &inbox,
         FakeMail {
             subject: "Held back",
-            text: long("Haena"),
+            text: long("Evora"),
             at: now_millis() - 3 * DAY,
             ..FakeMail::default()
         },
@@ -417,9 +417,9 @@ async fn one_refused_message_does_not_hold_up_the_rest() {
         steps += 1;
         assert!(steps < 5, "the refused message stalls the step");
     }
-    assert_eq!(find("poipu").await, [fine]);
-    assert!(find("kapaa").await.is_empty());
-    assert!(find("haena").await.is_empty());
+    assert_eq!(find("cascais").await, [fine]);
+    assert!(find("sintra").await.is_empty());
+    assert!(find("evora").await.is_empty());
     let asked = h.fake.with(|s| s.text_fetches.len());
     assert!(!h.sync.recent_words_step().await.unwrap());
     assert_eq!(h.fake.with(|s| s.text_fetches.len()), asked);
@@ -432,7 +432,7 @@ async fn a_server_error_leaves_the_text_to_be_read_later() {
     let h = outlook().await;
     let inbox = h.fake.folder_id("inbox");
     let text: &'static str = Box::leak(
-        format!("{} Hanapepe.", "Notes from the planning call. ".repeat(10)).into_boxed_str(),
+        format!("{} Tavira.", "Notes from the planning call. ".repeat(10)).into_boxed_str(),
     );
     let message = h.fake.deliver(
         &inbox,
@@ -450,7 +450,7 @@ async fn a_server_error_leaves_the_text_to_be_read_later() {
     h.fake.with(|s| s.refused_texts.clear());
     while h.sync.recent_words_step().await.unwrap() {}
     let account = h.account_id;
-    let terms = mailrs_store::search::terms("hanapepe");
+    let terms = mailrs_store::search::terms("tavira");
     let hits =
         h.db.read(move |c| mailrs_store::search::lexical(c, account, &terms, None, 10))
             .await
@@ -471,7 +471,7 @@ async fn older_mail_joins_the_search_index_and_a_search_finds_it() {
         &archive,
         FakeMail {
             subject: "Itinerary",
-            text: "Snorkeling at Hanauma Bay on Tuesday.",
+            text: "Snorkeling at Arrabida Bay on Tuesday.",
             at: now_millis() - 400 * DAY,
             ..FakeMail::default()
         },
@@ -479,8 +479,8 @@ async fn older_mail_joins_the_search_index_and_a_search_finds_it() {
     let binned = h.fake.deliver(
         &trash,
         FakeMail {
-            subject: "Hanauma coupon",
-            text: "Hanauma Bay deals",
+            subject: "Arrabida coupon",
+            text: "Arrabida Bay deals",
             at: now_millis() - 300 * DAY,
             ..FakeMail::default()
         },
@@ -493,7 +493,7 @@ async fn older_mail_joins_the_search_index_and_a_search_finds_it() {
         "read to the end once"
     );
     let account = h.account_id;
-    let terms = mailrs_store::search::terms("hanauma");
+    let terms = mailrs_store::search::terms("arrabida");
     let hits =
         h.db.read(move |c| mailrs_store::search::lexical(c, account, &terms, None, 10))
             .await

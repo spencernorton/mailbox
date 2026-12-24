@@ -242,13 +242,13 @@ mod tests {
 
     #[test]
     fn a_single_word_asks_for_meaning_but_must_sit_closer() {
-        assert!(asks_for_meaning("Hawaii"));
-        assert!(asks_for_meaning("trip to hawaii"));
+        assert!(asks_for_meaning("Madeira"));
+        assert!(asks_for_meaning("trip to madeira"));
         assert!(!asks_for_meaning("ann@example.com"));
-        assert!(!asks_for_meaning("\"hawaii\""));
+        assert!(!asks_for_meaning("\"madeira\""));
         assert!(!asks_for_meaning("from:ann"));
         assert!(!asks_for_meaning("hi"));
-        assert!(meaning_floor("Hawaii") > meaning_floor("trip to hawaii"));
+        assert!(meaning_floor("Madeira") > meaning_floor("trip to madeira"));
     }
 
     #[test]
@@ -318,7 +318,7 @@ mod tests {
             occasion: ranks(&["boarding-pass", "old-booking"]),
             found: vec![meta("boarding-pass", "air@example.com", 10)],
         };
-        let rows = ranked_rows(hits, false, Some("hawaii"), Some(&evidence));
+        let rows = ranked_rows(hits, false, Some("madeira"), Some(&evidence));
         assert_eq!(
             order(&rows),
             ["old-booking", "boarding-pass", "newsletter", "server-only"]

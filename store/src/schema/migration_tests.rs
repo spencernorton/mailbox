@@ -2542,11 +2542,11 @@ fn migration_72_indexes_stored_mail_and_moves_its_vectors() {
     conn.execute_batch(
         "INSERT INTO accounts (id, email, added_at) VALUES (1, 'me@example.com', 0);
          INSERT INTO messages (account_id, id, thread_id, from_name, from_addr, to_addrs, cc_addrs, subject, date, snippet, size, has_attachments, sync_gen)
-             VALUES (1, 'm1', 't1', 'Ann', 'ann@aloha.example', '[]', '[]', 'Plans', 5, 'preview words', 0, 0, 1),
+             VALUES (1, 'm1', 't1', 'Ann', 'ann@lusaair.example', '[]', '[]', 'Plans', 5, 'preview words', 0, 0, 1),
                     (1, 'm2', 't2', NULL, 'bo@example.com', '[]', '[]', 'Other', 6, 'kept preview', 0, 0, 1),
                     (1, 'm3', 't3', NULL, 'cy@example.com', '[]', '[]', 'Html', 7, '', 0, 0, 1);
          INSERT INTO bodies (account_id, message_id, html, size, fetched_at, accessed_at)
-             VALUES (1, 'm1', '<p>Snorkel at <b>Hanauma</b></p>', 0, 0, 0),
+             VALUES (1, 'm1', '<p>Snorkel at <b>Arrabida</b></p>', 0, 0, 0),
                     (1, 'm3', '<p>Words the old step never read</p>', 0, 0, 0);
          INSERT INTO embeddings (account_id, message_id, passage, vector)
              VALUES (1, 'm1', 0, x'00'), (1, 'm1', 1, x'01'), (1, 'm2', 0, x'02'), (1, 'm3', 0, x'03');",
@@ -2562,8 +2562,8 @@ fn migration_72_indexes_stored_mail_and_moves_its_vectors() {
             .collect::<rusqlite::Result<Vec<String>>>()
             .unwrap()
     };
-    assert_eq!(found("hanauma"), ["m1"]);
-    assert_eq!(found("aloha"), ["m1"]);
+    assert_eq!(found("arrabida"), ["m1"]);
+    assert_eq!(found("lusaair"), ["m1"]);
     assert_eq!(
         found("kept"),
         ["m2"],
