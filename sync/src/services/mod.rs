@@ -15,13 +15,17 @@ mod caldav;
 mod carddav;
 mod clients;
 mod dav_read;
+mod feeds;
 pub mod finding;
 mod google;
 
 pub use google::withheld as withheld_by_grant;
+mod created;
+pub mod ews;
 pub mod imap;
 pub mod jmap;
 pub(crate) mod local;
+pub(crate) mod local_contacts;
 pub mod microsoft;
 mod no_mail;
 mod pacing;
@@ -34,10 +38,13 @@ pub use beside::RulesBeside;
 pub use caldav::CalDav;
 pub use carddav::CardDav;
 pub use clients::{AnyDav, AnyGmail, AnyGraph, AnyImap, AnyJmap, AnyPop3, AnySieve, AnySmtp};
+pub use ews::{Ews, EwsSettings};
+pub use feeds::Feeds;
 pub use google::{Google, ID_PAGE_SIZE, LIST_PAGE_SIZE, is_workspace};
 pub use imap::{GmailImap, Imap, ImapApi, ImapSettings, Submit};
 pub use jmap::{Jmap, JmapApi, JmapSettings, JmapSieve, SERVER_REPLY_SCRIPT};
 pub use local::LocalRules;
+pub use local_contacts::LocalContacts;
 pub use microsoft::{GraphApi, Microsoft, MicrosoftSettings};
 pub use no_mail::NoMail;
 pub use pacing::{Priority, background, priority};
@@ -160,7 +167,33 @@ pub struct Unapplied {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Relocated {
     pub from: String,
-    pub to: Location,
+    pub to: Landed,
+}
+
+/// A moved message's place, in the words of the server that moved it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Landed {
+    /// An IMAP mailbox, UIDVALIDITY and UID.
+    At(Location),
+    /// An item id the server gave the message, as Exchange does, and the
+    /// folder that holds it. The id is the remote ref's text as it is.
+    Item { id: String, mailbox: String },
+}
+
+impl Landed {
+    /// The mailbox that holds the message.
+    pub fn mailbox(&self) -> &str {
+        match self {
+            Landed::At(at) => &at.mailbox,
+            Landed::Item { mailbox, .. } => mailbox,
+        }
+    }
+}
+
+impl From<Location> for Landed {
+    fn from(at: Location) -> Landed {
+        Landed::At(at)
+    }
 }
 
 /// Where a mail backend's feed of changes stands, in that backend's own
@@ -399,6 +432,18 @@ pub struct RawMessage {
     pub bytes: Vec<u8>,
 }
 
+/// Where a message carried in from another account lands: the mailboxes
+/// it belongs in on this account, the keywords it keeps, and the hour it
+/// first arrived. A move files one mailbox; Undo restores every mailbox
+/// the message sat in at home. A server that stores no arrival hour
+/// stamps the copy with the present instead.
+#[derive(Debug)]
+pub struct Landing<'a> {
+    pub mailboxes: &'a [String],
+    pub keywords: &'a [String],
+    pub at: Option<EpochMillis>,
+}
+
 /// A search. A backend that speaks the syntax takes what the person typed
 /// as they typed it, which is how every Gmail operator keeps working.
 /// Folders and smart mailboxes search with a tree, which each backend
@@ -536,6 +581,24 @@ impl AccountServices {
         AccountServices {
             mail: AnyMail::NoMail(NoMail),
             calendar: Some(AnyCalendar::Dav(calendar)),
+            contacts: None,
+            rules: None,
+            auto_reply: None,
+            identities: AnyIdentities::NoMail(NoMail),
+        }
+    }
+
+    /// The holder of the calendars subscribed to by link: calendars read
+    /// from their links, and no mail.
+    pub fn feeds(db: mailrs_store::Db, account_id: mailrs_domain::AccountId) -> Self {
+        Self::feeds_with(Feeds::new(db, account_id))
+    }
+
+    /// [`Self::feeds`] over a `Feeds` a test built with its own lookup.
+    pub fn feeds_with(feeds: Feeds) -> Self {
+        AccountServices {
+            mail: AnyMail::NoMail(NoMail),
+            calendar: Some(AnyCalendar::Feeds(feeds)),
             contacts: None,
             rules: None,
             auto_reply: None,
@@ -691,10 +754,35 @@ impl AccountServices {
         AccountServices {
             mail: AnyMail::Pop3(adapter.clone()),
             calendar: None,
-            contacts: None,
+            contacts: Some(AnyContacts::Local(LocalContacts::new(
+                db.clone(),
+                account_id,
+            ))),
             rules: Some(AnyRules::Local(LocalRules::new(db, account_id))),
             auto_reply: None,
             identities: AnyIdentities::Pop3(adapter),
+        }
+    }
+
+    /// An on-premises Exchange account over EWS. Contacts and rules live on
+    /// this computer, as for POP3.
+    pub fn ews(
+        db: Db,
+        account_id: AccountId,
+        client: Arc<mailrs_ews::EwsClient>,
+        settings: EwsSettings,
+    ) -> Self {
+        let adapter = Ews::new(client, settings);
+        AccountServices {
+            mail: AnyMail::Ews(adapter.clone()),
+            calendar: None,
+            contacts: Some(AnyContacts::Local(LocalContacts::new(
+                db.clone(),
+                account_id,
+            ))),
+            rules: Some(AnyRules::Local(LocalRules::new(db, account_id))),
+            auto_reply: None,
+            identities: AnyIdentities::Ews(adapter),
         }
     }
 
@@ -746,6 +834,7 @@ impl AccountServices {
             // A calendar account has no mail to search at all.
             search: self.serves_mail() && !caps.local_mailboxes,
             tags: caps.tags,
+            lands_mail: self.mail.lands_copies(),
             focused: caps.focus,
             event_files: features.event_files,
             moves_events: features.moves_events,
@@ -755,10 +844,10 @@ impl AccountServices {
             out_of_office: features.out_of_office,
             focus_time: features.focus_time,
             declines: features.declines,
-            own_calls: features.own_calls,
             free_busy: features.free_busy,
             masked_email: self.mail.masked_email(),
-            label_colors: caps.labels && self.mail.label_colors(),
+            label_colors: self.mail.label_colors()
+                && (caps.labels || self.mail.keeps_colors_here()),
             shared_mailbox: self.mail.is_shared_mailbox(),
         }
     }
@@ -793,8 +882,6 @@ struct CalendarFeatures {
     /// the message that goes with each refusal. Graph's `showAs` keeps
     /// neither.
     declines: bool,
-    /// The call service the server makes a link with when an event asks.
-    own_calls: Option<OwnCalls>,
     /// The server says when other people are free: Graph's
     /// `getSchedule`. The other adapters have no such call.
     free_busy: bool,
@@ -811,7 +898,6 @@ impl CalendarFeatures {
         out_of_office: false,
         focus_time: false,
         declines: false,
-        own_calls: None,
         free_busy: false,
     };
     const MICROSOFT: CalendarFeatures = CalendarFeatures {
@@ -824,7 +910,6 @@ impl CalendarFeatures {
         out_of_office: true,
         focus_time: false,
         declines: false,
-        own_calls: None,
         free_busy: true,
     };
     /// A personal Google account. [`CalendarFeatures::google`] adds what
@@ -839,7 +924,6 @@ impl CalendarFeatures {
         out_of_office: false,
         focus_time: false,
         declines: false,
-        own_calls: Some(OwnCalls::Meet),
         free_busy: false,
     };
     /// JMAP Calendars: an event moves by its `calendarIds`, and a change
@@ -855,7 +939,6 @@ impl CalendarFeatures {
         out_of_office: false,
         focus_time: false,
         declines: false,
-        own_calls: None,
         free_busy: false,
     };
 
@@ -872,8 +955,15 @@ impl CalendarFeatures {
         out_of_office: false,
         focus_time: false,
         declines: false,
-        own_calls: None,
         free_busy: false,
+    };
+
+    /// Calendars read from links: they take a new name, a colour and an
+    /// unsubscribe, which stay on this computer, and nothing else.
+    const FEEDS: CalendarFeatures = CalendarFeatures {
+        calendar_list: true,
+        subscriptions: true,
+        ..CalendarFeatures::NONE
     };
 
     /// Google's calendar: a Workspace account keeps out of office and
@@ -887,15 +977,6 @@ impl CalendarFeatures {
         }
     }
 
-    /// Microsoft's calendar: an organization's Microsoft 365 makes Teams
-    /// calls, a personal Outlook.com account makes none.
-    fn microsoft(work: bool) -> CalendarFeatures {
-        CalendarFeatures {
-            own_calls: work.then_some(OwnCalls::Teams),
-            ..CalendarFeatures::MICROSOFT
-        }
-    }
-
     /// The match has no wildcard, so an adapter added to `AnyCalendar`
     /// has to say what it can do.
     fn of(calendar: Option<&AnyCalendar>) -> CalendarFeatures {
@@ -904,9 +985,10 @@ impl CalendarFeatures {
             Some(AnyCalendar::Google(google)) => CalendarFeatures::google(google.workspace()),
             // Graph holds no files for an event and keeps each event in
             // its calendar, but it lists, makes and changes calendars.
-            Some(AnyCalendar::Microsoft(m)) => CalendarFeatures::microsoft(m.settings().work()),
+            Some(AnyCalendar::Microsoft(_)) => CalendarFeatures::MICROSOFT,
             Some(AnyCalendar::Dav(_)) => CalendarFeatures::CALDAV,
             Some(AnyCalendar::Jmap(_)) => CalendarFeatures::JMAP,
+            Some(AnyCalendar::Feeds(_)) => CalendarFeatures::FEEDS,
         }
     }
 }
@@ -962,14 +1044,6 @@ impl Withheld {
     }
 }
 
-/// The call service an account's own server makes a link with when an
-/// event asks (`Event::meet_request`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OwnCalls {
-    Meet,
-    Teams,
-}
-
 /// What one account can do, read once from its services: the mail
 /// capabilities the window shows or hides something for, and which of the
 /// optional services it has. The window and the assistant read this, not
@@ -1001,6 +1075,11 @@ pub struct Offers {
     /// The account keeps tags beside its folders, so the window offers
     /// Tags… beside Move to Folder.
     pub tags: bool,
+    /// The server takes a copy of a message carried in from another
+    /// account, so the window may let one land on this account's
+    /// mailboxes. Microsoft does not: Graph has no call that files a
+    /// message in a chosen folder, and its arrival date is read-only.
+    pub lands_mail: bool,
     /// The inbox splits into Focused and Other.
     pub focused: bool,
     /// An event can carry files the person attaches from this computer.
@@ -1024,14 +1103,13 @@ pub struct Offers {
     /// Out of office and focus time keep which meetings they decline and
     /// a message, so the editor offers both.
     pub declines: bool,
-    /// Meet on Google, Teams on Microsoft 365, none elsewhere.
-    pub own_calls: Option<OwnCalls>,
     /// The server says when other people are free, so the event window
     /// shows its Scheduling group.
     pub free_busy: bool,
     /// The account makes masked addresses on its server, as Fastmail does.
     pub masked_email: bool,
-    /// A label can take a colour. Gmail over IMAP keeps none.
+    /// A label can take a colour. Gmail over IMAP keeps none; an IMAP or JMAP
+    /// folder takes one that stays on this computer.
     pub label_colors: bool,
     /// A delegated Microsoft shared mailbox: mail only, carrying no calendar,
     /// contacts, rules or automatic reply of its own.
@@ -1054,6 +1132,7 @@ impl Offers {
         auto_reply_contacts_only: true,
         search: true,
         tags: false,
+        lands_mail: true,
         focused: false,
         event_files: true,
         moves_events: true,
@@ -1065,8 +1144,6 @@ impl Offers {
         out_of_office: false,
         focus_time: false,
         declines: false,
-        // shortcut: a Microsoft 365 account that has not started yet shows Google Meet and gets Teams on save, carry OwnCalls in the queued request when people hit it.
-        own_calls: Some(OwnCalls::Meet),
         // An account still starting asks nobody's calendar until it says
         // its server answers.
         free_busy: false,
@@ -1211,6 +1288,12 @@ pub trait MailBackend: Send + Sync + 'static {
     /// Backfill reads it between pages and gives way.
     fn person_waiting(&self) -> bool;
 
+    /// The gap between window pages, for a server whose quota does not
+    /// call for the engine's. `None` keeps the engine's.
+    fn backfill_pause(&self) -> Option<Duration> {
+        None
+    }
+
     /// Sits out `wait` on the person's behalf, as a mail action waiting
     /// out a rate limit does. The account's background work stands aside
     /// for the whole wait.
@@ -1272,6 +1355,15 @@ pub trait MailBackend: Send + Sync + 'static {
     /// asked once does no work a second time.
     fn follow(&self, mailbox: &str) -> bool;
 
+    /// Whether a mailbox a person opens is kept in step from then on,
+    /// which [`Self::follow`] starts. A folder server that renames what it
+    /// moves does, by polling it. So does one that restates each changed
+    /// message, as Exchange and Outlook do, by reading it in its feed.
+    fn follows_mailboxes(&self) -> bool {
+        let capabilities = self.capabilities();
+        (capabilities.renames || capabilities.restates) && !capabilities.labels
+    }
+
     /// Forgets a first follow whose initial load failed or was canceled,
     /// including the listing's starting point for the feed. The caller
     /// keeps polls out until that load commits or this reset runs.
@@ -1283,6 +1375,10 @@ pub trait MailBackend: Send + Sync + 'static {
 
     /// Makes the next check include every mailbox the backend keeps in step.
     fn check_now(&self) {}
+
+    /// Drops the connections the backend keeps, so the next call opens
+    /// new ones. A computer that slept leaves dead sockets behind.
+    fn reset_connections(&self) {}
 
     /// How long the engine waits between looks at the change feed. `None`
     /// keeps the engine's own interval.
@@ -1453,6 +1549,30 @@ pub trait MailBackend: Send + Sync + 'static {
         mailbox: &str,
     ) -> impl Future<Output = Result<String, BackendError>> + Send;
 
+    /// Files `raw`, a message carried in from another account, so it
+    /// reads at home: filed in `at.mailboxes`, keeping `at.keywords` and
+    /// the hour it arrived. Answers the copy's name on this server, the
+    /// name that destroys it again. A server that cannot take a copy of
+    /// another account's mail says so; the person then hears it before
+    /// anything moves.
+    fn land_copy(
+        &self,
+        raw: &[u8],
+        at: &Landing<'_>,
+    ) -> impl Future<Output = Result<String, BackendError>> + Send {
+        // No default server can do this. Each protocol that can says so
+        // over it, and `lands_copies` tells the window beforehand.
+        let _ = (raw, at);
+        async { Err(BackendError::Unsupported) }
+    }
+
+    /// Whether this server takes another account's mail through
+    /// [`Self::land_copy`], so the window can refuse an impossible drop
+    /// before it moves anything.
+    fn lands_copies(&self) -> bool {
+        false
+    }
+
     /// The message's parts with the bytes of the text parts its body
     /// needs, and without its files: for a message too large to fetch
     /// raw.
@@ -1509,6 +1629,38 @@ pub trait MailBackend: Send + Sync + 'static {
                     .collect(),
             }
         }
+    }
+
+    /// Destroys a copy a carry landed here, and only while it still
+    /// sits in `mailbox`, the mailbox it landed in. This is Undo's way
+    /// of erasing, and it keeps its guard to itself: an Empty Trash
+    /// works off a listing and answers by batch, and must not be
+    /// rerouted through a per-copy read because an Undo needs one.
+    /// Adapters without a conditional write take the shortcut their
+    /// checked destroy already takes.
+    fn destroy_landing(
+        &self,
+        messages: &[String],
+        mailbox: &str,
+    ) -> impl Future<Output = Vec<Result<(), BackendError>>> + Send {
+        self.destroy_checked(messages, mailbox)
+    }
+
+    /// Whether the message a carry landed is still filed in
+    /// `mailbox`, the mailbox it landed in. Undo asks before restoring
+    /// the erased original: a copy the person has moved on is left
+    /// alone where they put it, and its original stays gone rather
+    /// than meeting it as a duplicate. Adapters without a cheap read
+    /// answer true here and leave the word to their checked destroy.
+    fn still_in(
+        &self,
+        _message: &str,
+        _mailbox: &str,
+    ) -> impl Future<Output = Result<bool, BackendError>> + Send {
+        // shortcut: Without a cheap read the copy's new home cannot be
+        // seen; the checked destroy still refuses to delete mail that
+        // has moved.
+        async { Ok(true) }
     }
 
     /// Sends raw RFC 822 bytes. Returns the new message id.
@@ -1682,6 +1834,16 @@ pub trait CalendarService: Send + Sync + 'static {
         event: &model::Event,
     ) -> impl Future<Output = Result<model::Event, BackendError>> + Send;
 
+    /// Whether the server holds an event under `uid` on `calendar`. A
+    /// service that cannot tell says yes, so nothing is added over it.
+    fn holds_uid(
+        &self,
+        _calendar: &str,
+        _uid: &str,
+    ) -> impl Future<Output = Result<bool, BackendError>> + Send {
+        async { Ok(true) }
+    }
+
     /// Uploads a file waiting on this computer (`file.waiting` names its
     /// path) to the provider's file store, and answers it as an
     /// attachment an event can link to. `sent` counts the bytes as they go
@@ -1700,6 +1862,9 @@ pub trait CalendarService: Send + Sync + 'static {
         file_id: &str,
         email: &str,
     ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    /// Deletes the file `file_id` the app uploaded.
+    fn delete_file(&self, file_id: &str) -> impl Future<Output = Result<(), BackendError>> + Send;
 
     /// Moves `event` from its calendar to `destination` on the same
     /// account, a series with its changed occurrences, and mails its
@@ -1751,6 +1916,32 @@ pub trait CalendarService: Send + Sync + 'static {
 
 /// The account's address book.
 pub trait ContactsService: Send + Sync + 'static {
+    /// Address book ids and display names for choosing where to create a contact.
+    fn address_books(
+        &self,
+    ) -> impl Future<Output = Result<Vec<(String, String)>, BackendError>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
+    fn edits_details(&self) -> bool {
+        false
+    }
+
+    /// Whether the server drops the groups of a card, so a contact's groups
+    /// are held on this computer beside it instead.
+    fn keeps_groups_here(&self) -> bool {
+        false
+    }
+
+    fn delete_contact(
+        &self,
+        resource: &str,
+        revision: Option<&str>,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        let _ = (resource, revision);
+        async { Err(BackendError::Unsupported) }
+    }
+
     /// One page of the contacts. `sync_token` from the last read asks for
     /// changes alone. Answers `BackendError::NeedsPermission` until the
     /// account grants the contacts permission.

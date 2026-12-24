@@ -1,6 +1,8 @@
 //! Sync for one account: window loading, history replay, thread and body
 //! fetches, and triage. Each file adds methods to `AccountSync`.
 
+pub(crate) mod bookings;
+pub(crate) mod carry;
 mod embed;
 mod fetch;
 mod held;
@@ -12,6 +14,7 @@ mod older;
 mod outbox;
 pub use outbox::DraftSent;
 mod prefetch;
+pub(crate) mod reader;
 mod receipts;
 mod rest;
 mod snapshot;
@@ -19,7 +22,7 @@ mod space;
 mod store_mail;
 mod threads;
 mod trash;
-mod unread_inbox;
+mod unread_in;
 mod window;
 mod words;
 mod writes;
@@ -77,6 +80,8 @@ pub struct AccountSync {
     body_cache_bytes: i64,
     /// The engine's network monitor, shared with foreground folder loads.
     network: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the last state the loop reported was Offline.
+    offline: std::sync::atomic::AtomicBool,
     retry_max: Duration,
     wait_ceiling: Duration,
     /// Cached bodies read since the last write of their access times.
@@ -87,6 +92,10 @@ pub struct AccountSync {
     /// Attempts within the current newest-Inbox selection, including bodies
     /// evicted before opening, so a small cache cannot cause a download loop.
     prefetch_tried: Mutex<HashSet<String>>,
+    /// One listing, make, rename or delete of mailboxes at a time, so a
+    /// listing read before a rename is not stored after it. Taken after
+    /// the move lock where both are, as a look at history does.
+    labels_turn: tokio::sync::Mutex<()>,
     /// When the last history replay left the store up to date. Opening a
     /// thread within [`FRESH_FOR`] of it trusts the store and asks Gmail
     /// nothing.
@@ -143,11 +152,13 @@ impl AccountSync {
             window_days: DEFAULT_WINDOW_DAYS,
             body_cache_bytes: DEFAULT_BODY_CACHE_BYTES,
             network: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            offline: std::sync::atomic::AtomicBool::new(false),
             retry_max: Duration::from_secs(8),
             wait_ceiling: crate::WAIT_CEILING,
             touched: Arc::default(),
             unswept: Mutex::default(),
             prefetch_tried: Mutex::default(),
+            labels_turn: tokio::sync::Mutex::new(()),
             caught_up: Arc::default(),
             listed: Mutex::default(),
             hits: Mutex::default(),
@@ -286,7 +297,15 @@ impl AccountSync {
         self.mail.person_waiting()
     }
 
+    pub(crate) fn is_offline(&self) -> bool {
+        self.offline.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub async fn set_state(&self, state: AccountState) -> Result<(), SyncError> {
+        self.offline.store(
+            state == AccountState::Offline,
+            std::sync::atomic::Ordering::SeqCst,
+        );
         let account_id = self.account_id;
         self.db
             .write(move |c| accounts::set_state(c, account_id, state))

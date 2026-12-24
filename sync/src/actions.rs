@@ -13,12 +13,15 @@ use mailrs_store::reminders::{self, Reminder};
 use mailrs_store::{Db, flags, follow_ups, labels, messages, threads};
 
 use crate::account::Snapshot;
+use crate::account::carry::CopyOut;
+use crate::mailbox::Mailbox;
 use crate::ops::undo_ops;
 use crate::{
     AccountServices, AccountSync, BackendError, MailBackend, MailOp, MovedFrom, OneClick,
     Permitted, SyncEngine, SyncError, TriageAction,
 };
 
+pub(crate) mod carry;
 mod categorize;
 mod labelling;
 mod returning;
@@ -103,6 +106,13 @@ pub enum MailAction {
     /// again. Only this computer knows about Follow Up, so Gmail hears
     /// nothing of it.
     DismissFollowUp,
+    /// Carries the targets to a mailbox of another account: each message
+    /// lands there as a copy that keeps its marks and its arrival hour,
+    /// and only once it is safe does the original leave. Targets of the
+    /// destination account's own move the ordinary way. Only a label,
+    /// folder or Inbox of one account can be `at`; the window asks for
+    /// nothing else.
+    MoveTo { at: Box<Mailbox> },
 }
 
 impl MailAction {
@@ -125,6 +135,9 @@ impl MailAction {
             MailAction::Mute { muted: false } => TriageAction::Unmute.describe(),
             MailAction::Label { .. } => gettext("Change labels"),
             MailAction::DismissFollowUp => gettext("Dismiss Follow-Up"),
+            MailAction::MoveTo { at } => {
+                fill(&gettext("Move to {mailbox}"), &[("mailbox", &at.title())])
+            }
         }
     }
 }
@@ -202,6 +215,43 @@ struct Undo {
     /// Mail a whole-mailbox action changed, kept on disk rather than in
     /// `relabel`, so a mailbox of any size holds one batch in memory.
     staged: Vec<Staged>,
+    /// Targets carried to another account, and the way back.
+    cross: Vec<CrossReversal>,
+}
+
+/// One target carried to another account, and how to bring it back.
+/// Undo reads each copy's bytes out of the account they arrived in and
+/// files them again where they started, then takes the copies back.
+struct CrossReversal {
+    target: Target,
+    /// The account the copies arrived in.
+    arrived: AccountId,
+    /// The mailbox they were moved to, for the words when one of them
+    /// will not come back.
+    at: Mailbox,
+    /// That mailbox's own name in the account they arrived in, which
+    /// takes a copy back only while it still sits there.
+    place: String,
+    /// Each carried message: the name its copy landed under over there,
+    /// and the place it came from.
+    carried: Vec<(String, CopyOut)>,
+}
+
+/// The mailboxes Empty can erase for good. Any other role, the Inbox
+/// above all, has no way in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Emptiable {
+    Trash,
+    Junk,
+}
+
+impl Emptiable {
+    fn role(self) -> Role {
+        match self {
+            Emptiable::Trash => Role::Trash,
+            Emptiable::Junk => Role::Junk,
+        }
+    }
 }
 
 /// The messages of one account a whole-mailbox action changed, as the
@@ -210,6 +260,8 @@ pub(crate) struct Staged {
     pub(crate) account_id: AccountId,
     pub(crate) snapshot: Snapshot,
     pub(crate) undo: Vec<MailOp>,
+    /// The folder the snapshot listed, where the action left all of it.
+    pub(crate) place: MailSet,
 }
 
 /// One target the action changed, and how to take that change back.
@@ -236,6 +288,11 @@ impl Undo {
         self.relabel.retain(|r| !same_thread(&r.target, target));
         self.reminders.retain(|(t, _)| !same_thread(t, target));
         self.follow_ups.retain(|t| !same_thread(t, target));
+        // A carry is matched by the thread it left. The thread its copy
+        // arrived under belongs to the other account and stays unknown
+        // to the reversal, so erasing that side leaves the entry; undo
+        // will find the copy gone and say so instead of guessing.
+        self.cross.retain(|c| !same_thread(&c.target, target));
     }
 
     /// Drops the staged rows of `erased`, and a staged change with nothing
@@ -258,6 +315,10 @@ impl Undo {
         self.colors.retain(|(id, _, _)| *id != account_id);
         self.follow_ups.retain(|t| t.account_id != account_id);
         self.staged.retain(|s| s.account_id != account_id);
+        // A carry touches the account it left and the one it arrived at;
+        // dropping either side would orphan the other.
+        self.cross
+            .retain(|c| c.target.account_id != account_id && c.arrived != account_id);
     }
 
     /// Whether anything is left to reverse.
@@ -267,6 +328,7 @@ impl Undo {
             && self.colors.is_empty()
             && self.follow_ups.is_empty()
             && self.staged.is_empty()
+            && self.cross.is_empty()
     }
 }
 
@@ -321,6 +383,11 @@ impl<A: Accounts> MailActions<A> {
         history: History,
         from: &MovedFrom,
     ) -> Outcome {
+        // Mail moved to a mailbox of another account: rows of that
+        // account's own move the ordinary way, and the rest are carried.
+        if let MailAction::MoveTo { at } = &action {
+            return carry::run(self, targets, at, history, from).await;
+        }
         let mut outcome = Outcome::default();
         let mut undo = Undo {
             id: self.next.fetch_add(1, Ordering::Relaxed),
@@ -330,6 +397,7 @@ impl<A: Accounts> MailActions<A> {
             reminders: Vec::new(),
             follow_ups: Vec::new(),
             staged: Vec::new(),
+            cross: Vec::new(),
         };
         let resolved = self.resolve(targets, &action).await;
         // The label change goes first: it fetches threads the store lacks,
@@ -461,21 +529,39 @@ impl<A: Accounts> MailActions<A> {
         &self,
         account_id: AccountId,
     ) -> Result<Permitted<crate::Emptied>, SyncError> {
+        self.empty(account_id, Emptiable::Trash).await
+    }
+
+    /// Erases every message in this account's `which` mailbox after the
+    /// caller confirms.
+    pub async fn empty(
+        &self,
+        account_id: AccountId,
+        which: Emptiable,
+    ) -> Result<Permitted<crate::Emptied>, SyncError> {
         self.sync(account_id)?
-            .empty_trash(|outcome| self.forget_erased(outcome))
+            .empty_role(which.role(), |outcome| self.forget_erased(outcome))
             .await
     }
 
     /// Continues through every confirmed account, including after a permission refusal.
-    pub async fn empty_trashes(
+    pub async fn empty_all(
         &self,
         accounts: &[AccountId],
+        which: Emptiable,
     ) -> Vec<Result<Permitted<crate::Emptied>, SyncError>> {
         let mut results = Vec::with_capacity(accounts.len());
         for account in accounts {
-            results.push(self.empty_trash(*account).await);
+            results.push(self.empty(*account, which).await);
         }
         results
+    }
+
+    /// Whether the account has the mailbox `which` names. An IMAP server
+    /// may have no Junk folder, and then there is nothing to empty.
+    pub fn has_mailbox(&self, account_id: AccountId, which: Emptiable) -> bool {
+        self.sync(account_id)
+            .is_ok_and(|sync| sync.has_mailbox(which.role()))
     }
 
     fn forget_erased(&self, outcome: &Outcome) {
@@ -590,7 +676,11 @@ impl<A: Accounts> MailActions<A> {
                     .await?;
                 undo.follow_ups.extend(targets);
             }
-            MailAction::Triage(_) | MailAction::Label { .. } | MailAction::Mute { .. } => {}
+            MailAction::Triage(_)
+            | MailAction::Label { .. }
+            | MailAction::Mute { .. }
+            // A carry to another account keeps nothing on this computer.
+            | MailAction::MoveTo { .. } => {}
         }
         Ok(())
     }
@@ -713,6 +803,12 @@ impl<A: Accounts> MailActions<A> {
         for staged in &undo.staged {
             self.reverse_staged(staged, &mut outcome).await;
         }
+        // Carried mail goes back the way it came: read out of the
+        // account it arrived in, filed where it started, and taken back
+        // once it is home.
+        for reversal in &undo.cross {
+            self.reverse_carried(reversal, &mut outcome).await;
+        }
         // A flag colour is a mark on this computer rather than a place, so
         // it goes back even on mail that moved. A reminder would put the
         // thread back in the inbox, so it follows the label change.
@@ -814,7 +910,7 @@ impl<A: Accounts> MailActions<A> {
                     message_id: Some(r.id),
                 })
                 .collect();
-            let (targets, left) = self.split_left_inbox(targets).await;
+            let (targets, left) = self.split_left(targets, &staged.place).await;
             if let Some(target) = left.into_iter().next() {
                 moved.get_or_insert(Failure {
                     target,
@@ -846,13 +942,18 @@ impl<A: Accounts> MailActions<A> {
         outcome.failed.extend(failed);
     }
 
-    /// Splits staged targets into those still in the inbox and those the
-    /// store shows outside it. The snapshot listed inbox mail, so the inbox
-    /// is where the action left all of it, and mail that went elsewhere
+    /// Splits staged targets into those still in `place` and those the
+    /// store shows outside it. The snapshot listed mail of that folder, so
+    /// it is where the action left all of it, and mail that went elsewhere
     /// since is left alone as `moved` leaves it. A message the store does
     /// not hold, or a store that cannot be read, counts as still there.
-    async fn split_left_inbox(&self, targets: Vec<Target>) -> (Vec<Target>, Vec<Target>) {
+    async fn split_left(
+        &self,
+        targets: Vec<Target>,
+        place: &MailSet,
+    ) -> (Vec<Target>, Vec<Target>) {
         let checking = targets.clone();
+        let place = place.clone();
         let split = self
             .db
             .read(move |c| {
@@ -863,7 +964,7 @@ impl<A: Accounts> MailActions<A> {
                     let gone = messages::thread_messages(c, target.account_id, &target.thread_id)?
                         .iter()
                         .find(|m| m.id == id)
-                        .is_some_and(|m| !m.in_role(Role::Inbox));
+                        .is_some_and(|m| !m.in_set(&place));
                     if gone {
                         left.push(target);
                     } else {
@@ -890,6 +991,7 @@ impl<A: Accounts> MailActions<A> {
             reminders: Vec::new(),
             follow_ups: Vec::new(),
             staged,
+            cross: Vec::new(),
         };
         let recorded = Recorded(undo.id);
         let mut stack = self.lock();
@@ -1049,15 +1151,23 @@ impl<A: Accounts> MailActions<A> {
         targets: &[Target],
     ) -> Result<Vec<Target>, SyncError> {
         let targets = targets.to_vec();
+        let computed: std::collections::HashMap<AccountId, bool> = targets
+            .iter()
+            .map(|t| {
+                let is = crate::mailbox::archive_is_computed(self.accounts.as_ref(), t.account_id);
+                (t.account_id, is)
+            })
+            .collect();
         Ok(self
             .db
             .read(move |c| {
                 let mut gone = Vec::new();
                 for target in targets {
+                    let computed = computed.get(&target.account_id).copied().unwrap_or(true);
                     let held = messages::thread_messages(c, target.account_id, &target.thread_id)?
                         .iter()
                         .filter(|m| target.message_id.as_ref().is_none_or(|id| &m.id == id))
-                        .any(|m| folder.holds(m));
+                        .any(|m| folder.holds_on(m, computed));
                     if !held {
                         gone.push(target);
                     }
@@ -1089,6 +1199,9 @@ impl<A: Accounts> MailActions<A> {
                     remove: vec![],
                 });
             }
+            // A carry to another account runs on its own path, which
+            // works out each target's label change there and then.
+            MailAction::MoveTo { .. } => return vec![Ok(None); targets.len()],
             MailAction::DismissFollowUp => return vec![Ok(None); targets.len()],
             MailAction::Label {
                 add,

@@ -89,13 +89,20 @@ pub(super) fn backend(err: DavError, refused: &Mutex<Option<String>>) -> Backend
             BackendError::NeedsReauth
         }
         DavError::Forbidden(words) => BackendError::Forbidden(words),
+        DavError::Invalid(why) => BackendError::Invalid(why),
         DavError::NotFound => BackendError::NotFound,
         DavError::Changed => BackendError::Changed,
         DavError::InvalidSyncToken | DavError::NoSyncCollection => BackendError::StateLost,
         DavError::Busy(wait) => BackendError::RateLimited(wait),
+        DavError::Certificate(issue) => BackendError::Certificate(issue),
         DavError::Network(detail) => BackendError::Offline(detail),
+        // The server is down or a proxy found nothing behind it.
+        DavError::Http {
+            status: status @ 502..=504,
+            detail,
+        } => BackendError::Offline(format!("HTTP {status}: {detail}")),
         DavError::Http { status, detail } if status >= 500 => {
-            BackendError::Offline(format!("HTTP {status}: {detail}"))
+            BackendError::ServerFault(format!("HTTP {status}: {detail}"))
         }
         other => BackendError::Refused(other.to_string()),
     }
@@ -166,15 +173,11 @@ mod tests {
             backend(DavError::InvalidSyncToken, &refused),
             BackendError::StateLost
         ));
-        assert!(matches!(
-            backend(
-                DavError::Http {
-                    status: 502,
-                    detail: "bad gateway".into()
-                },
-                &refused
-            ),
-            BackendError::Offline(_)
-        ));
+        let answered = |status| {
+            let detail = "trouble".into();
+            backend(DavError::Http { status, detail }, &refused)
+        };
+        assert!(matches!(answered(500), BackendError::ServerFault(_)));
+        assert!(matches!(answered(502), BackendError::Offline(_)));
     }
 }

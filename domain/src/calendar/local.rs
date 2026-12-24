@@ -2,9 +2,12 @@
 //! no zone repeats in it, and so does one whose zone name nothing here
 //! reads, since the readers place its first occurrence there.
 
+// windows-gnu's clippy misses that the initializer is already const.
+#![cfg_attr(windows, allow(clippy::missing_const_for_thread_local))]
+
 use std::cell::Cell;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::RwLock;
 
 use chrono::{LocalResult, NaiveDateTime, Offset, TimeDelta, TimeZone};
 use chrono_tz::Tz;
@@ -15,10 +18,26 @@ thread_local! {
     static PINNED: Cell<Option<Tz>> = const { Cell::new(None) };
 }
 
-/// The computer's zone, read once on first use. UTC when nothing names a
-/// zone this build knows. A zone set with [`pinned`] wins on its thread.
+/// The computer's zone as of the last [`refresh`], or the first use. UTC
+/// when nothing names a zone this build knows. A zone set with [`pinned`]
+/// wins on its thread.
 pub fn zone() -> Tz {
     PINNED.get().unwrap_or_else(system)
+}
+
+/// The computer's zone read now, not from the copy [`zone`] keeps, for a
+/// window that asks when a person opens it.
+pub fn current() -> Tz {
+    PINNED.get().unwrap_or_else(system_zone)
+}
+
+/// Reads the computer's zone again, for the copy [`zone`] keeps. The
+/// calendar calls it each time it reloads, so a laptop that went from
+/// Lisbon to New York with the app running expands its repeats in New York.
+pub fn refresh() {
+    *ZONE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(system_zone());
 }
 
 /// Runs `f` as though the computer were in `zone`, on this thread only.
@@ -34,19 +53,43 @@ pub fn pinned<T>(zone: Tz, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+static ZONE: RwLock<Option<Tz>> = RwLock::new(None);
+
 fn system() -> Tz {
-    static ZONE: OnceLock<Tz> = OnceLock::new();
-    *ZONE.get_or_init(|| {
-        let link = std::fs::read_link("/etc/localtime").ok();
-        let file = std::fs::read_to_string("/etc/timezone").ok();
-        let zone = from_system(
-            std::env::var("TZ").ok().as_deref(),
-            link.as_deref(),
-            file.as_deref(),
-        );
-        tracing::debug!(zone = zone.name(), "the computer's time zone");
-        zone
-    })
+    if let Some(zone) = *ZONE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        return zone;
+    }
+    let zone = system_zone();
+    tracing::debug!(zone = zone.name(), "the computer's time zone");
+    *ZONE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(zone);
+    zone
+}
+
+#[cfg(not(windows))]
+fn system_zone() -> Tz {
+    let link = std::fs::read_link("/etc/localtime").ok();
+    let file = std::fs::read_to_string("/etc/timezone").ok();
+    from_system(
+        std::env::var("TZ").ok().as_deref(),
+        link.as_deref(),
+        file.as_deref(),
+    )
+}
+
+/// Windows has no zoneinfo files; `TZ` still wins, then the IANA name
+/// `iana-time-zone` resolves from the computer's zone setting.
+#[cfg(windows)]
+fn system_zone() -> Tz {
+    from_system(
+        std::env::var("TZ").ok().as_deref(),
+        None,
+        iana_time_zone::get_timezone().ok().as_deref(),
+    )
 }
 
 /// The instant clock time `naive` names in `zone`. A time the clocks

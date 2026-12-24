@@ -12,9 +12,9 @@ use mailrs_store::services::{Miss, ServiceKind};
 use mailrs_sync::{Missing, Offers, Withheld};
 
 use crate::app::App;
-use crate::offered::reason;
-use crate::settings::{Change, Settings};
 use crate::ui::preferences::google_route::Contacts;
+use mailrs_client::offered::reason;
+use mailrs_client::settings::{Change, Settings};
 
 /// The calendar settings and the accounts GNOME can show beside them.
 pub fn calendar_page(
@@ -109,7 +109,7 @@ pub fn account_rows(
             grant(id)
         })
     });
-    let added = !crate::offered::calendar_link(account, offers).shows_connect();
+    let added = !mailrs_client::offered::calendar_link(account, offers).shows_connect();
     if added {
         parent.add_row(&build(offers));
     }
@@ -218,6 +218,26 @@ fn hidden_calendar_row(app: &Rc<App>, account: AccountId) -> adw::ExpanderRow {
     row
 }
 
+/// A server's address and the user name the person typed for it, empty for
+/// a login that is the account's own.
+pub(crate) fn typed_server(
+    found: &[mailrs_store::services::FoundService],
+    kind: ServiceKind,
+) -> (String, String) {
+    found
+        .iter()
+        .find(|f| f.kind == kind)
+        .map(|f| {
+            let user = if f.source == "typed" {
+                f.user_name.clone()
+            } else {
+                String::new()
+            };
+            (f.url.clone(), user)
+        })
+        .unwrap_or_default()
+}
+
 /// The rows an earlier fill put in an account's row. They are held
 /// weakly, as is the account's row in the buttons' handlers: the buttons
 /// live inside those rows, so a strong hold would keep every row, button
@@ -250,7 +270,7 @@ fn fill_servers(app: &Rc<App>, row: &adw::ExpanderRow, account: &Account, shown:
                 row.remove(&old);
             }
         }
-        let lines = crate::servers::lines(
+        let lines = mailrs_client::servers::lines(
             &found,
             refused_calendar.as_deref(),
             refused_contacts.as_deref(),
@@ -341,16 +361,10 @@ fn fill_servers(app: &Rc<App>, row: &adw::ExpanderRow, account: &Account, shown:
                 });
             });
         }
-        let calendar = found
-            .iter()
-            .find(|f| f.kind == ServiceKind::CalDav)
-            .map(|f| f.url.clone())
-            .unwrap_or_default();
-        let contacts = found
-            .iter()
-            .find(|f| f.kind == ServiceKind::CardDav)
-            .map(|f| f.url.clone())
-            .unwrap_or_default();
+        let (calendar, contacts) = (
+            typed_server(&found, ServiceKind::CalDav),
+            typed_server(&found, ServiceKind::CardDav),
+        );
         edit.connect_clicked(move |button| {
             let (again_app, again_row, again_account, again_shown) = (
                 Rc::clone(&app),
@@ -358,11 +372,18 @@ fn fill_servers(app: &Rc<App>, row: &adw::ExpanderRow, account: &Account, shown:
                 account.clone(),
                 Rc::clone(&shown),
             );
-            super::dav_edit::present(&app, &account, &calendar, &contacts, button, move || {
-                if let Some(row) = again_row.upgrade() {
-                    fill_servers(&again_app, &row, &again_account, &again_shown);
-                }
-            });
+            super::dav_edit::present(
+                &app,
+                &account,
+                (calendar.0.as_str(), calendar.1.as_str()),
+                (contacts.0.as_str(), contacts.1.as_str()),
+                button,
+                move || {
+                    if let Some(row) = again_row.upgrade() {
+                        fill_servers(&again_app, &row, &again_account, &again_shown);
+                    }
+                },
+            );
         });
     });
 }
@@ -513,7 +534,7 @@ fn calendar(
     }
     let mut online_accounts = true;
     for (account, offers) in accounts {
-        if crate::offered::calendar_link(account, *offers).shows_connect() {
+        if mailrs_client::offered::calendar_link(account, *offers).shows_connect() {
             let row = adw::ActionRow::builder()
                 .use_markup(false)
                 .title(&account.email)
@@ -652,10 +673,11 @@ mod tests {
     use mailrs_sync::{Missing, Offers, Withheld};
 
     use super::{CalendarRow, ContactsRow, calendar_lack, contacts_row};
-    use crate::offered::reason;
+    use mailrs_client::offered::reason;
 
     fn account() -> Account {
         Account {
+            mail_off: false,
             id: 1,
             email: "me@gmail.com".into(),
             state: AccountState::Ok,

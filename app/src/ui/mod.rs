@@ -5,19 +5,24 @@ pub mod about;
 pub mod add_account;
 pub mod assistant;
 pub mod assistant_mcp_prefs;
+pub mod assistant_outside_prefs;
 pub mod assistant_prefs;
 pub mod assistant_skills_prefs;
 pub mod assistant_web_prefs;
 pub mod autocomplete;
 pub mod calendar;
 pub mod card_place;
+pub mod certificate;
+pub mod color_picker;
 pub mod combo_value;
 pub mod composer;
 pub mod confirm;
 pub mod contact_card;
+mod contacts;
 pub mod contacts_prefs;
 pub mod conversation;
 pub mod copied;
+mod count_badge;
 pub mod dav_edit;
 pub mod disclosure;
 pub mod eml_file;
@@ -26,14 +31,21 @@ pub mod find;
 pub mod gmail_password_page;
 pub mod goa_page;
 pub mod hide_my_email;
+mod icon_style_prefs;
 pub mod ics_file;
 pub mod invitation;
 pub mod key_import;
 pub mod link_preview;
 pub mod list_feed;
+#[cfg(any(target_os = "macos", test))]
+mod mac_text_keys;
+#[cfg(target_os = "macos")]
+pub use mac_text_keys::install as mac_text_keys_install;
 pub mod manage_folders;
+pub mod message_actions;
 pub mod moving;
 pub mod narrow_header;
+pub mod notices;
 pub mod own_project;
 pub mod permission;
 pub mod pgp;
@@ -44,21 +56,31 @@ pub mod queued;
 pub mod route_page;
 pub mod roving;
 pub mod rules;
+pub mod safe_popover;
 #[cfg(feature = "packaging-appimage")]
 pub mod sandbox_setup;
 pub mod search_suggest;
+pub mod seasonal;
+pub mod security_marks;
 pub(crate) mod sender_logo;
 pub mod sender_prefs;
 pub mod sidebar;
+pub mod signature_format;
+pub mod signature_paste;
+pub mod signature_preview;
 pub mod smart_editor;
 pub mod switch_jmap;
+mod tasks;
 pub mod templates;
 pub mod texture;
+pub mod theme_gallery;
+pub mod themes;
 pub mod thread_list;
 pub mod thread_row;
 pub mod tile_grid;
 pub mod toolbar;
 pub mod translation;
+mod undo_lane;
 pub mod unsubscribe;
 pub mod vacation;
 pub mod welcome;
@@ -72,7 +94,6 @@ use adw::prelude::ComboRowExt;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use mailrs_domain::Folder;
-use mailrs_domain::translate::gettext;
 pub use mailrs_sync::Mailbox;
 pub use mailrs_sync::mailbox::Standard;
 
@@ -115,23 +136,59 @@ pub const OWN_VIEW_COLORS: [&str; 2] = ["#ffffff", "#1e1e21"];
 #[allow(deprecated)]
 pub fn theme_page_colors(
     widget: &impl IsA<gtk::Widget>,
-) -> Option<(crate::render::PageColors, gdk::RGBA, bool)> {
+) -> Option<(mailrs_client::render::PageColors, gdk::RGBA, bool)> {
     let context = widget.style_context();
     let bg = context.lookup_color("view_bg_color")?;
     let fg = context.lookup_color("window_fg_color")?;
-    if OWN_VIEW_COLORS
-        .iter()
-        .filter_map(|own| gdk::RGBA::parse(*own).ok())
-        .any(|own| own == bg)
+    // A theme from Preferences names itself, so a page that happens to be
+    // as white as the app's own still takes the theme's text colour.
+    let themed = context.lookup_color("penguin_theme_active").is_some();
+    if !themed
+        && OWN_VIEW_COLORS
+            .iter()
+            .filter_map(|own| gdk::RGBA::parse(*own).ok())
+            .any(|own| own == bg)
     {
         return None;
     }
     let luminance = 0.2126 * bg.red() + 0.7152 * bg.green() + 0.0722 * bg.blue();
-    let colors = crate::render::PageColors {
-        bg: bg.to_str().to_string(),
-        fg: fg.to_str().to_string(),
+    let colors = mailrs_client::render::PageColors {
+        bg: page_color(&bg),
+        fg: page_color(&fg),
     };
     Some((colors, bg, luminance < 0.5))
+}
+
+/// `color`'s channels, for the page to mix its palette from. The page
+/// reads a colour as CSS writes it, in whole bytes, so the channels are
+/// taken from that form and what it mixes agrees with what it prints.
+pub fn page_color(color: &gdk::RGBA) -> mailrs_client::render::Rgba {
+    let color = gdk::RGBA::parse(color.to_str()).unwrap_or(*color);
+    mailrs_client::render::Rgba {
+        red: color.red(),
+        green: color.green(),
+        blue: color.blue(),
+        alpha: color.alpha(),
+    }
+}
+
+/// The family of a GTK font name such as "Ubuntu Sans 11", quoted for
+/// CSS. Quotes, braces, semicolons, angle brackets and backslashes drop
+/// out, so a setting cannot close the string or the rule it sits in.
+pub fn css_family(gtk_font_name: &str) -> String {
+    let description = gtk::pango::FontDescription::from_string(gtk_font_name);
+    let family = description
+        .family()
+        .map(|f| f.to_string())
+        .unwrap_or_default();
+    let clean: String = family
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\'' | '{' | '}' | ';' | '<' | '>' | '\\'))
+        .collect();
+    match clean.trim() {
+        "" => String::new(),
+        name => format!("\"{name}\""),
+    }
 }
 
 /// Puts `calendar` on `date`. The GTK 4.20 bindings take the date
@@ -190,38 +247,51 @@ pub fn header_least(header: &impl IsA<gtk::Widget>) -> (i32, i32) {
 }
 
 /// Lays `card` above the conversation page in the page's own column: as
-/// wide as the page's text at most, with the page's room at each side,
-/// which shrinks at the page's narrow width as the page's does. The bin
-/// returned is the band to show, hide and pack; `class` styles it.
-pub fn page_column(card: &impl IsA<gtk::Widget>, class: &str) -> adw::BreakpointBin {
-    use crate::render::{PAGE_MAX_WIDTH, PAGE_NARROW, PAGE_NARROW_SIDE, PAGE_SIDE};
-    use adw::prelude::BreakpointBinExt;
-    let width = PAGE_MAX_WIDTH - 2 * PAGE_SIDE;
-    let clamp = adw::Clamp::builder()
+/// wide as the page's text at most, with the page's room at each side. The
+/// clamp returned is the band to show, hide and pack; `class` styles it.
+/// It grows with the card's words. Pack it in a box [`narrow_with_page`]
+/// watches, which gives it the page's room on a narrow page.
+pub fn page_column(card: &impl IsA<gtk::Widget>, class: &str) -> adw::Clamp {
+    let width = mailrs_client::render::PAGE_MAX_WIDTH;
+    adw::Clamp::builder()
         .child(card)
         .maximum_size(width)
         .tightening_threshold(width)
-        .margin_start(PAGE_SIDE)
-        .margin_end(PAGE_SIDE)
-        .build();
-    // A breakpoint bin asks for a minimum size of its own; the band's
-    // content sets its real height.
-    let bin = adw::BreakpointBin::builder()
-        .child(&clamp)
-        .width_request(1)
-        .height_request(1)
+        .unit(adw::LengthUnit::Px)
+        .css_classes(["page-column", class])
         .visible(false)
+        .build()
+}
+
+/// Marks `column` with the `narrow` class while it is as narrow as the
+/// width at which the page in it takes less room at its sides.
+///
+/// A breakpoint bin tells its parent the height of one line whatever its
+/// words need, so it holds nothing here: an empty one watches the width.
+pub fn narrow_with_page(column: &gtk::Box) {
+    use adw::prelude::BreakpointBinExt;
+    let watch = adw::BreakpointBin::builder()
+        .child(&gtk::Box::default())
+        .width_request(1)
+        .height_request(0)
         .build();
-    bin.add_css_class(class);
-    if let Ok(condition) = adw::BreakpointCondition::parse(&format!("max-width: {PAGE_NARROW}px")) {
+    let condition = format!("max-width: {}px", mailrs_client::render::PAGE_NARROW);
+    if let Ok(condition) = adw::BreakpointCondition::parse(&condition) {
         let narrow = adw::Breakpoint::new(condition);
-        narrow.add_setters(&[
-            (&clamp, "margin-start", PAGE_NARROW_SIDE),
-            (&clamp, "margin-end", PAGE_NARROW_SIDE),
-        ]);
-        bin.add_breakpoint(narrow);
+        let (on, off) = (column.downgrade(), column.downgrade());
+        narrow.connect_apply(move |_| {
+            if let Some(column) = on.upgrade() {
+                column.add_css_class("narrow");
+            }
+        });
+        narrow.connect_unapply(move |_| {
+            if let Some(column) = off.upgrade() {
+                column.remove_css_class("narrow");
+            }
+        });
+        watch.add_breakpoint(narrow);
     }
-    bin
+    column.prepend(&watch);
 }
 
 /// A toast that shows `text` as written. libadwaita reads a toast's title
@@ -229,6 +299,57 @@ pub fn page_column(card: &impl IsA<gtk::Widget>, class: &str) -> adw::Breakpoint
 /// typed as "tom&jerry" or a server's error, would leave the toast blank.
 pub fn toast(text: &str) -> adw::Toast {
     adw::Toast::new(&window::toast_title(text))
+}
+
+/// Follows the input method's unfinished word in `entry`. While it is
+/// there, a key belongs to the input method: Enter accepts a candidate,
+/// Backspace corrects it and Escape cancels it. A handler in the capture
+/// phase runs ahead of the text widget that asks the input method, so it
+/// must let such a key through.
+pub fn track_preedit(entry: &gtk::Entry) -> std::rc::Rc<std::cell::Cell<bool>> {
+    use adw::prelude::*;
+    let composing = std::rc::Rc::new(std::cell::Cell::new(false));
+    if let Some(text) = entry.delegate().and_downcast::<gtk::Text>() {
+        let flag = std::rc::Rc::clone(&composing);
+        text.connect_preedit_changed(move |_, preedit| flag.set(!preedit.is_empty()));
+    }
+    composing
+}
+
+/// Makes `dialog` ask "Discard Changes?" before it goes while `changed`
+/// says there is something to lose. A plain dialog closes on Escape, and
+/// the words of a template or an automatic reply went with it. Close the
+/// dialog with `force_close` once what it holds is saved.
+pub fn confirm_discard(dialog: &adw::Dialog, changed: impl Fn() -> bool + 'static) {
+    use adw::prelude::*;
+    use mailrs_domain::translate::gettext;
+    dialog.set_can_close(false);
+    dialog.connect_close_attempt(move |dialog| {
+        if !changed() {
+            dialog.force_close();
+            return;
+        }
+        // An alert dialog closes itself in its own handler, which runs next.
+        glib::signal::signal_stop_emission_by_name(dialog, "close-attempt");
+        let ask = adw::AlertDialog::new(
+            Some(&gettext("Discard Changes?")),
+            Some(&gettext("What you wrote has not been saved.")),
+        );
+        ask.add_responses(&[
+            ("keep", &gettext("Keep Editing")),
+            ("discard", &gettext("Discard")),
+        ]);
+        ask.set_response_appearance("discard", adw::ResponseAppearance::Destructive);
+        ask.set_default_response(Some("keep"));
+        ask.set_close_response("keep");
+        let held = dialog.downgrade();
+        ask.connect_response(Some("discard"), move |_, _| {
+            if let Some(dialog) = held.upgrade() {
+                dialog.force_close();
+            }
+        });
+        ask.present(Some(dialog));
+    });
 }
 
 /// An action row that shows its title and subtitle as written. A row
@@ -542,35 +663,6 @@ impl FolderLook for Folder {
     }
 }
 
-/// Label colours from Gmail's palette: background and text.
-/// [`label_color_name`] names them in the reader's language.
-pub const LABEL_COLORS: [(&str, &str); 9] = [
-    ("#fb4c2f", "#ffffff"),
-    ("#ffad47", "#ffffff"),
-    ("#fad165", "#000000"),
-    ("#16a766", "#ffffff"),
-    ("#2da2bb", "#ffffff"),
-    ("#4a86e8", "#ffffff"),
-    ("#a479e2", "#ffffff"),
-    ("#f691b3", "#ffffff"),
-    ("#999999", "#ffffff"),
-];
-
-/// What the label colour menu calls the colour at `index`.
-pub fn label_color_name(index: usize) -> String {
-    match index {
-        0 => gettext("Red"),
-        1 => gettext("Orange"),
-        2 => gettext("Yellow"),
-        3 => gettext("Green"),
-        4 => gettext("Teal"),
-        5 => gettext("Blue"),
-        6 => gettext("Purple"),
-        7 => gettext("Pink"),
-        _ => gettext("Gray"),
-    }
-}
-
 /// A popover over `parent` holding `child`, for a picker built afresh
 /// each time it opens, such as Go to Date. It leaves `parent` once it
 /// closes, or every use would leave one more popover on the widget for
@@ -588,6 +680,27 @@ pub fn passing_popover(
         glib::idle_add_local_once(move || popover.unparent());
     });
     popover
+}
+
+/// Whether a single-letter key may act on the page behind `root`: no dialog
+/// is up, and the focus is neither in a text field nor in a popover. The
+/// mail, calendar, contacts and tasks pages all ask this, since a dialog
+/// sits inside the window and the window's keys run before it.
+pub fn letters_free(root: Option<gtk::Root>) -> bool {
+    use adw::prelude::AdwWindowExt;
+    let Some(root) = root else {
+        return true;
+    };
+    if root
+        .downcast_ref::<adw::Window>()
+        .is_some_and(|window| window.visible_dialog().is_some())
+    {
+        return false;
+    }
+    root.focus().is_none_or(|focus| {
+        !(focus.is::<gtk::Text>() || focus.is::<gtk::TextView>() || focus.is::<gtk::Editable>())
+            && focus.ancestor(gtk::Popover::static_type()).is_none()
+    })
 }
 
 /// Whether the desktop lets things move: animations on, and no ask for
@@ -669,7 +782,53 @@ pub(crate) mod checks {
 
 #[cfg(test)]
 mod tests {
-    use super::{split_shortcut, without_mnemonic};
+    use super::{css_family, page_color, split_shortcut, without_mnemonic};
+
+    #[test]
+    fn the_desktop_font_family_comes_from_gtk_font_name() {
+        assert_eq!(css_family("Ubuntu Sans 11"), "\"Ubuntu Sans\"");
+    }
+
+    #[test]
+    fn a_font_name_cannot_break_out_of_the_stylesheet() {
+        let family = css_family("Evil\";}body{x:<y\\ 11");
+        let inside = &family[1..family.len() - 1];
+        assert!(
+            !inside.contains(['"', '}', '{', ';', '<', '\\']),
+            "{family}"
+        );
+    }
+
+    /// `Rgba::css` stands in for `gdk::RGBA::to_str`, which wrote the
+    /// page's colours before, so it has to write each one the same way.
+    #[test]
+    fn a_page_colour_reads_as_gdk_writes_it() {
+        let same = |color: gtk::gdk::RGBA| {
+            assert_eq!(
+                page_color(&color).css(),
+                color.to_str().to_string(),
+                "{color:?}"
+            );
+        };
+        for text in [
+            "#f6f5f4",
+            "#303030",
+            "rgba(0,0,0,0.8)",
+            "rgba(255,255,255,0.8)",
+            "rgba(12,34,56,0.333333)",
+            "rgba(1,2,3,0.00001)",
+            "rgba(200,100,50,0.999)",
+            "rgba(200,100,50,0.9995)",
+        ] {
+            same(gtk::gdk::RGBA::parse(text).unwrap());
+        }
+        // Every opacity the dim text can take, over channels that fall
+        // between two bytes.
+        for step in 0..=100u8 {
+            let share = f32::from(step) / 100.0;
+            same(gtk::gdk::RGBA::new(share, 1.0 - share, share / 3.0, share));
+        }
+    }
 
     #[test]
     fn a_menu_item_is_named_without_its_mnemonic_marks() {

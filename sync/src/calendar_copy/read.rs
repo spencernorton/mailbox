@@ -21,6 +21,8 @@ pub struct Listed {
     pub calendars: Vec<Calendar>,
     /// The ids of the calendars the person took off the list.
     pub unlisted: Vec<String>,
+    /// For a subscription whose last read failed, why, by calendar id.
+    pub problems: std::collections::HashMap<String, String>,
 }
 
 impl<A: Accounts> CalendarCopy<A> {
@@ -38,6 +40,21 @@ impl<A: Accounts> CalendarCopy<A> {
         Ok(self
             .db
             .read(move |c| store::occurrences(c, &accounts, from, to, scope))
+            .await?)
+    }
+
+    /// [`Self::occurrences`] with the cancelled ones in place.
+    pub async fn occurrences_with_cancelled(
+        &self,
+        accounts: &[AccountId],
+        from: EpochMillis,
+        to: EpochMillis,
+        scope: CalendarScope,
+    ) -> Result<Vec<Occurrence>, SyncError> {
+        let accounts = accounts.to_vec();
+        Ok(self
+            .db
+            .read(move |c| store::occurrences_with_cancelled(c, &accounts, from, to, scope))
             .await?)
     }
 
@@ -85,6 +102,7 @@ impl<A: Accounts> CalendarCopy<A> {
                         account_id,
                         calendars: store::calendars(c, account_id)?,
                         unlisted: store::unlisted(c, account_id)?,
+                        problems: mailrs_store::feeds::errors(c, account_id)?,
                     });
                 }
                 Ok(listed)

@@ -50,13 +50,25 @@ async fn saving_a_draft_twice_leaves_one() {
 async fn a_replaced_draft_leaves_the_store_with_the_save() {
     let h = outlook().await;
     h.bootstrap_all().await;
-    let first = h.sync.save_draft(dated(), None, None).await.unwrap();
-    h.look().await;
-    assert!(h.stored(&first.draft_id).await, "the look stores it");
+    let first = h.sync.save_draft(RAW.to_vec(), None, None).await.unwrap();
+    // Put the first copy in the store, as a look at Drafts would.
+    let mut copy = crate::fake::meta(&first.message_id, "t1", now_millis(), &[]);
+    copy.account_id = h.account_id;
+    let (account_id, upsert) = (
+        h.account_id,
+        mailrs_store::messages::Change::Upsert {
+            meta: Box::new(copy),
+            generation: 1,
+        },
+    );
+    h.db.write(move |c| mailrs_store::messages::apply(c, account_id, &[upsert]).map(drop))
+        .await
+        .unwrap();
+    assert!(h.stored(&first.draft_id).await);
 
     let second = h
         .sync
-        .save_draft(dated(), None, Some(first.draft_id.clone()))
+        .save_draft(RAW.to_vec(), None, Some(first.draft_id.clone()))
         .await
         .unwrap();
 
@@ -351,4 +363,31 @@ async fn a_draft_with_a_large_file_is_saved_with_the_file() {
     assert_eq!(held.files[0].1.len(), 3_500_000);
     assert!(h.fake.with(|s| s.sent.is_empty()), "saving sends nothing");
     assert_eq!(mail.list_drafts().await.unwrap().len(), 1);
+}
+
+/// The JSON of a large message names its sender, or it would go from the
+/// account's own address whatever the person picked.
+#[tokio::test]
+async fn a_large_message_goes_from_the_address_picked() {
+    let h = outlook().await;
+    h.bootstrap_all().await;
+    let raw = mail_builder::MessageBuilder::new()
+        .from(("Dana at Sales", "sales@contoso.example"))
+        .to("ann@example.com")
+        .subject("Offer")
+        .message_id("offer@contoso.example")
+        .text_body("Here it is.")
+        .attachment("application/pdf", "offer.pdf", vec![b'x'; 3_500_000])
+        .write_to_vec()
+        .unwrap();
+    h.sync.services().mail.send(&raw, None).await.unwrap();
+    let id = Some("<offer@contoso.example>");
+    let sent = h.fake.with(|s| {
+        let mut held = s.messages.values();
+        held.find(|m| m.message.internet_message_id.as_deref() == id)
+            .cloned()
+    });
+    let head = mailrs_mime::head::head(&sent.unwrap().raw);
+    let from = head.header("From").unwrap_or_default();
+    assert!(from.contains("sales@contoso.example"), "{from}");
 }

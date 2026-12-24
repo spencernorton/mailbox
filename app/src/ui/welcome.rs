@@ -6,9 +6,9 @@
 use adw::prelude::*;
 use mailrs_domain::translate::gettext;
 
-use crate::add_account::post::{Band, Tile};
 use crate::ui::add_account::{browser_legend, by_hand_list, tiles};
 use crate::ui::post_band::PostBand;
+use mailrs_client::add_account::post::{Band, Tile};
 
 /// The band's height across the window, with the art at 1.25 times its
 /// size in the dialog.
@@ -24,6 +24,7 @@ pub fn first_account_page(
     microsoft: bool,
     on_tile: impl Fn(Tile) + 'static,
     on_by_hand: impl Fn() + 'static,
+    on_exchange: impl Fn() + 'static,
     on_calendar: impl Fn() + 'static,
 ) -> gtk::Widget {
     let band = PostBand::new(BAND, SCALE);
@@ -69,8 +70,9 @@ pub fn first_account_page(
     legend.set_halign(gtk::Align::Center);
     below.append(&legend);
     below.append(&gtk::Separator::builder().css_classes(["post-rule"]).build());
-    let (list, by_hand, calendar) = by_hand_list();
+    let (list, by_hand, exchange, calendar) = by_hand_list();
     by_hand.connect_activated(move |_| on_by_hand());
+    exchange.connect_activated(move |_| on_exchange());
     calendar.connect_activated(move |_| on_calendar());
     below.append(&list);
     column.append(&below);

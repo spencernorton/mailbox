@@ -133,7 +133,7 @@ impl<G: GraphApi> Microsoft<G> {
             (Some(html), _) => ("html", html.as_str()),
             (None, text) => ("text", text.as_deref().unwrap_or_default()),
         };
-        let draft = json!({
+        let mut draft = json!({
             "subject": parts.header("Subject").unwrap_or_default().trim(),
             "body": { "contentType": kind, "content": content },
             "toRecipients": recipients(&parts, "To"),
@@ -141,6 +141,9 @@ impl<G: GraphApi> Microsoft<G> {
             "bccRecipients": recipients(&parts, "Bcc"),
             "internetMessageId": format!("<{id}>"),
         });
+        if let Some(from) = recipients(&parts, "From").pop() {
+            draft["from"] = from;
+        }
         let made = self.graph().create_draft(&draft).await.map_err(backend)?;
         match self
             .upload_files(&made.id, &body.attachments, &mut parts)

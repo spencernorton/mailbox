@@ -25,7 +25,7 @@
 //! `Quick` owns would keep both alive for good.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -36,20 +36,20 @@ use mailrs_domain::calendar::repeat::Repeat;
 use mailrs_domain::calendar::{BusySpan, Calendar, Reminder, ReminderMethod};
 use mailrs_domain::translate::{fill, gettext};
 use mailrs_domain::{AccountId, EpochMillis, Provider};
-use mailrs_sync::{Offers, OwnCalls};
+use mailrs_sync::Offers;
 
 use super::colour_pick::ColourPick;
-use super::draft::{self, Availability, Draft, Meeting, TypeChoice};
+use super::draft::{self, Availability, Draft, Meeting, OwnCalls, TypeChoice};
 use super::editor;
-use super::layout;
-use super::tint;
-use super::words::{self, REMINDER_CHOICES};
-use crate::ui::autocomplete::{self, Contacts};
-use crate::ui::name;
 use super::free_busy::{
     SUGGESTION_STEP, Suggestion, days_covered, last_day, mark, mark_words, suggestion,
 };
-
+use super::tint;
+use crate::ui::autocomplete::{self, Contacts};
+use crate::ui::name;
+use crate::ui::safe_popover::{PopoverResult, safe_popup};
+use mailrs_client::calendar_layout as layout;
+use mailrs_client::calendar_words::{self as words, REMINDER_CHOICES};
 
 pub use super::free_busy::Schedules;
 
@@ -83,6 +83,8 @@ pub struct Setup {
     pub providers: Vec<Option<Provider>>,
     /// Each account's Outlook categories, for the colour row.
     pub categories: HashMap<AccountId, Vec<(String, String)>>,
+    /// The accounts whose new invitations get a Teams meeting by default.
+    pub teams_defaults: HashSet<AccountId>,
     pub contacts: Contacts,
     pub today: NaiveDate,
     /// Marks the span on the grid as it changes.
@@ -101,6 +103,7 @@ struct Context {
     offers: Vec<Offers>,
     providers: Vec<Option<Provider>>,
     categories: HashMap<AccountId, Vec<(String, String)>>,
+    teams_defaults: HashSet<AccountId>,
     // Shared rather than boxed, so a call takes its own handle and runs
     // after the borrow of the context ends: the view's answer to a save
     // may open quick create again, which refills the context.
@@ -186,7 +189,7 @@ pub fn reminders_at(index: usize) -> Option<Vec<Reminder>> {
     }
 }
 
-/// The meeting switch's words for the account's own calls: brand names,
+/// The meeting switch's words for the calendar's own calls: brand names,
 /// so not translated themselves.
 pub fn own_call_words(calls: OwnCalls) -> String {
     let service = match calls {
@@ -331,7 +334,6 @@ fn hours_of(time: NaiveTime) -> f64 {
     f64::from(time.hour()) + f64::from(time.minute()) / 60.0
 }
 
-
 /// Where the end goes when its clock is set to `time` in `zone`: on the
 /// day the end shows, so a span of several days keeps its last day, and
 /// on the day after the start when that would not end after the start,
@@ -344,7 +346,6 @@ pub fn end_at(start: EpochMillis, end: EpochMillis, time: NaiveTime, zone: Tz) -
     let next = local_day(start, zone) + chrono::Duration::days(1);
     layout::instant_at(next, hours_of(time), &zone)
 }
-
 
 /// The header's time line: the date and the clock, or the day or days a
 /// whole-day entry covers, which a clock would read as "00:00–00:00".
@@ -361,7 +362,7 @@ fn time_line(draft: &Draft) -> String {
         return if first == last {
             fill(
                 &gettext("{date} · All day"),
-                &[("date", &crate::format::long_date(first))],
+                &[("date", &mailrs_client::format::long_date(first))],
             )
         } else {
             words::all_day_range_words(first, last)
@@ -893,7 +894,6 @@ impl Quick {
             .build();
         popover.set_parent(parent);
 
-
         let this = Rc::new(Quick {
             popover,
             parent: parent.clone().upcast(),
@@ -1108,6 +1108,7 @@ impl Quick {
             if let Some(draft) = this.draft.borrow_mut().as_mut() {
                 draft.place = entry.text().to_string();
             }
+            this.refresh_meeting();
         });
         let weak = Rc::downgrade(self);
         self.meeting.connect_active_notify(move |switch| {
@@ -1115,12 +1116,9 @@ impl Quick {
             if this.quiet.get() {
                 return;
             }
+            let own = this.own_calls().filter(|_| switch.is_active());
             if let Some(draft) = this.draft.borrow_mut().as_mut() {
-                draft.meeting = if switch.is_active() {
-                    Meeting::Own
-                } else {
-                    Meeting::None
-                };
+                draft.pick_meeting(own.map_or(Meeting::None, Meeting::Own));
             }
         });
         let weak = Rc::downgrade(self);
@@ -1136,6 +1134,7 @@ impl Quick {
             if let Some(draft) = this.draft.borrow_mut().as_mut() {
                 draft.notes = text;
             }
+            this.refresh_meeting();
         });
 
         // People.
@@ -1284,6 +1283,7 @@ impl Quick {
             offers,
             providers,
             categories,
+            teams_defaults,
             contacts: _,
             today,
             ghost,
@@ -1297,6 +1297,7 @@ impl Quick {
             offers,
             providers,
             categories,
+            teams_defaults,
             ghost: Rc::from(ghost),
             schedules,
             on_save: Rc::from(on_save),
@@ -1331,8 +1332,9 @@ impl Quick {
             self.popover.set_pointing_to(Some(&translated));
         }
         self.popover.set_position(side);
-        self.popover.popup();
-        self.title.grab_focus();
+        if safe_popup(&self.popover) == PopoverResult::Shown {
+            self.title.grab_focus();
+        }
     }
 
     /// Closes the popover, such as when the view's range changes under
@@ -1584,8 +1586,6 @@ impl Quick {
     /// the time shows. Outlook keeps out of office as an ordinary event
     /// shown as away, so nothing hides there.
     fn refresh_typed(self: &Rc<Self>) {
-        let offers = self.offers();
-        let typed = self.typed();
         let strict = self.strict_typed();
         self.all_day_box.set_visible(!strict);
         self.place_row.set_visible(!strict);
@@ -1596,14 +1596,42 @@ impl Quick {
         if strict && self.tabs.active_name().as_deref() == Some("people") {
             self.tabs.set_active_name(Some("details"));
         }
-        let calls = offers.own_calls.filter(|_| !typed);
-        self.meeting_row.set_visible(calls.is_some());
-        if let Some(calls) = calls {
-            self.meeting_label.set_label(&own_call_words(calls));
-            name(&self.meeting, &own_call_words(calls));
-        } else if self.meeting.is_active() {
-            self.meeting.set_active(false);
+        self.refresh_meeting();
+    }
+
+    /// The call service the picked calendar's server makes a link with,
+    /// which out of office and focus time take none of.
+    fn own_calls(&self) -> Option<OwnCalls> {
+        self.picked_calendar()
+            .as_ref()
+            .and_then(OwnCalls::of)
+            .filter(|_| !self.typed())
+    }
+
+    /// Shows the switch for the calendar's own call, on or off as the
+    /// draft has it, which until the person moves it follows the account's
+    /// Teams default ([`Draft::settle_meeting`]).
+    fn refresh_meeting(&self) {
+        let own = self.own_calls();
+        let on = {
+            let mut draft = self.draft.borrow_mut();
+            let Some(draft) = draft.as_mut() else { return };
+            let teams = self
+                .context
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| c.teams_defaults.contains(&draft.account_id));
+            draft.settle_meeting(own, teams);
+            matches!(draft.meeting, Meeting::Own(_))
+        };
+        self.meeting_row.set_visible(own.is_some());
+        if let Some(own) = own {
+            self.meeting_label.set_label(&own_call_words(own));
+            name(&self.meeting, &own_call_words(own));
         }
+        let quiet = self.quiet.replace(true);
+        self.meeting.set_active(on);
+        self.quiet.set(quiet);
     }
 
     /// Whether the draft is out of office or focus time.
@@ -1632,17 +1660,21 @@ impl Quick {
         let zone = shown_zone(&draft);
         let start_day = local_day(draft.start, zone);
         let end_day = if draft.all_day {
-            draft.end_date()
+            draft.end_day()
         } else {
             last_day(draft.start, draft.end, zone)
         };
         let days = draft.all_day || draft.type_choice() == TypeChoice::OutOfOffice;
         self.quiet.set(true);
-        self.date
-            .set_label(&crate::format::short_date(start_day, chrono::Local::now().date_naive()));
+        self.date.set_label(&mailrs_client::format::short_date(
+            start_day,
+            chrono::Local::now().date_naive(),
+        ));
         crate::ui::set_calendar_date(&self.date_calendar, &editor::day_to_glib(start_day));
-        self.end_date
-            .set_label(&crate::format::short_date(end_day, chrono::Local::now().date_naive()));
+        self.end_date.set_label(&mailrs_client::format::short_date(
+            end_day,
+            chrono::Local::now().date_naive(),
+        ));
         crate::ui::set_calendar_date(&self.end_calendar, &editor::day_to_glib(end_day));
         editor::select_time(&self.start_time, local_time(draft.start, zone));
         editor::select_time(&self.end_time, local_time(draft.end, zone));
@@ -1654,7 +1686,7 @@ impl Quick {
         // The repeat's day is the one the rule is written for: in the
         // event's own zone, or the UTC date of an all-day event
         // (`Draft::rules`), as the editor reads it.
-        let rule_day = local_day(draft.start, draft.date_zone());
+        let rule_day = local_day(draft.start, draft.rows_zone());
         let presets = mailrs_domain::calendar::repeat::presets(rule_day);
         let carried = draft.repeat.carried(rule_day);
         let names: Vec<String> = presets.iter().map(words::repeat_words).collect();
@@ -1758,9 +1790,7 @@ impl Quick {
             .borrow()
             .as_ref()
             .map_or((false, None), |d| (d.all_day, d.reminders.clone()));
-        let mut names = vec![calendar_reminder_words(
-            calendar.default_reminders(all_day),
-        )];
+        let mut names = vec![calendar_reminder_words(calendar.default_reminders(all_day))];
         names.extend(REMINDER_CHOICES.iter().map(|m| words::reminder_words(*m)));
         names.push(gettext("No reminder"));
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -1803,10 +1833,7 @@ impl Quick {
             .as_ref()
             .and_then(|c| c.categories.get(&account).cloned())
             .unwrap_or_default();
-        let calendar_colour = self
-            .picked_calendar()
-            .map(|c| c.color)
-            .unwrap_or_default();
+        let calendar_colour = self.picked_calendar().map(|c| c.color).unwrap_or_default();
         self.quiet.set(true);
         let offers = self
             .colour
@@ -1846,7 +1873,9 @@ impl Quick {
 
     fn remove_guest(self: &Rc<Self>, email: &str) {
         if let Some(draft) = self.draft.borrow_mut().as_mut() {
-            draft.guests.retain(|g| !g.email.eq_ignore_ascii_case(email));
+            draft
+                .guests
+                .retain(|g| !g.email.eq_ignore_ascii_case(email));
         }
         self.refresh_people();
     }
@@ -1939,6 +1968,7 @@ impl Quick {
         self.no_guests.set_visible(guests.is_empty());
         self.people_count.set_label(&guests.len().to_string());
         self.people_count.set_visible(!guests.is_empty());
+        self.refresh_meeting();
         // Asking first lets go of answers for other days before the marks
         // draw, so nothing reads free for time no server checked.
         self.ask_schedules();
@@ -2061,8 +2091,7 @@ impl Quick {
             match marked {
                 Some((text, class)) => {
                     row.mark.set_label(&format!("● {text}"));
-                    row.mark
-                        .set_css_classes(&["caption", "quick-mark", class]);
+                    row.mark.set_css_classes(&["caption", "quick-mark", class]);
                     row.mark.set_visible(true);
                 }
                 None => row.mark.set_visible(false),
@@ -2071,7 +2100,11 @@ impl Quick {
         let mut answered: Vec<&[BusySpan]> = draft
             .guests
             .iter()
-            .filter_map(|g| answers.get(&g.email.to_lowercase()).and_then(|b| b.as_deref()))
+            .filter_map(|g| {
+                answers
+                    .get(&g.email.to_lowercase())
+                    .and_then(|b| b.as_deref())
+            })
             .collect();
         if !answered.is_empty()
             && let Some(own) = self
@@ -2291,14 +2324,26 @@ mod tests {
         let zone: Tz = "America/Denver".parse().unwrap();
         let five = NaiveTime::from_hms_opt(17, 0, 0).unwrap();
         // Monday 14:00 to Wednesday 15:00: the end stays on Wednesday.
-        let (start, end) = (at(zone, (2026, 12, 14), 14.0), at(zone, (2026, 12, 16), 15.0));
-        assert_eq!(end_at(start, end, five, zone), at(zone, (2026, 12, 16), 17.0));
+        let (start, end) = (
+            at(zone, (2026, 12, 14), 14.0),
+            at(zone, (2026, 12, 16), 15.0),
+        );
+        assert_eq!(
+            end_at(start, end, five, zone),
+            at(zone, (2026, 12, 16), 17.0)
+        );
         // 23:00 to 23:30, then 01:00: past midnight, onto the next day.
-        let (start, end) = (at(zone, (2026, 12, 14), 23.0), at(zone, (2026, 12, 14), 23.5));
+        let (start, end) = (
+            at(zone, (2026, 12, 14), 23.0),
+            at(zone, (2026, 12, 14), 23.5),
+        );
         let one = NaiveTime::from_hms_opt(1, 0, 0).unwrap();
         assert_eq!(end_at(start, end, one, zone), at(zone, (2026, 12, 15), 1.0));
         // An end at midnight belongs to the day before it.
-        let (start, end) = (at(zone, (2026, 12, 14), 22.0), at(zone, (2026, 12, 15), 0.0));
+        let (start, end) = (
+            at(zone, (2026, 12, 14), 22.0),
+            at(zone, (2026, 12, 15), 0.0),
+        );
         assert_eq!(
             end_at(start, end, NaiveTime::from_hms_opt(23, 0, 0).unwrap(), zone),
             at(zone, (2026, 12, 14), 23.0)
@@ -2308,7 +2353,10 @@ mod tests {
     #[test]
     fn free_busy_covers_every_day_the_event_touches() {
         let zone: Tz = "America/Denver".parse().unwrap();
-        let (start, end) = (at(zone, (2026, 12, 14), 23.0), at(zone, (2026, 12, 15), 1.0));
+        let (start, end) = (
+            at(zone, (2026, 12, 14), 23.0),
+            at(zone, (2026, 12, 15), 1.0),
+        );
         let ((first, last), from, to) = days_covered(start, end, zone);
         assert_eq!(first, NaiveDate::from_ymd_opt(2026, 12, 14).unwrap());
         assert_eq!(last, NaiveDate::from_ymd_opt(2026, 12, 15).unwrap());

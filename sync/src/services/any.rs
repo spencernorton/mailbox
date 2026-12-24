@@ -20,12 +20,14 @@ use mailrs_mime::Parts;
 use super::beside::RulesBeside;
 use super::clients::{AnyDav, AnyGmail, AnyGraph, AnyImap, AnyJmap, AnyPop3, AnySieve, AnySmtp};
 use super::local::LocalRules;
+use super::local_contacts::LocalContacts;
 use super::{
-    AutoReplyService, Backfill, OlderMail, CalDav, CalendarService, CardDav, Changes, Claimed,
-    ContactsService, Found, GmailImap, Google, Held, IdentityService, Imap, Jmap, JmapSieve,
-    KeywordsPage, Look, MailBackend, MailCapabilities, Microsoft, NoMail, Pop3, RawMessage,
-    ReceiptOut, Refused, Relocated, RemoteRef, RulesPlace, RulesService, SearchQuery,
-    SendAsAddress, Settled, SieveRules, Storage, SyncState, Unapplied, Unheld, Want, Withheld,
+    AutoReplyService, Backfill, CalDav, CalendarService, CardDav, Changes, Claimed,
+    ContactsService, Ews, Feeds, Found, GmailImap, Google, Held, IdentityService, Imap, Jmap,
+    JmapSieve, KeywordsPage, Landing, Look, MailBackend, MailCapabilities, Microsoft, NoMail,
+    OlderMail, Pop3, RawMessage, ReceiptOut, Refused, Relocated, RemoteRef, RulesPlace,
+    RulesService, SearchQuery, SendAsAddress, Settled, SieveRules, Storage, SyncState, Unapplied,
+    Unheld, Want, Withheld,
 };
 use crate::api::{DraftRef, SavedDraft};
 use crate::{BackendError, MailOp};
@@ -39,6 +41,7 @@ macro_rules! forward_dav {
             $enum::Microsoft(adapter) => adapter.$method($($arg),*).await,
             $enum::Dav(adapter) => adapter.$method($($arg),*).await,
             $enum::Jmap(adapter) => adapter.$method($($arg),*).await,
+            $enum::Feeds(adapter) => adapter.$method($($arg),*).await,
         }
     };
 }
@@ -83,6 +86,7 @@ macro_rules! forward_all {
             $enum::Jmap(adapter) => adapter.$method($($arg),*).await,
             $enum::Microsoft(adapter) => adapter.$method($($arg),*).await,
             $enum::Pop3(adapter) => adapter.$method($($arg),*).await,
+            $enum::Ews(adapter) => adapter.$method($($arg),*).await,
             $enum::NoMail(adapter) => adapter.$method($($arg),*).await,
         }
     };
@@ -98,6 +102,7 @@ macro_rules! forward_all_now {
             $enum::Jmap(adapter) => adapter.$method($($arg),*),
             $enum::Microsoft(adapter) => adapter.$method($($arg),*),
             $enum::Pop3(adapter) => adapter.$method($($arg),*),
+            $enum::Ews(adapter) => adapter.$method($($arg),*),
             $enum::NoMail(adapter) => adapter.$method($($arg),*),
         }
     };
@@ -109,6 +114,7 @@ type GmailImapAdapter = GmailImap<AnyImap, AnySmtp>;
 type JmapAdapter = Jmap<AnyJmap>;
 type MicrosoftAdapter = Microsoft<AnyGraph>;
 type Pop3Adapter = Pop3<AnySmtp, AnyPop3>;
+type EwsAdapter = Ews;
 
 /// An account's mail.
 #[derive(Clone)]
@@ -120,6 +126,7 @@ pub enum AnyMail {
     Jmap(JmapAdapter),
     Microsoft(MicrosoftAdapter),
     Pop3(Pop3Adapter),
+    Ews(EwsAdapter),
     /// A calendar account, which has none.
     NoMail(NoMail),
 }
@@ -134,6 +141,8 @@ pub enum AnyCalendar {
     Dav(CalDav<AnyDav>),
     /// A JMAP server's own calendars.
     Jmap(JmapAdapter),
+    /// The calendars subscribed to by link.
+    Feeds(Feeds),
 }
 
 /// An account's address book.
@@ -143,6 +152,8 @@ pub enum AnyContacts {
     Microsoft(MicrosoftAdapter),
     Dav(CardDav<AnyDav>),
     Jmap(JmapAdapter),
+    /// A book kept on this computer, for an account whose server has none.
+    Local(LocalContacts),
 }
 
 /// The rules an account's server runs, or this computer does.
@@ -179,6 +190,7 @@ pub enum AnyIdentities {
     Jmap(JmapAdapter),
     Microsoft(MicrosoftAdapter),
     Pop3(Pop3Adapter),
+    Ews(EwsAdapter),
     /// A calendar account, which sends nothing.
     NoMail(NoMail),
 }
@@ -193,6 +205,12 @@ impl AnyMail {
     /// A label of the account can take a colour. Gmail's IMAP keeps none.
     pub fn label_colors(&self) -> bool {
         !matches!(self, AnyMail::GmailImap(_))
+    }
+
+    /// The server cannot keep a label's colour, so this computer does, and
+    /// a listing leaves it as it is.
+    pub fn keeps_colors_here(&self) -> bool {
+        matches!(self, AnyMail::Imap(_) | AnyMail::Jmap(_))
     }
 
     /// The account's session offers Masked Email.
@@ -232,6 +250,7 @@ impl AnyMail {
             AnyMail::Jmap(_) => Withheld::NONE,
             AnyMail::Microsoft(adapter) => adapter.withheld(),
             AnyMail::Pop3(_) => Withheld::NONE,
+            AnyMail::Ews(_) => Withheld::NONE,
             AnyMail::NoMail(_) => Withheld::NONE,
         }
     }
@@ -311,8 +330,24 @@ impl MailBackend for AnyMail {
         forward_all!(AnyMail, self, destroy_checked(messages, mailbox))
     }
 
+    async fn destroy_landing(
+        &self,
+        messages: &[String],
+        mailbox: &str,
+    ) -> Vec<Result<(), BackendError>> {
+        forward_all!(AnyMail, self, destroy_landing(messages, mailbox))
+    }
+
+    async fn still_in(&self, message: &str, mailbox: &str) -> Result<bool, BackendError> {
+        forward_all!(AnyMail, self, still_in(message, mailbox))
+    }
+
     fn person_waiting(&self) -> bool {
         forward_all_now!(AnyMail, self, person_waiting())
+    }
+
+    fn backfill_pause(&self) -> Option<Duration> {
+        forward_all_now!(AnyMail, self, backfill_pause())
     }
 
     async fn stand_by(&self, wait: Duration) {
@@ -391,6 +426,14 @@ impl MailBackend for AnyMail {
 
     async fn append(&self, raw: &[u8], mailbox: &str) -> Result<String, BackendError> {
         forward_all!(AnyMail, self, append(raw, mailbox))
+    }
+
+    async fn land_copy(&self, raw: &[u8], at: &Landing<'_>) -> Result<String, BackendError> {
+        forward_all!(AnyMail, self, land_copy(raw, at))
+    }
+
+    fn lands_copies(&self) -> bool {
+        forward_all_now!(AnyMail, self, lands_copies())
     }
 
     async fn fetch_structure(&self, id: &str) -> Result<Parts, BackendError> {
@@ -514,12 +557,20 @@ impl MailBackend for AnyMail {
         forward_all_now!(AnyMail, self, reset_follow(mailbox))
     }
 
+    fn follows_mailboxes(&self) -> bool {
+        forward_all_now!(AnyMail, self, follows_mailboxes())
+    }
+
     fn set_window_open(&self, open: bool) {
         forward_all_now!(AnyMail, self, set_window_open(open))
     }
 
     fn check_now(&self) {
         forward_all_now!(AnyMail, self, check_now())
+    }
+
+    fn reset_connections(&self) {
+        forward_all_now!(AnyMail, self, reset_connections())
     }
 
     fn poll_interval(&self) -> Option<Duration> {
@@ -617,6 +668,10 @@ impl CalendarService for AnyCalendar {
         forward_dav!(AnyCalendar, self, import_event(event))
     }
 
+    async fn holds_uid(&self, calendar: &str, uid: &str) -> Result<bool, BackendError> {
+        forward_dav!(AnyCalendar, self, holds_uid(calendar, uid))
+    }
+
     async fn upload_attachment(
         &self,
         file: &model::Attachment,
@@ -627,6 +682,10 @@ impl CalendarService for AnyCalendar {
 
     async fn share_file(&self, file_id: &str, email: &str) -> Result<(), BackendError> {
         forward_dav!(AnyCalendar, self, share_file(file_id, email))
+    }
+
+    async fn delete_file(&self, file_id: &str) -> Result<(), BackendError> {
+        forward_dav!(AnyCalendar, self, delete_file(file_id))
     }
 
     async fn move_event(
@@ -670,11 +729,39 @@ macro_rules! forward_contacts {
             AnyContacts::Microsoft(adapter) => adapter.$method($($arg),*).await,
             AnyContacts::Dav(adapter) => adapter.$method($($arg),*).await,
             AnyContacts::Jmap(adapter) => adapter.$method($($arg),*).await,
+            AnyContacts::Local(adapter) => adapter.$method($($arg),*).await,
         }
     };
 }
 
 impl ContactsService for AnyContacts {
+    async fn address_books(&self) -> Result<Vec<(String, String)>, BackendError> {
+        forward_contacts!(self, address_books())
+    }
+
+    fn edits_details(&self) -> bool {
+        match self {
+            Self::Google(adapter) => adapter.edits_details(),
+            Self::Microsoft(adapter) => adapter.edits_details(),
+            Self::Dav(adapter) => adapter.edits_details(),
+            Self::Jmap(adapter) => adapter.edits_details(),
+            Self::Local(adapter) => adapter.edits_details(),
+        }
+    }
+    fn keeps_groups_here(&self) -> bool {
+        match self {
+            Self::Dav(adapter) => adapter.keeps_groups_here(),
+            _ => false,
+        }
+    }
+    async fn delete_contact(
+        &self,
+        resource: &str,
+        revision: Option<&str>,
+    ) -> Result<(), BackendError> {
+        forward_contacts!(self, delete_contact(resource, revision))
+    }
+
     async fn connections(
         &self,
         page_token: Option<&str>,
@@ -794,6 +881,8 @@ impl AnyCalendar {
         match self {
             AnyCalendar::Google(_) | AnyCalendar::Microsoft(_) | AnyCalendar::Jmap(_) => true,
             AnyCalendar::Dav(adapter) => adapter.tells_organizer(),
+            // Nobody organizes a published calendar, and nothing is answered.
+            AnyCalendar::Feeds(_) => false,
         }
     }
 }

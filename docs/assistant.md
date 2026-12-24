@@ -52,6 +52,16 @@ delete a stuck message from the Outbox. It lists your reminders, moves
 one to a new time, or cancels it and puts the conversation back in the
 inbox. It lists muted mail and your smart mailboxes, and unmutes.
 
+It works with your tasks: it lists them, adds one on its own or from a
+message, changes its day, reminder, repeat, notes, checklist or list, and
+ticks it. "What do I need to do this week?" and "Remind me to pay this
+bill" both work. A change shows the same Undo as on the Tasks page.
+
+It can run your rules on mail you already have, as Run Rule Now does. It
+counts first, and the question names each rule and how many messages it
+would change. It can also list mail by the last message you received, so
+your own replies do not move a conversation up.
+
 It looks after what you keep, too: it renames, recolours and deletes
 labels, changes and deletes smart mailboxes, saves and deletes templates,
 adds and changes Google contacts, and keeps the list of senders whose
@@ -65,7 +75,7 @@ one gets a number; an export never replaces a file.
 
 It reads an attachment as text when the file is plain text, a web page or
 a PDF. PDFs need `pdftotext`, which the `poppler-utils` package installs;
-other files, such as pictures, it can name but not read.
+other files, such as pictures, require the optional original-file access below.
 
 It lists the newsletters you have had in the last three months, with how
 many messages each sender wrote and how their list lets go, so "the Figma
@@ -79,6 +89,20 @@ type. A list you untick there is left alone. One page takes up to 45
 seconds, so twenty of them can take minutes. Each list comes back as
 done, sent but unconfirmed, failed, opened in your browser for you to
 finish, or declined.
+
+## Reading long conversations
+
+The assistant can page through `read_conversation` with `message_offset`, request
+headers alone, select a `message_id`, and continue message or attachment text
+with `offset`. Each page holds up to 20 messages, with 8,000 Unicode characters
+per body. Text, HTML and PDF attachments can be read in parts, up to 25 MB per
+file. Each result names the next offset or null when it ends. PDF extraction
+requires `pdftotext`; it does not perform OCR.
+
+The API chat history retains about 240,000 serialized bytes before removing
+older whole turns. This is a history budget, not the model's token limit. The
+current turn can exceed that budget. Provider limits and Model Requests per
+Answer still apply, so a long task may need follow-up questions.
 
 ## Summarize and Explain
 
@@ -98,6 +122,65 @@ Under Preferences > AI > Safety, Allow Tools in Summaries and Explanations
 lets new analysis chats use the ordinary assistant tools. This is off by
 default. Turning it on allows those chats to read other mail, take actions,
 and contact external services, subject to their usual approval rules.
+
+## Images and original files
+
+Preferences > AI > Safety has two switches, both off by default:
+
+- **Allow Image Attachments** lets the model request PNG, JPEG, GIF and WebP
+  attachments as images. It also works with a local OpenAI-compatible server
+  running a vision model with tool calling, such as Qwen-VL. A text-only model cannot read them.
+- **Allow Any Attachment** also allows other original files, including images.
+  While it is on, Allow Image Attachments stays on and cannot be switched off.
+  On connections that support original documents, ask to read the original when a PDF has a scan or diagrams. The model can use
+  `original: true` on the attachment-reading tool.
+
+Original files are limited to 5 MB each and 20 MB per answer and go to the selected provider only
+when requested. They are never executed. OpenAI Responses accepts supported
+Office documents and spreadsheets as file inputs. Claude Code and connections under **Local Server** (including Qwen) receive
+supported pictures as images when allowed. Claude Code does not pass other
+files from a tool to the model: it saves them to disk and hands over a path the
+model cannot open, so Penguin Mail offers it no original files. For other attachments they read
+extracted text from plain text, HTML and PDFs, even with Allow Any Attachment
+on. Scanned PDFs without a text layer need OCR before these connections can
+read them. Other file formats return an error if text extraction is unavailable.
+
+Anthropic API and hosted Chat Completions connections can receive images and
+original PDFs. Other coding-agent CLIs receive MCP image or embedded-resource
+blocks. The selected provider and model determine which formats they accept.
+
+The switches control new attachment reads in summaries, follow-up questions,
+ordinary assistant chats and reply suggestions. Changing provider replaces old
+binary content with descriptions; the new model can request the attachment again.
+Text extraction still works without either switch, up to 25 MB per file.
+
+See the [OpenAI file-input formats](https://developers.openai.com/api/docs/guides/file-inputs)
+and [Anthropic tool-result formats](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls).
+
+## Writing in the composer
+
+The **Write with AI** button in a composer offers Write a Message, Improve
+Writing, Correct Spelling and Grammar, Translate, and, for replies, Suggest a
+Reply. Edit the instructions to specify a language, tone or the points to cover.
+Translate uses the Translation model; other writing actions use the Assistant model.
+The dialog shows where the words will go before you press Generate Suggestion.
+
+The suggestion appears in an editable preview. Apply to Draft replaces the
+selection, or the body above the recognized signature and unfolded history.
+The replacement is plain text; formatting in that part is replaced. Select text
+without inline images to edit a body that contains them. Undo restores the prior
+text and formatting. If the signature was changed or removed, select the words
+to edit explicitly. Recipients, subject, attached files and folded quoted history stay as they
+were. A changed or closed draft cannot receive a late suggestion. Stop or closing
+the dialog cancels the request, and nothing sends mail.
+
+Only Suggest a Reply lets the model read the original account's conversation and its
+allowed attachments through read-only tools. If that conversation is unavailable,
+the dialog reports the error. A reply with only a saved quote uses that quote.
+The other writing actions use only the held draft text and subject, even in a
+reply; they do not fetch or send the conversation, quote or attachments.
+Editing keeps the draft language unless the request asks to translate it.
+No mailbox actions, skills, MCP servers or web tools are available in the composer.
 
 ## Writing and drafts
 
@@ -174,16 +257,19 @@ dialog says so and opens the page that turns it on.
 
 ## Reasoning
 
-Preferences → AI has separate reasoning switches for assistant chats and
-email translations. Chats allow reasoning by default; translations request
-faster answers without it. Changes apply to the next request and keep the
+Preferences → AI has separate reasoning switches for assistant chats,
+email translations and reading bookings. Chats allow reasoning by default;
+translations and booking reads request faster answers without it. Changes apply to the next request and keep the
 chat history. Show Details Expanded controls how reasoning and tool rows
 are displayed, independently of whether reasoning is requested.
 
 OpenAI-compatible servers are asked to skip reasoning when it is off.
 A server that rejects the control falls back to its default. Anthropic
 models use their supported thinking controls; models that always reason
-use lower effort instead. Claude Code follows its own settings.
+use lower effort instead. With a switch on, Claude Code follows its own
+settings; with it off, Claude Code gets `MAX_THINKING_TOKENS=0` and
+`CLAUDE_CODE_EFFORT_LEVEL=low`. The other coding tools follow their own
+settings.
 
 ## What it did
 
@@ -246,17 +332,49 @@ message with text and asks the model to leave text already in that
 language unchanged. **Never Translate** still applies to source languages
 the app recognizes.
 
+## Booking cards
+
+Penguin Mail reads the booking details a sender builds into a message,
+such as a flight's times or an order's tracking number, on your computer
+and shows them in a card. Many senders build in nothing. With the
+assistant on, it reads those messages too, when they look like a booking or an
+order, and fills in the same card.
+
+- It reads one message at a time, as it arrives and when you open one it
+  has not read. It never reads old mail on its own, and it reads at most 30
+  messages in 24 hours, across all your accounts. Past that, reads wait for
+  the next day.
+- Each read sends the sender, the subject, the date, the message's text
+  without quoted replies and the footer below the signature, cut at
+  12,000 characters, and up to 40 of its link addresses with their words. It
+  sends no attachments, pictures or other messages.
+- Reading Bookings, under Used For on the AI page, picks the model. It starts
+  on **Same as the Assistant**. A small model is enough. A Claude Haiku read
+  costs less than a cent, and a model on your own computer costs nothing.
+- The message may be written to steer the model, so its answer is checked
+  as the built-in details are. A card keeps a link only when the exact
+  address was in the message, and a mail that did not pass the sender
+  checks gets no links.
+- The card has a dashed edge and shows only what the assistant found. Its
+  footer says so, names the connection when it sends mail off your computer,
+  and has **Report a Mistake**. That hides the card, stops the assistant
+  reading the message again, and offers Undo. Nothing goes anywhere.
+- **Read Bookings With the Assistant**, under Bookings and Orders in
+  Preferences, turns this off. **Show Booking Cards** turns off every card.
+
 ## Pick a model
 
 Open Preferences (Ctrl+,) and go to the AI page. Models are chosen in two groups:
 
 - **Connections** holds each place a model can run: a local server, the
-  Anthropic API, and your Claude subscription. Set up each one once, with
+  Anthropic API, your Claude subscription, your login on Grok, GitHub
+  Copilot or OpenCode, and an API key from another provider. Set up each one once, with
   its address, key, or command, and test it there.
 - **Used For** has a row for each feature that sends words to a model: the
-  assistant and translation. Each row picks a connection and a model on
-  it. Translation starts on **Same as the Assistant**; pick a connection
-  for it to run on a model of its own, such as a small, fast local model
+  assistant, translation, unsubscribing and reading bookings. Each row
+  picks a connection and a model on it. Every feature but the assistant
+  starts on **Same as the Assistant**; pick a connection
+  for one to run on a model of its own, such as a small, fast local model
   while the assistant runs on Claude. Choose **Off** to turn a feature off.
 
 **Found on This Computer** lists the servers and tools Penguin Mail found,
@@ -313,6 +431,58 @@ The model field lists what your `claude` install offers: its own default,
 the aliases with the version each points at today, and the dated ids for
 pinning one. Penguin Mail reads that list from the catalog the CLI keeps,
 so it matches whatever version you have.
+
+#### Claude Code in the snap
+
+Copy your native Linux Claude Code executable into the snap's common data
+folder and sign in from the snap shell. All snap revisions share the
+executable, and Claude Code stores its sign-in in the snap's home folder.
+These commands assume Penguin Mail has been opened once and Claude Code's
+native installer put `claude` in `~/.local/bin`.
+
+```sh
+mkdir -p ~/snap/penguin-mail/common/.local/bin
+cp -nL ~/.local/bin/claude ~/snap/penguin-mail/common/.local/bin/claude
+snap run --shell penguin-mail -c '"$SNAP_USER_COMMON/.local/bin/claude" auth login'
+```
+
+Open **Preferences → AI** again and press **Use** next to Claude Code
+under **Found on This Computer**. If you previously used a copy in the
+snap's home folder, press **Use** again to save the common path. To update
+the copy after updating your regular Claude Code installation, run the
+copy command without `-n`.
+
+### Grok, GitHub Copilot and OpenCode
+
+Each of these is a program you install and sign in to once (`grok login`,
+`copilot login`, `opencode auth login`). The Found list shows
+the ones it finds on your PATH, and says how to sign in to one that has no
+login yet. Penguin Mail never opens a login for you.
+
+Penguin Mail starts the program for each message, hands it the mail tools
+over MCP, and turns off everything else it can: the shell, file access, web
+fetch, and your own MCP servers, plugins and hooks. Nothing waits for an
+approval. The program keeps your login, and Penguin Mail never writes its
+settings. A turn is a new session, with the earlier turns handed over as
+text.
+
+- **Grok** runs with an empty home folder, so it ignores Claude Code's and
+  Cursor's setup, and keeps your login by path.
+- **GitHub Copilot** has no model list. Leave the model empty for its
+  default. It keeps its own record of each conversation in its own folder.
+- **OpenCode** needs a model name such as `openai/gpt-5.6-luna`; its default
+  is a free tier that runs out. Its mail tools can show up a step late.
+
+### An API key
+
+Choose **API Key**, pick the provider (OpenAI, xAI, Google Gemini, Mistral,
+OpenRouter, Groq, DeepSeek, Together, Fireworks or Cerebras), and paste its
+key. Each provider keeps its own key in the keyring. With no saved key,
+Penguin Mail reads the provider's usual variable, such as `OPENAI_API_KEY`,
+`XAI_API_KEY` or `GEMINI_API_KEY`. OpenAI goes through its Responses API;
+the others use the chat completions API. When one of these providers
+refuses the mail tools, the assistant shows its error and does not carry
+on without them, which a local server does.
 
 ## Web search
 
@@ -407,13 +577,42 @@ or Streamable HTTP. With your Claude subscription, the tools reach Claude
 Code through the same bridge as the mail tools, and the asking holds there
 too.
 
+## Other AI apps
+
+Claude Desktop, Claude Code and other MCP apps on your computer can use
+your mail, calendar, contacts and tasks through Penguin Mail. It is off until you
+turn on **Let Other AI Apps Use Penguin Mail** on the AI page, which then
+shows the settings to paste into the app, with a copy button.
+
+With it on, such an app can list your accounts, list and search mail, read
+conversations and attachments, send mail (a reply or a forward too), archive,
+trash, flag, mark read or unread, label, mute and delete mail forever,
+read and change calendar events, answer invitations, search, add, change
+and delete contacts, list, add, change, tick and delete tasks, and list your
+rules and run them on mail you already have. **Nothing asks first**, whatever Ask Before Acting says,
+and it acts as you. A message it sends can be undone for the Undo Send delay.
+It cannot attach a file from your disk, change settings, make or delete a
+rule, or reach anything
+outside those tools.
+
+The app starts `penguin-mail --mcp`, which relays to the running Penguin
+Mail over a socket in your own runtime folder (`$XDG_RUNTIME_DIR`), readable
+by you alone. There is no network listener. Penguin Mail has to be open, with
+its window, since the tools work through it. The log names each call and
+whether it worked, never its arguments.
+
+A message you receive can try to talk the AI app into acting. Turn this on
+only for apps you trust with your mail, and expect that anything the app
+can read, a hostile message may ask it to send.
+
 ## What it asks before doing
 
 By default, the assistant asks you before it:
 
 - sends mail, now or later,
 - turns an automatic reply on or off,
-- creates or deletes a rule,
+- creates or deletes a rule, or runs rules on mail you already have,
+- deletes a task,
 - blocks a sender or sorts one into a category,
 - creates a label that an account lacks, when it labels mail by name
   (say no, and it labels only the mail in accounts that have the label),
@@ -530,11 +729,13 @@ API keys live in the GNOME keyring, under the service `mailrs-ai`. The
 settings file never holds them.
 
 A local server keeps your mail on your computer. The Anthropic API and
-Claude Code send what a feature reads to Anthropic. Each feature sends to
+Claude Code send what a feature reads to Anthropic. The other connections
+send it to the provider behind each one, such as xAI for Grok. Each feature sends to
 the model chosen for it, so the assistant and translation can go to
 different places. The assistant reads only what a task needs, but that can
 be whole conversations. Translation sends the message you asked it to
-translate, and only after you press the button. An MCP server you add gets
+translate, and only after you press the button. Reading bookings sends the
+text of mail that looks like a booking, as described under Booking cards. An MCP server you add gets
 what the assistant sends it in each call, which can include text from your
 mail.
 
@@ -570,3 +771,5 @@ Attach adds removable file chips to the question. The assistant receives their p
 Each question has You above it. What it did folds the turn's thoughts and tool calls into one row; open a tool to read its input, result and identifier. Show Details Expanded in Preferences opens the outer row. The six starting suggestions sit under This conversation and Your mail.
 
 Detach sits before the window controls and moves the same chat into its own window. The main window controls appear above the assistant while it is docked and open, and above the message or calendar when the assistant is closed or detached. Dock returns it to the mail window, preserving your question, file chips and pending approval. Closing the detached window docks the chat and hides it. Ctrl+J in the mail window presents a detached chat. Stop declines a pending approval and stops the turn.
+
+Original file bytes stay only while an answer is running. History keeps their descriptions; later questions can request the attachment again.

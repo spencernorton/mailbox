@@ -29,13 +29,18 @@ use mailrs_domain::translate::gettext;
 use mailrs_domain::{AccountId, EpochMillis};
 
 use super::tint;
-use super::words;
+use mailrs_client::calendar_words as words;
 
-/// The class that marks an invitation the account has not answered: the
-/// dot becomes a ring, as Week and Month draw such an event dashed.
+/// The class that marks how the account stands with an event: an
+/// unanswered invitation becomes a ring, as Week and Month draw such an
+/// event dashed, and a declined or canceled one fades, as they strike it.
 fn answer_mark(event: &mailrs_domain::calendar::Event) -> Option<&'static str> {
-    (super::block::answer_state(event) == super::block::AnswerState::Unanswered)
-        .then_some("unanswered")
+    use super::block::AnswerState;
+    match super::block::answer_state(event) {
+        AnswerState::Unanswered => Some("unanswered"),
+        AnswerState::Declined | AnswerState::Cancelled => Some("faded"),
+        AnswerState::Tentative | AnswerState::Answered => None,
+    }
 }
 
 /// One row's data: the occurrence, the local date it groups under, and
@@ -88,17 +93,20 @@ fn days_of<Z: TimeZone>(occurrences: &[Occurrence], zone: &Z) -> Vec<(NaiveDate,
     days
 }
 
-/// The occurrences that group under `first` or a later day. A read of
-/// later days also returns an event that began before them and runs
-/// into them, which the list already shows under its own first day.
+/// The occurrences that group under `first` to `last`. A read of later
+/// days also returns an event that began before them and runs into them,
+/// which the list already shows under its own first day, and one that
+/// begins after them, since a read ends at local midnight, which west of
+/// UTC is after the UTC midnight an all-day event begins at.
 fn starting_from<Z: TimeZone>(
     occurrences: &[Occurrence],
     first: NaiveDate,
+    last: NaiveDate,
     zone: &Z,
 ) -> Vec<Occurrence> {
     occurrences
         .iter()
-        .filter(|o| agenda_date(o, zone) >= first)
+        .filter(|o| (first..=last).contains(&agenda_date(o, zone)))
         .cloned()
         .collect()
 }
@@ -394,7 +402,7 @@ mod row {
                         .occurrence
                         .borrow()
                         .as_ref()
-                        .and_then(|o| crate::meeting::join(&o.event));
+                        .and_then(|o| mailrs_client::meeting::join(&o.event));
                     if let Some(join) = join {
                         crate::ui::open_https(&join.url, button);
                     }
@@ -409,6 +417,11 @@ mod row {
                 ] {
                     row.append(widget);
                 }
+                let this = self.obj().downgrade();
+                crate::ui::calendar::task_lane::press_ring(&row, move || {
+                    let o = this.upgrade()?.occurrence()?;
+                    mailrs_client::tasks::calendar::task_of(&o)
+                });
                 let _ = self.dot.set(dot);
                 let _ = self.kind.set(kind);
                 let _ = self.time.set(time);
@@ -487,14 +500,12 @@ mod row {
                 }
                 let (max_time, max_distance) = super::super::block::double_click_limits();
                 let now = glib::monotonic_time() / 1_000;
-                if this.imp().clicks.borrow_mut().press(
-                    n_press,
-                    now,
-                    x,
-                    y,
-                    max_time,
-                    max_distance,
-                ) && let Some(o) = this.occurrence()
+                if this
+                    .imp()
+                    .clicks
+                    .borrow_mut()
+                    .press(n_press, now, x, y, max_time, max_distance)
+                    && let Some(o) = this.occurrence()
                 {
                     gesture.set_state(gtk::EventSequenceState::Claimed);
                     on_edit(&o);
@@ -566,9 +577,19 @@ mod row {
             let dot = imp.dot.get().expect("built in constructed");
             let tinted = tint::css_class(colour);
             let look = crate::ui::calendar::kinds::look(&o.event.kind);
-            let mut classes = vec!["agenda-dot", tinted.as_str()];
+            let is_task = mailrs_client::tasks::calendar::task_of(o).is_some();
+            let mut classes = vec!["agenda-dot"];
+            if !is_task {
+                classes.push(tinted.as_str());
+            }
             classes.extend(look.css_class());
             classes.extend(answer_mark(&o.event));
+            let hue = mailrs_client::tasks::calendar::task_of(o)
+                .map(|_| crate::ui::calendar::task_lane::hue_class(o));
+            if let Some(hue) = &hue {
+                classes.push("task-item");
+                classes.push(hue);
+            }
             dot.set_css_classes(&classes);
             let kind = imp.kind.get().expect("built in constructed");
             kind.set_css_classes(&["agenda-kind", &tinted]);
@@ -611,7 +632,7 @@ mod row {
             );
             crate::ui::name(self, &name);
             let button = imp.join.get().expect("built in constructed");
-            let join = crate::meeting::join(&o.event);
+            let join = mailrs_client::meeting::join(&o.event);
             button.set_visible(join.is_some());
             if let Some(join) = &join {
                 button.set_tooltip_text(Some(&words::join_words(join)));
@@ -890,13 +911,14 @@ impl Agenda {
         &self,
         occurrences: &[Occurrence],
         first: NaiveDate,
+        last: NaiveDate,
         calendars: &HashMap<(AccountId, String), Calendar>,
         zone: &chrono::Local,
     ) {
         self.calendars
             .borrow_mut()
             .extend(calendars.iter().map(|(k, v)| (k.clone(), v.clone())));
-        let rows = sorted_rows(&starting_from(occurrences, first, zone), zone);
+        let rows = sorted_rows(&starting_from(occurrences, first, last, zone), zone);
         self.model.append_rows(rows);
     }
 
@@ -1039,7 +1061,7 @@ pub(crate) mod checks {
             &HashMap::new(),
         );
         assert!(join.is_visible());
-        assert_eq!(join.tooltip_text().as_deref(), Some("Join with Zoom"));
+        assert_eq!(join.tooltip_text().as_deref(), Some("Join Zoom"));
         widget.fill(
             &row_of(Event {
                 title: "Lunch".into(),
@@ -1105,6 +1127,13 @@ mod tests {
     }
 
     #[test]
+    fn a_declined_or_canceled_event_fades_its_dot() {
+        let mut event = timed(0).event;
+        std::sync::Arc::make_mut(&mut event).status = mailrs_domain::calendar::Status::Cancelled;
+        assert_eq!(answer_mark(&event), Some("faded"));
+    }
+
+    #[test]
     fn an_answered_or_own_event_takes_no_ring() {
         assert_eq!(
             answer_mark(&invitation(Some(mailrs_domain::invitation::Answer::Yes))),
@@ -1160,9 +1189,30 @@ mod tests {
         // The store returns a multi-day event again when a later read
         // overlaps it; its own start still sits before that read.
         let found = [timed(at(23, 22)), timed(at(24, 9))];
-        let kept = starting_from(&found, d(2026, 9, 24), &zone);
+        let kept = starting_from(&found, d(2026, 9, 24), d(2026, 9, 30), &zone);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].start, at(24, 9));
+    }
+
+    #[test]
+    fn an_all_day_event_on_the_next_read_s_first_day_is_not_in_this_read_west_of_utc() {
+        // The first read ends at local midnight, which is 05:00 UTC in
+        // New York, so it also takes an all-day event that starts at
+        // 00:00 UTC of the day after it.
+        let new_york = chrono_tz::America::New_York;
+        let midnight = chrono::Utc
+            .with_ymd_and_hms(2026, 9, 25, 0, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let mut all_day = timed(midnight);
+        all_day.event = std::sync::Arc::new(mailrs_domain::calendar::Event {
+            all_day: true,
+            start: midnight,
+            end: midnight + 86_400_000,
+            ..Default::default()
+        });
+        let kept = starting_from(&[all_day], d(2026, 9, 1), d(2026, 9, 24), &new_york);
+        assert!(kept.is_empty());
     }
 
     #[test]

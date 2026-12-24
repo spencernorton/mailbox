@@ -7,9 +7,9 @@ use adw::prelude::*;
 use gtk::glib;
 
 use crate::app::App;
-use crate::assistant::sources::web::{self, SearchEngine};
-use crate::assistant::{self, BRAVE_KEY, KEENABLE_KEY};
-use crate::settings::{AiChange, Change, Choice, WebSearch};
+use mailrs_client::assistant::sources::web::{self, SearchEngine};
+use mailrs_client::assistant::{self, BRAVE_KEY, KEENABLE_KEY};
+use mailrs_client::settings::{AiChange, Change, Choice, WebSearch};
 use mailrs_domain::translate::{fill, gettext};
 
 pub fn group(app: &Rc<App>) -> adw::PreferencesGroup {
@@ -18,7 +18,7 @@ pub fn group(app: &Rc<App>) -> adw::PreferencesGroup {
         .title(gettext("Web Search"))
         .description(gettext(
             "Lets the assistant search the web and read pages. Claude searches with \
-             Anthropic's own tools. A local model searches with the engine chosen here, \
+             Anthropic's own tools. Any other model searches with the engine chosen here, \
              which receives every query.",
         ))
         .build();

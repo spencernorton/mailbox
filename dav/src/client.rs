@@ -92,6 +92,14 @@ pub struct Fetched {
     pub body: String,
 }
 
+/// What a multiget returned: the resources, and the hrefs of any left out
+/// for passing [`MOST_RESOURCE_BYTES`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Fetch {
+    pub found: Vec<Fetched>,
+    pub too_large: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Synced {
     pub changed: Vec<Member>,
@@ -99,6 +107,24 @@ pub struct Synced {
     pub token: String,
     /// The server cut the answer short (507); ask again with `token`.
     pub more: bool,
+}
+
+/// An entity-tag in the one form kept and sent: quoted (RFC 9110 8.8.3).
+/// Open-Xchange (mailbox.org) lists a bare `getetag` but quotes the `ETag`
+/// of a PUT. A quoted or weak (`W/"x"`) tag stays as it is, so rows stored
+/// by older versions in either form still work.
+pub fn entity_tag(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.starts_with('"') || raw.starts_with("W/\"") {
+        raw.to_string()
+    } else {
+        format!("\"{raw}\"")
+    }
+}
+
+/// Whether two entity-tags name the same version, whichever form each is in.
+pub fn same_etag(a: &str, b: &str) -> bool {
+    entity_tag(a) == entity_tag(b)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,7 +168,7 @@ pub trait DavApi: Send + Sync + 'static {
         collection: &str,
         kind: Kind,
         hrefs: &[String],
-    ) -> impl Future<Output = Result<Vec<Fetched>, DavError>> + Send;
+    ) -> impl Future<Output = Result<Fetch, DavError>> + Send;
     fn get(&self, href: &str) -> impl Future<Output = Result<Fetched, DavError>> + Send;
     fn put(
         &self,
@@ -151,6 +177,22 @@ pub trait DavApi: Send + Sync + 'static {
         kind: Kind,
         when: Precondition,
     ) -> impl Future<Output = Result<Option<String>, DavError>> + Send;
+    /// As `put`, and the `Location` the server answered a create with. A
+    /// server that stores the resource under a name of its own, as Google's
+    /// CardDAV does, says where in it.
+    fn put_at(
+        &self,
+        href: &str,
+        body: &str,
+        kind: Kind,
+        when: Precondition,
+    ) -> impl Future<Output = Result<(Option<String>, Option<String>), DavError>> + Send {
+        async move {
+            self.put(href, body, kind, when)
+                .await
+                .map(|etag| (etag, None))
+        }
+    }
     fn delete(
         &self,
         href: &str,
@@ -261,6 +303,8 @@ pub struct DavClient {
     login: Login,
     /// Set for an OAuth account: the token goes where the password would.
     bearer: Option<Arc<dyn TokenSource>>,
+    /// See [`DavClient::with_sync_depth_one`].
+    sync_depth_one: bool,
     http: reqwest::Client,
 }
 
@@ -277,8 +321,24 @@ struct Answer {
 
 const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 
-fn http_client(https_only: bool) -> Result<reqwest::Client, DavError> {
-    reqwest::Client::builder()
+/// A failed request: a certificate the person may accept, or the network.
+fn net(err: reqwest::Error) -> DavError {
+    match mailrs_tls::issue_in(&err) {
+        Some(issue) => DavError::Certificate(issue),
+        None => DavError::Network(err.without_url().to_string()),
+    }
+}
+
+/// `port` is the one a certificate may be accepted for; a client that signs
+/// in with a bearer token has none and keeps the platform check alone.
+fn http_client(https_only: bool, port: Option<u16>) -> Result<reqwest::Client, DavError> {
+    let mut builder = reqwest::Client::builder();
+    if let Some(port) = port {
+        let config =
+            mailrs_tls::client_config(port).map_err(|err| DavError::Network(err.to_string()))?;
+        builder = builder.use_preconfigured_tls(config);
+    }
+    builder
         .https_only(https_only)
         // Redirects are followed by hand, so the password goes only
         // where `same_site` allows.
@@ -301,12 +361,14 @@ impl DavClient {
                 "Penguin Mail reaches calendar and contact servers over HTTPS only".into(),
             ));
         }
+        let http = http_client(true, base.port_or_known_default())?;
         Ok(DavClient {
             base,
             kind,
             login,
             bearer: None,
-            http: http_client(true)?,
+            sync_depth_one: false,
+            http,
         })
     }
 
@@ -315,18 +377,32 @@ impl DavClient {
     /// hand as `new` does and a test exercises the real credential rule.
     #[cfg(any(test, feature = "fake"))]
     pub fn over(base: Url, kind: Kind, login: Login) -> Result<DavClient, DavError> {
+        let http = http_client(false, base.port_or_known_default())?;
         Ok(DavClient {
             base,
             kind,
             login,
             bearer: None,
-            http: http_client(false)?,
+            sync_depth_one: false,
+            http,
         })
+    }
+
+    /// Sends `sync-collection` with `Depth: 1`. Google's CardDAV answers a
+    /// request without it with a new token and no changes (seen live on
+    /// 2026-11-28), while sabre/dav servers refuse any depth but 0.
+    pub fn with_sync_depth_one(mut self) -> DavClient {
+        self.sync_depth_one = true;
+        self
     }
 
     /// Signs in with tokens from `source` in place of the password.
     pub fn with_bearer(mut self, source: Arc<dyn TokenSource>) -> DavClient {
         self.bearer = Some(source);
+        // Google and Microsoft hosts never offer to accept a certificate.
+        if let Ok(http) = http_client(self.base.scheme() == "https", None) {
+            self.http = http;
+        }
         self
     }
 
@@ -397,10 +473,7 @@ impl DavClient {
                     .header("Content-Type", "application/xml; charset=utf-8")
                     .body(body.clone());
             }
-            let mut response = request
-                .send()
-                .await
-                .map_err(|err| DavError::Network(err.to_string()))?;
+            let mut response = request.send().await.map_err(net)?;
             let status = response.status();
             // A bearer token may have expired: ask for a fresh one, once.
             if status == StatusCode::UNAUTHORIZED
@@ -434,7 +507,7 @@ impl DavClient {
                 .headers()
                 .get("ETag")
                 .and_then(|e| e.to_str().ok())
-                .map(str::to_string);
+                .map(entity_tag);
             let dav = response
                 .headers()
                 .get("DAV")
@@ -447,17 +520,25 @@ impl DavClient {
                 .and_then(|r| r.parse().ok())
                 .map(Duration::from_secs);
             let mut bytes = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|err| DavError::Network(err.to_string()))?
-            {
+            while let Some(chunk) = response.chunk().await.map_err(net)? {
                 bytes.extend_from_slice(&chunk);
                 if bytes.len() > MOST_BYTES {
                     return Err(DavError::TooLarge(MOST_BYTES));
                 }
             }
-            let body = String::from_utf8_lossy(&bytes).into_owned();
+            let answer = String::from_utf8_lossy(&bytes).into_owned();
+            // For a report from a server that answers wrongly. A success's
+            // body holds events and contacts, so only a failure's is logged.
+            tracing::debug!(
+                %method,
+                %url,
+                status = status.as_u16(),
+                bytes = answer.len(),
+                asked = body.as_deref().map(log_prefix),
+                failure = (!status.is_success()).then(|| log_prefix(&answer)),
+                "DAV answer"
+            );
+            let body = answer;
             return check(Answer {
                 url,
                 status,
@@ -556,6 +637,15 @@ fn absolute(asked: &Url, href: &str) -> String {
         .join(&wire_href(href))
         .map(|url| canonical_href(url.as_str()))
         .unwrap_or_else(|_| canonical_href(href))
+}
+
+/// At most the first 2 KB of `text`, cut on a character boundary.
+fn log_prefix(text: &str) -> &str {
+    let mut end = text.len().min(2048);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// How much of a failed write's answer is kept to explain it.
@@ -697,7 +787,7 @@ impl DavApi for DavClient {
             .send(
                 "REPORT",
                 collection,
-                None,
+                self.sync_depth_one.then_some("1"),
                 Some(body::sync_collection(token)),
                 &[],
             )
@@ -772,33 +862,52 @@ impl DavApi for DavClient {
         collection: &str,
         kind: Kind,
         hrefs: &[String],
-    ) -> Result<Vec<Fetched>, DavError> {
-        let mut out = Vec::new();
-        for batch in hrefs.chunks(MULTIGET_BATCH) {
+    ) -> Result<Fetch, DavError> {
+        let mut out = Fetch::default();
+        let asked = self.url(collection)?;
+        // Batches wait here, the first one on top.
+        let mut pending: Vec<&[String]> = hrefs.chunks(MULTIGET_BATCH).rev().collect();
+        while let Some(batch) = pending.pop() {
             let request = match kind {
                 Kind::Calendar => body::calendar_multiget(batch),
                 Kind::AddressBook => body::addressbook_multiget(batch),
             };
-            let found = self.multistatus("REPORT", collection, "1", request).await?;
-            let asked = self.url(collection)?;
-            out.extend(
-                found
-                    .responses
-                    .into_iter()
-                    .filter(|r| r.status != Some(404))
-                    .filter_map(|r| {
-                        let body = r.props.calendar_data.or(r.props.address_data)?;
-                        // One resource past the limit is left out, not the batch.
-                        if body.len() > MOST_RESOURCE_BYTES {
-                            return None;
-                        }
-                        Some(Fetched {
-                            etag: r.props.etag.unwrap_or_default(),
-                            href: absolute(&asked, &r.href),
-                            body,
-                        })
-                    }),
-            );
+            let found = match self.multistatus("REPORT", collection, "1", request).await {
+                // Fifty photos can pass the limit on one answer, and the next
+                // read would ask the same fifty: ask for half each time, and
+                // leave out the one resource that passes it alone.
+                Err(DavError::TooLarge(_)) if batch.len() > 1 => {
+                    let (first, second) = batch.split_at(batch.len() / 2);
+                    pending.push(second);
+                    pending.push(first);
+                    continue;
+                }
+                Err(DavError::TooLarge(_)) => {
+                    out.too_large.push(absolute(&asked, &batch[0]));
+                    continue;
+                }
+                other => other?,
+            };
+            for r in found
+                .responses
+                .into_iter()
+                .filter(|r| r.status != Some(404))
+            {
+                let Some(body) = r.props.calendar_data.or(r.props.address_data) else {
+                    continue;
+                };
+                let href = absolute(&asked, &r.href);
+                // One resource past the limit is left out, not the batch.
+                if body.len() > MOST_RESOURCE_BYTES {
+                    out.too_large.push(href);
+                    continue;
+                }
+                out.found.push(Fetched {
+                    etag: r.props.etag.unwrap_or_default(),
+                    href,
+                    body,
+                });
+            }
         }
         Ok(out)
     }
@@ -822,6 +931,18 @@ impl DavApi for DavClient {
         kind: Kind,
         when: Precondition,
     ) -> Result<Option<String>, DavError> {
+        self.put_at(href, body, kind, when)
+            .await
+            .map(|(etag, _)| etag)
+    }
+
+    async fn put_at(
+        &self,
+        href: &str,
+        body: &str,
+        kind: Kind,
+        when: Precondition,
+    ) -> Result<(Option<String>, Option<String>), DavError> {
         if body.len() > MOST_RESOURCE_BYTES {
             return Err(DavError::TooLarge(MOST_RESOURCE_BYTES));
         }
@@ -831,7 +952,7 @@ impl DavApi for DavClient {
         };
         let mut headers = vec![("Content-Type", content_type.to_string())];
         match when {
-            Precondition::Match(etag) => headers.push(("If-Match", etag)),
+            Precondition::Match(etag) => headers.push(("If-Match", entity_tag(&etag))),
             Precondition::NoneMatch => headers.push(("If-None-Match", "*".to_string())),
         }
         // The body is not XML, so it goes through `send` without the XML
@@ -850,10 +971,7 @@ impl DavApi for DavClient {
             for (name, value) in &headers {
                 request = request.header(*name, value);
             }
-            let response = request
-                .send()
-                .await
-                .map_err(|err| DavError::Network(err.to_string()))?;
+            let response = request.send().await.map_err(net)?;
             if response.status() == StatusCode::UNAUTHORIZED
                 && trusted
                 && refused.is_none()
@@ -872,7 +990,15 @@ impl DavApi for DavClient {
             .headers()
             .get("ETag")
             .and_then(|e| e.to_str().ok())
-            .map(str::to_string);
+            .map(entity_tag);
+        // Where the server put it, in the form a listing gives its hrefs.
+        let location = response
+            .headers()
+            .get("Location")
+            .and_then(|l| l.to_str().ok())
+            .and_then(|l| url.join(l).ok())
+            .filter(|l| l.host_str() == url.host_str())
+            .map(|l| canonical_href(l.as_str()));
         // The body of a success is never read, and what explains a failure
         // is a few lines at the start.
         let text = if status.is_success() {
@@ -888,12 +1014,12 @@ impl DavApi for DavClient {
             dav: None,
             body: text,
         })?;
-        Ok(etag)
+        Ok((etag, location))
     }
 
     async fn delete(&self, href: &str, etag: Option<&str>) -> Result<(), DavError> {
         let headers: Vec<(&str, String)> = etag
-            .map(|e| ("If-Match", e.to_string()))
+            .map(|e| ("If-Match", entity_tag(e)))
             .into_iter()
             .collect();
         self.send("DELETE", href, None, None, &headers)
@@ -966,5 +1092,19 @@ mod tests {
             .await;
         let response = reqwest::get(server.uri()).await.unwrap();
         assert_eq!(read_prefix(response, 64 << 10).await, "nope");
+    }
+}
+
+#[cfg(test)]
+mod etag_tests {
+    use super::{entity_tag, same_etag};
+
+    #[test]
+    fn a_bare_tag_is_quoted_and_a_quoted_or_weak_one_is_kept() {
+        assert_eq!(entity_tag("1-2-3"), "\"1-2-3\"");
+        assert_eq!(entity_tag("\"1-2-3\""), "\"1-2-3\"");
+        assert_eq!(entity_tag(" W/\"x\" "), "W/\"x\"");
+        assert!(same_etag("1-2-3", "\"1-2-3\""));
+        assert!(!same_etag("W/\"x\"", "\"x\""));
     }
 }

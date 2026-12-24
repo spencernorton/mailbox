@@ -180,7 +180,9 @@ fn moves_mail(action: &MailAction) -> bool {
         MailAction::Remind { .. }
         | MailAction::CancelReminder
         | MailAction::Mute { .. }
-        | MailAction::Label { .. } => true,
+        | MailAction::Label { .. }
+        // A carry to another account is the fullest move there is.
+        | MailAction::MoveTo { .. } => true,
         MailAction::Flag(_) | MailAction::DismissFollowUp => false,
     }
 }
@@ -199,6 +201,14 @@ pub(super) fn leaves(action: &MailAction, mailbox: &Mailbox) -> bool {
         MailAction::Remind { .. } => leaves_list(mailbox, &TriageAction::Archive),
         MailAction::CancelReminder => *mailbox == Mailbox::Reminders,
         MailAction::DismissFollowUp => *mailbox == Mailbox::FollowUp,
+        // A carry to another account leaves whatever list showed it:
+        // the account that held the mail no longer holds it, and a mark
+        // such as Flagged lists it again only as the other account's.
+        // Rows of the destination account's own, which a mixed drop
+        // carries along, take the ordinary label change instead and may
+        // well stay in view; pruning them early is a small cost paid to
+        // knowing the action, not each row, before the run.
+        MailAction::MoveTo { .. } => true,
         MailAction::Flag(_) | MailAction::Label { .. } => false,
     }
 }
@@ -285,10 +295,12 @@ fn lists_muted(mailbox: &Mailbox) -> bool {
 }
 
 /// Whether `action` takes mail out of a plugin's folder: a delete, an
-/// archive, Spam, a move into a folder, or a move back to the Inbox. A
-/// label only added, as a Gmail move into a label is, keeps it there.
+/// archive, Spam, a move into a folder or to another account, or a move
+/// back to the Inbox. A label only added, as a Gmail move into a label is,
+/// keeps it there.
 fn takes_out(action: &MailAction) -> bool {
     match action {
+        MailAction::MoveTo { .. } => true,
         MailAction::Triage(
             TriageAction::Trash
             | TriageAction::Archive
@@ -310,6 +322,21 @@ pub(super) fn dismissed_by(listed: &Mailbox, action: &MailAction) -> Option<(Str
         return None;
     };
     takes_out(action).then(|| (plugin.plugin_id.clone(), plugin.folder_id.clone()))
+}
+
+/// The mail among `done` whose plugin items go with `action` (see
+/// [`dismissed_by`]). Mail already in the account a carry lands in only
+/// gains the label there, which keeps its item, unless it went back to the
+/// Inbox.
+pub(super) fn taken_out(action: &MailAction, done: &[Target]) -> Vec<Target> {
+    let stays = match action {
+        MailAction::MoveTo { at } if at.standard() != Some(Standard::Inbox) => at.account(),
+        _ => None,
+    };
+    done.iter()
+        .filter(|target| Some(target.account_id) != stays)
+        .cloned()
+        .collect()
 }
 
 /// Whether `row` is mail `target` names: the thread, or its one message
@@ -383,9 +410,8 @@ impl MainWindow {
     /// Redraws what a mail action from the assistant or a notification
     /// changed.
     pub(super) fn mail_changed(self: &Rc<Self>, action: &MailAction, outcome: &Outcome) {
-        if outcome.recorded.is_some() {
-            self.in_flight.recorded_unannounced();
-        }
+        self.in_flight
+            .recorded_elsewhere(outcome.recorded.as_slice());
         self.after_mail(Cause::Did(action, History::Record), outcome, None);
     }
 
@@ -394,7 +420,7 @@ impl MainWindow {
     /// the server answered asks again.
     pub(super) fn inboxes_read(self: &Rc<Self>) {
         // Mail was read, so the tray's run is on the undo stack.
-        self.in_flight.recorded_unannounced();
+        self.in_flight.forget_newest();
         if self.shown().is_remote() {
             self.core.forget_remote();
             self.listing.reload_remote();
@@ -523,6 +549,12 @@ mod tests {
         let receipts = || vec![MailSet::Mailbox("Label_receipts".into())];
         let in_inbox = MailSet::Role(Role::Inbox);
         let relabel = |add, remove| did(TriageAction::Relabel { add, remove });
+        let carry = |at| MailAction::MoveTo { at: Box::new(at) };
+        let taxes = Mailbox::Label {
+            account_id: 2,
+            label_id: "Label_taxes".into(),
+            name: "Taxes".into(),
+        };
         for gone in [
             did(TriageAction::Trash),
             did(TriageAction::Archive),
@@ -530,10 +562,21 @@ mod tests {
             did(TriageAction::MoveTo("Label_receipts".into())),
             // Move to Inbox.
             relabel(vec![in_inbox.clone()], vec![]),
+            carry(taxes.clone()),
         ] {
             assert_eq!(dismissed_by(&plugin, &gone), ids, "{gone:?}");
             assert!(leaves(&gone, &plugin), "{gone:?} takes the row");
         }
+        // One drop on account 2's label carries account 1's mail there and
+        // only labels account 2's own.
+        let dropped = [Target::thread(1, "a"), Target::thread(2, "b")];
+        assert_eq!(taken_out(&carry(taxes), &dropped), dropped[..1]);
+        let its_inbox = Mailbox::Standard {
+            account_id: 2,
+            which: Standard::Inbox,
+        };
+        assert_eq!(taken_out(&carry(its_inbox), &dropped), dropped);
+        assert_eq!(taken_out(&did(TriageAction::Archive), &dropped), dropped);
         for kept in [
             // A Gmail move into a label.
             relabel(receipts(), vec![in_inbox]),

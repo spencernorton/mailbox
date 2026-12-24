@@ -1,9 +1,10 @@
 # Setting up Mailbox
 
-Mailbox works with Microsoft 365 and Outlook.com accounts, with Gmail, and
-with any mail provider that offers IMAP, POP3 and SMTP or JMAP, such as
-Fastmail, iCloud or Yahoo. Add each account in the app; a Gmail account can
-also be added from the command line.
+Mailbox works with Microsoft 365 and Outlook.com accounts, with Gmail, with
+an Exchange server a company runs itself, and with any mail provider that
+offers IMAP, POP3 and SMTP or JMAP, such as Fastmail, iCloud or Yahoo. Add
+each account in the app; a Gmail account can also be added from the command
+line.
 
 ## Adding an account
 
@@ -116,6 +117,21 @@ your desktop's keyring, never into a file.
 
 The account appears in the sidebar and starts downloading.
 
+### Exchange Server
+
+For mail on an Exchange server your company runs itself, choose **Exchange
+Server**. Give your address, the server's web address (the form suggests one
+from your address), your user name with its Windows domain, such as
+`COMPANY\ann`, and your password. Mailbox signs in the way Outlook does and
+sends your password only over an encrypted connection. Microsoft 365 is not
+this: choose **Microsoft** for it.
+
+These accounts have folders, mail, search, drafts and sending. They have no
+calendar, contacts or rules on the server, and Mailbox checks them for new
+mail instead of being told of it. They have been tried only against a test
+server, so [tell us](https://github.com/spencernorton/mailbox/issues) what you
+find.
+
 ### Account order and defaults
 
 In **Preferences > Accounts**, drag an account's handle above or below another
@@ -204,8 +220,40 @@ If Bridge replaces its certificate, export and copy the new public certificate
 before signing in again. Mailbox reads the file on each connection, so
 you do not need to restart it. A different certificate on `127.0.0.1`, and
 all certificates on other hosts, still go through the system's certificate
-checks. [Proton's Bridge settings guide](https://proton.me/support/comprehensive-guide-to-bridge-settings)
+checks, and the review described under
+[A server with its own certificate](#a-server-with-its-own-certificate).
+[Proton's Bridge settings guide](https://proton.me/support/comprehensive-guide-to-bridge-settings)
 describes the export option.
+
+### A server with its own certificate
+
+A company server, or one you run yourself, often shows a certificate your
+computer does not trust: one signed by the company's own authority, one the
+server signed itself, or one made for another name. Mailbox checks it
+against your system's trusted authorities first. When that fails it stops and
+shows you the facts: the server and port, why your computer refused the
+certificate, the names it covers, who issued it, the dates it is valid, and its
+SHA-256 fingerprint in groups of four digits. Check the fingerprint with
+whoever runs the server, then choose **Accept This Certificate**, or Cancel.
+
+- While you add an account, the review opens when the connection test fails on
+  a certificate. After you accept, the test runs again. A server's incoming and
+  outgoing hosts can each show their own certificate, so you may see it twice.
+- On an account that is already set up, the sidebar marks the account and a
+  banner offers **Review Certificate** when a server's certificate is new or has
+  changed.
+
+What you accept is that exact certificate, for that host and port, for that
+account. It is not the issuer and not the server in general. If the server
+shows any other certificate later, Mailbox asks again and shows the old
+and the new fingerprint. The handshake's signature checks still run on a
+certificate you accepted. Removing the account removes what you accepted. A
+certificate your system does trust passes without a question, and sign-in and
+API hosts of Google and Microsoft never offer the choice.
+
+It applies to the mail, outgoing mail, POP3, ManageSieve, CalDAV and CardDAV
+servers of your own accounts. Adding your company's authority to the system's
+trusted authorities still works too, and then no review appears.
 
 ### Calendars, contacts and rules on other providers
 
@@ -239,6 +287,14 @@ saved on your calendar and Mailbox says nobody was told. Until the server
 has said which it does, as it does when the calendar first reads, Mailbox
 says nobody will be told. Propose New Time goes out as mail, so it is not
 offered on these invitations.
+
+### A calendar from a link
+
+To follow a calendar someone publishes, such as a holiday calendar, choose
+**Add Calendar** in the calendar's sidebar, then **Subscribe to Calendar
+Link**, and paste its `https` or `webcal` address. It needs no sign-in and no
+account, shows under Subscriptions, can only be read, and updates itself
+every few hours.
 
 ## The config file
 
@@ -334,17 +390,15 @@ the account is added.
 
 `debian/rules` builds the package from this tree: `dpkg-buildpackage -us -uc
 -b -d` after `scripts/ci-deps.sh`. It carries Mailbox's Microsoft client ID
-in the open, since a public client's ID names the app and is no secret. To
-run a copy straight from the source tree with Microsoft sign-in, give it the
-same ID:
+in the open, since a public client's ID names the app and is no secret. A
+copy run straight from the source tree takes the same ID from
+`graph/microsoft-client-id`:
 
 ```sh
-PENGUIN_MAIL_MICROSOFT_CLIENT_ID=c321f746-3b83-4493-947b-9019ce9193cf \
 cargo run --release -p mailrs --features packaging-norvi
 ```
 
-A copy built without it hides Microsoft in Add Account. The CI and release
-workflows take no secrets.
+The CI and release workflows take no secrets.
 
 A build signs in to Google or Microsoft with a client of the build's own only
 when it was compiled with these variables:
@@ -426,3 +480,14 @@ Use the save button beside an attachment to choose its filename and destination.
 Opening an attachment uses the system's default application for its type. A
 picture's **Open in Another Program** button opens the desktop's application
 chooser.
+
+## Spelling
+
+Mailbox checks spelling as you write with the Hunspell dictionaries Ubuntu
+packages: `sudo apt install hunspell-en-us` (or `hunspell-pt-pt`,
+`hunspell-es` and so on), then open a new message. It also reads a pair of
+files such as `en_US.aff` and `en_US.dic` from `~/.local/share/hunspell` or a
+folder in `$DICPATH`, for a language Ubuntu does not package.
+
+**Preferences > Writing > Spelling** lists the dictionaries Mailbox found and
+picks the language per account. If none are installed, it says so there.

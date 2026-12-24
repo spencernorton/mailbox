@@ -31,7 +31,7 @@ override_dh_auto_install:
 	# The software centre names NorviTech and opens Mailbox's own site,
 	# issues, guide, source and donations, as the About window does, and
 	# shows Mailbox's own screenshots from this repository, its inbox first
-	# (app/src/packaging.rs checks both).
+	# (client/src/packaging.rs checks both).
 	sed -i \
 		-e 's|<developer id="[^"]*">|<developer id="com.norvitech">|' \
 		-e 's|<name translate="no">Pivotd</name>|<name translate="no">NorviTech</name>|' \

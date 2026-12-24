@@ -449,11 +449,9 @@ impl Graph {
                     .await?
                     .into_iter()
                     .map(|answer| {
-                        answer
-                            .into_json::<DeltaPage<Message>>()
-                            .and_then(|page| {
-                                page.ok_or_else(|| GraphError::Decode("empty delta page".into()))
-                            })
+                        answer.into_json::<DeltaPage<Message>>().and_then(|page| {
+                            page.ok_or_else(|| GraphError::Decode("empty delta page".into()))
+                        })
                     })
                     .collect())
             }

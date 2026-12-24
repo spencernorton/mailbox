@@ -615,6 +615,13 @@ async fn a_seeded_provenance_reads_back_on_the_raw_message() {
         mailed_by: Some("fernwood.example".into()),
         signed_by: Some("fernwood.example".into()),
         encrypted: Some(false),
+        // Read from the message. Only a dkim=pass clause names a signer.
+        authentication: Some(mailrs_domain::Authentication {
+            server: Some("mx.fernwood.example".into()),
+            dkim: vec!["fernwood.example".into()],
+            ..Default::default()
+        }),
+        hops: Vec::new(),
     };
     h.fake.with(|s| {
         s.messages
@@ -629,7 +636,10 @@ async fn a_seeded_provenance_reads_back_on_the_raw_message() {
         );
     });
     let raw = h.fake.raw_message("m1").await.unwrap();
-    assert_eq!(mailrs_mime::read(&raw).provenance, provenance);
+    let mut read = mailrs_mime::read(&raw).provenance;
+    // The `Received` lines are judged where the body is stored, not kept.
+    read.hops.clear();
+    assert_eq!(read, provenance);
 }
 
 /// A 429 on the calendar of a large invitation leaves that one opening
@@ -790,13 +800,15 @@ async fn an_old_cached_body_gains_delivery_headers_once_and_survives_offline() {
     let offline = h.sync.body_with_delivery("delivery").await.unwrap();
     assert_eq!(offline.text.as_deref(), Some("Cached text"));
     assert!(offline.provenance.delivered_to.is_none());
-    let filled = h.sync.body_with_delivery("delivery").await.unwrap();
+    let mut filled = h.sync.body_with_delivery("delivery").await.unwrap();
     assert_eq!(filled.text.as_deref(), Some("Cached text"));
     assert_eq!(
         filled.provenance.delivery_addresses(),
         ["alias@example.com"]
     );
     assert_eq!(filled.provenance.signed_by, None, "nobody checked it");
+    // The `Received` lines are judged where the body is stored, not kept.
+    filled.provenance.hops.clear();
     let calls = h.fake.with(|s| (s.structure_fetches, s.raw_fetches));
     let again = h.sync.body_with_delivery("delivery").await.unwrap();
     assert_eq!(again, filled);

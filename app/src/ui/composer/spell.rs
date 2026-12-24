@@ -27,7 +27,7 @@ use gtk::prelude::*;
 use gtk::{gio, glib, pango};
 
 use super::richbuffer;
-use crate::richtext::BlockKind;
+use mailrs_client::richtext::BlockKind;
 use mailrs_domain::translate::gettext;
 
 /// The tag that draws the squiggle.
@@ -118,8 +118,15 @@ impl Dictionaries {
     }
 }
 
+/// Where a Windows user puts a dictionary the installer does not ship.
+#[cfg(windows)]
+pub fn own_folder() -> Option<PathBuf> {
+    mailrs_client::exe::local_data().map(|dir| dir.join("dictionaries"))
+}
+
 /// Where dictionaries live: `$DICPATH` first, then the user's own, then the
-/// two directories Debian and Fedora put Hunspell files in.
+/// two directories Debian and Fedora put Hunspell files in. On Windows the
+/// user's own folder and the installer's `share/hunspell` take their place.
 fn dictionary_paths() -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = std::env::var_os("DICPATH")
         .iter()
@@ -128,6 +135,10 @@ fn dictionary_paths() -> Vec<PathBuf> {
     if let Some(home) = std::env::var_os("HOME") {
         paths.push(Path::new(&home).join(".local/share/hunspell"));
     }
+    #[cfg(windows)]
+    paths.extend(own_folder());
+    #[cfg(windows)]
+    paths.extend(mailrs_client::exe::beside("share/hunspell"));
     paths.push(PathBuf::from("/usr/share/hunspell"));
     paths.push(PathBuf::from("/usr/share/myspell/dicts"));
     paths
@@ -215,13 +226,13 @@ pub fn languages_to_load(wanted: &[String], locale: &str, installed: &[String]) 
     out
 }
 
-/// Whether a line of this kind holds the writer's own prose. A quoted
-/// reply is someone else's words, and a code block is not prose at all, so
-/// neither gets a squiggle. The buffer carries the kind on every line, in
-/// rich text and in Markdown alike, so nothing here has to read the text to
-/// find out.
-pub fn checks_prose(kind: BlockKind) -> bool {
-    !matches!(kind, BlockKind::Quote | BlockKind::Code)
+/// Whether a line of this kind and quote depth holds the writer's own
+/// prose. A quoted line is someone else's words, whatever its kind, and a
+/// code block is not prose at all, so neither gets a squiggle. The buffer
+/// carries both on every line, in rich text and in Markdown alike, so
+/// nothing here has to read the text to find out.
+pub fn checks_prose(kind: BlockKind, quote: u8) -> bool {
+    quote == 0 && kind != BlockKind::Code
 }
 
 /// Whether a line opens or closes a fenced code block. Rich text gives
@@ -307,7 +318,12 @@ fn prose_runs(
             fenced = !fenced;
             continue;
         }
-        if fenced || !checks_prose(richbuffer::kind_at(buffer, line)) {
+        if fenced
+            || !checks_prose(
+                richbuffer::kind_at(buffer, line),
+                richbuffer::quote_at(buffer, line),
+            )
+        {
             continue;
         }
         let mut iter = start;
@@ -475,10 +491,11 @@ impl SpellCheck {
                                start: &gtk::TextIter,
                                end: &gtk::TextIter| {
                 let Some(spell) = weak.upgrade() else { return };
-                if matches!(
-                    tag.name().as_deref(),
-                    Some("quote" | "code-block" | "code" | richbuffer::MARKER)
-                ) {
+                // Quote tags carry their depth in the name: quote1, quote2.
+                if tag.name().as_deref().is_some_and(|name| {
+                    name.starts_with("quote")
+                        || matches!(name, "code-block" | "code" | richbuffer::MARKER)
+                }) {
                     spell.touch(start.line(), end.line());
                     spell.recheck_soon();
                 }
@@ -672,10 +689,23 @@ impl SpellCheck {
     fn replace_word(&self, word: &str) {
         let (start, end) = self.at.get();
         let buffer = self.view.buffer();
-        let (mut from, mut to) = (buffer.iter_at_offset(start), buffer.iter_at_offset(end));
+        let mut to = buffer.iter_at_offset(end);
         buffer.begin_user_action();
-        buffer.delete(&mut from, &mut to);
-        buffer.insert(&mut from, word);
+        // The new word goes in beside the old one first, so it takes the
+        // style of the words it stands in and the line is never left empty
+        // of the kind it had.
+        let old_tags = buffer.iter_at_offset(start).tags();
+        buffer.insert(&mut to, word);
+        let (new_start, new_end) = (
+            buffer.iter_at_offset(end),
+            buffer.iter_at_offset(end + word.chars().count() as i32),
+        );
+        // The old word's own tags go on the new one: bold, a link, a color.
+        for tag in old_tags.iter().filter(|t| t.name().as_deref() != Some(TAG)) {
+            buffer.apply_tag(tag, &new_start, &new_end);
+        }
+        let (mut from, mut old_end) = (buffer.iter_at_offset(start), buffer.iter_at_offset(end));
+        buffer.delete(&mut from, &mut old_end);
         buffer.end_user_action();
     }
 
@@ -711,17 +741,18 @@ mod tests {
 
     #[test]
     fn a_quote_and_a_code_block_are_not_prose() {
-        // These two kinds are the whole rule, so a new kind has to be
-        // decided here rather than slipping through as prose.
-        assert!(!checks_prose(BlockKind::Quote));
-        assert!(!checks_prose(BlockKind::Code));
+        // Any quote depth and the code kind are the whole rule, so a new
+        // kind has to be decided here rather than slipping through as prose.
+        assert!(!checks_prose(BlockKind::Paragraph, 1));
+        assert!(!checks_prose(BlockKind::Bullet, 2));
+        assert!(!checks_prose(BlockKind::Code, 0));
         for kind in [
             BlockKind::Paragraph,
             BlockKind::Heading(1),
             BlockKind::Bullet,
             BlockKind::Numbered,
         ] {
-            assert!(checks_prose(kind), "{kind:?}");
+            assert!(checks_prose(kind, 0), "{kind:?}");
         }
     }
 
@@ -762,12 +793,7 @@ mod tests {
         // the four style tags and the link tags. The squiggle is none of
         // them, so there is no path from a mark to the message.
         assert!(!richbuffer::STYLES.contains(&TAG));
-        for kind in [
-            BlockKind::Paragraph,
-            BlockKind::Quote,
-            BlockKind::Code,
-            BlockKind::Bullet,
-        ] {
+        for kind in [BlockKind::Paragraph, BlockKind::Code, BlockKind::Bullet] {
             assert_ne!(richbuffer::block_tag(kind), TAG);
         }
     }
@@ -827,6 +853,56 @@ pub(super) mod checks {
 
     pub fn run() {
         a_pause_rechecks_the_lines_that_changed();
+        super::super::fixes::each(&[
+            (
+                "quoting a line clears its underline",
+                quoting_a_line_clears_its_underline,
+            ),
+            (
+                "a corrected word keeps its style",
+                a_corrected_word_keeps_its_style,
+            ),
+        ]);
+    }
+
+    fn quoting_a_line_clears_its_underline() {
+        let view = gtk::TextView::new();
+        let buffer = view.buffer();
+        richbuffer::install(&buffer);
+        buffer.set_text("wrold\nfine");
+        let spell = SpellCheck::attach(&view, dictionaries(), |_| {}).expect("a dictionary");
+        assert!(marked(&buffer, 0));
+        let quote = richbuffer::quote_tag(&buffer, 1).expect("a quote tag");
+        buffer.apply_tag(
+            &quote,
+            &buffer.start_iter(),
+            &buffer.iter_at_line(1).unwrap(),
+        );
+        spell.settle();
+        assert!(!marked(&buffer, 0), "a quoted line is not checked");
+    }
+
+    fn a_corrected_word_keeps_its_style() {
+        let view = gtk::TextView::new();
+        let buffer = view.buffer();
+        richbuffer::install(&buffer);
+        buffer.set_text("a wrold");
+        buffer.apply_tag_by_name("bold", &buffer.iter_at_offset(2), &buffer.end_iter());
+        let spell = SpellCheck::attach(&view, dictionaries(), |_| {}).expect("a dictionary");
+        spell.at.set((2, 7));
+        spell.replace_word("world");
+        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+        assert_eq!(text, "a world");
+        assert!(
+            buffer
+                .iter_at_offset(2)
+                .has_tag(&buffer.tag_table().lookup("bold").unwrap())
+        );
+        assert!(
+            buffer
+                .iter_at_offset(6)
+                .has_tag(&buffer.tag_table().lookup("bold").unwrap())
+        );
     }
 
     /// A dictionary of a few words, so the check runs on any machine.

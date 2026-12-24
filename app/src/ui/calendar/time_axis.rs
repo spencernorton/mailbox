@@ -17,7 +17,8 @@ use mailrs_domain::calendar::clock::{ClockFormat, format_time};
 use mailrs_domain::translate::{date_locale, fill, gettext};
 
 use super::time_grid::{GUTTER, SECONDARY_GUTTER};
-use crate::settings::{CalendarClock, Change, MAX_SECONDARY_TIME_ZONES, Settings};
+use crate::ui::safe_popover::safe_popup;
+use mailrs_client::settings::{CalendarClock, Change, MAX_SECONDARY_TIME_ZONES, Settings};
 
 /// Common world time zones offered before the user types a search query,
 /// ordered West-to-East around UTC so adding a zone takes a single click.
@@ -669,7 +670,7 @@ impl TimeOptionsPopover {
             self.popover
                 .set_pointing_to(Some(&gdk::Rectangle::new(px, py, 1, 1)));
         }
-        self.popover.popup();
+        let _ = safe_popup(&self.popover);
     }
 
     pub fn hide(&self) {
@@ -940,7 +941,7 @@ pub fn current_hour_in_zone(day: NaiveDate, local_hour: u32, target_tz: Tz) -> S
         local_hour,
         local_zone(),
         target_tz,
-        crate::clock_format::current(),
+        mailrs_client::clock_format::current(),
         date_locale(),
     )
 }

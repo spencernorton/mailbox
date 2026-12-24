@@ -32,7 +32,7 @@ impl<I: ImapApi, S: Submit> Imap<I, S> {
             .ok_or(BackendError::Unsupported)?;
         let appended = self
             .api
-            .append(&drafts, &[DRAFT.to_string(), SEEN.to_string()], raw)
+            .append(&drafts, &[DRAFT.to_string(), SEEN.to_string()], None, raw)
             .await?
             .ok_or_else(|| BackendError::Refused("Gmail gave no place for the draft".into()))?;
         // The draft is on the server from here on: a failure to name it
@@ -106,7 +106,7 @@ impl<I: ImapApi, S: Submit> Imap<I, S> {
         id: &str,
     ) -> Result<(), BackendError> {
         let boxes = self.gm_synced().await?;
-        let at = self.gm_place(id).await?;
+        let at = self.gm_current(id).await?;
         let uids = UidSet::from_uids([at.uid]);
         let (mailbox, uids) = match boxes.place_of(&at.mailbox) {
             super::labels::GmailPlace::AllMail => {

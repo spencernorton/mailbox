@@ -25,6 +25,7 @@ use icalendar::{
     Calendar, CalendarComponent, CalendarDateTime, Component, DatePerhapsTime, Property,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::translate::gettext;
 use crate::{Address, EpochMillis, UnknownVariant};
@@ -41,6 +42,9 @@ pub enum Method {
     Reply,
     /// The event is off.
     Cancel,
+    /// A guest's proposal of another time. It changes nothing about the
+    /// event until the organizer takes it.
+    Counter,
     /// A file that only describes an event: a ticket, a booking, a
     /// published calendar. It asks nothing of the reader, who may keep it.
     /// A file with no `METHOD` at all reads the same way.
@@ -254,22 +258,18 @@ impl Invitation {
         match self.method {
             _ if self.cancelled() => Card::News,
             Method::Request => Card::Answer,
-            Method::Reply | Method::Cancel => Card::News,
+            Method::Reply | Method::Cancel | Method::Counter => Card::News,
             Method::Publish => Card::Add,
         }
     }
 
     /// The event as a calendar keeps it, on `calendar`, ready to import.
     /// A time with no zone of its own takes `calendar_zone`. `None` when
-    /// the event has no start or no UID: an import matches on the UID, so
-    /// a file without one would add a new copy each time it was opened.
-    /// Nothing but the event itself goes: the guests and the organizer
-    /// belong to somebody else's calendar, and importing them would send
-    /// mail on the reader's behalf.
+    /// the event has no start. An event with no UID gets an id made from
+    /// its details, so opening the file again does not add a copy. Guests
+    /// and organizer stay out: they belong to somebody else's calendar,
+    /// and importing them would send mail on the reader's behalf.
     pub fn to_event(&self, calendar: &str, calendar_zone: &str) -> Option<crate::calendar::Event> {
-        if self.uid.trim().is_empty() {
-            return None;
-        }
         const DAY: EpochMillis = 24 * 60 * 60 * 1_000;
         let midnight = |day: NaiveDate| {
             day.and_hms_opt(0, 0, 0)
@@ -283,9 +283,14 @@ impl Invitation {
             ),
             When::Days { first, last } => (midnight(first)?, midnight(last)? + DAY, true),
         };
+        let uid = if self.uid.trim().is_empty() {
+            self.made_uid(start, end, all_day)
+        } else {
+            self.uid.clone()
+        };
         Some(crate::calendar::Event {
             calendar: calendar.to_string(),
-            uid: self.uid.clone(),
+            uid,
             start,
             end,
             all_day,
@@ -298,10 +303,41 @@ impl Invitation {
             description: self.description.clone().unwrap_or_default(),
             conference: self.conference.clone(),
             busy: true,
-            rules: self.rules.clone(),
+            // A changed date of a series is saved against the series it
+            // belongs to, and carries no rule of its own.
+            original_start: self.occurrence.as_ref().and_then(|o| o.at),
+            rules: match self.occurrence {
+                Some(_) => Vec::new(),
+                None => self.rules.clone(),
+            },
             sequence: self.sequence,
             ..crate::calendar::Event::default()
         })
+    }
+
+    /// An id for an event whose file names none: a hash of title, times,
+    /// place and repeat rules, each part led by its length so parts cannot
+    /// run together. The description stays out, since providers change its
+    /// text between sends.
+    // shortcut: a rescheduled reprint with no UID adds a second event, as nothing ties it to the first; upgrade if providers start sending UIDs or we match on title and day.
+    fn made_uid(&self, start: EpochMillis, end: EpochMillis, all_day: bool) -> String {
+        let mut hasher = Sha256::new();
+        let mut feed = |bytes: &[u8]| {
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        };
+        feed(self.summary.as_bytes());
+        feed(&start.to_le_bytes());
+        feed(&end.to_le_bytes());
+        feed(&[all_day as u8]);
+        feed(self.location.as_deref().unwrap_or_default().as_bytes());
+        feed(&self.rules.len().to_le_bytes());
+        for rule in &self.rules {
+            feed(rule.as_bytes());
+        }
+        let digest = hasher.finalize();
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("pm{hex}")
     }
 
     /// How the series this occurrence belongs to runs, in words, from the
@@ -404,25 +440,30 @@ pub fn read(ics: &str) -> Option<Invitation> {
 /// booking with an outbound and a return leg holds two. Empty when the
 /// text held none.
 pub fn read_all(ics: &str) -> Vec<Invitation> {
-    let Ok(calendar) = repair(ics).parse::<Calendar>() else {
-        return Vec::new();
-    };
+    try_read_all(ics).unwrap_or_default()
+}
+
+/// [`read_all`] that tells a file the parser refused, with its reason,
+/// from a file that parsed and holds no events.
+pub fn try_read_all(ics: &str) -> Result<Vec<Invitation>, String> {
+    let calendar = repair(ics).parse::<Calendar>()?;
     // Without a METHOD the file is not somebody's request. RFC 5545 has
     // it describe events, which is what PUBLISH says.
     let method = match calendar.property_value("METHOD") {
         Some(value) if value.eq_ignore_ascii_case("REPLY") => Method::Reply,
         Some(value) if value.eq_ignore_ascii_case("CANCEL") => Method::Cancel,
+        Some(value) if value.eq_ignore_ascii_case("COUNTER") => Method::Counter,
         Some(value) if value.eq_ignore_ascii_case("PUBLISH") => Method::Publish,
         None => Method::Publish,
         _ => Method::Request,
     };
     let zones = Zones::read(&calendar);
-    calendar
+    Ok(calendar
         .components
         .iter()
         .filter_map(event_of)
         .map(|event| invitation_of(&event, method, &zones))
-        .collect()
+        .collect())
 }
 
 fn invitation_of(event: &Block<'_>, method: Method, zones: &Zones) -> Invitation {

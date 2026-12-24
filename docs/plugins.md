@@ -14,7 +14,7 @@ turns each one on or off and shows its settings. A plugin can add:
   set, or else its default (`true` or `false` for a switch, the first
   option for a choice with no default).
 
-Plugins live in `app/src/plugins/`. Every effect a folder drop or menu
+Plugins live in `client/src/plugins/`. Every effect a folder drop or menu
 action plans is a `PluginHostAction` the window carries out: a move, the
 built-in unsubscribe run, a script run, a stored item or a toast. A
 script's answer and a meeting provider's link are applied directly by the

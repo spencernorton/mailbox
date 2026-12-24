@@ -5,8 +5,10 @@
 //! user who declines the calendar permission still has Google's own Yes,
 //! No and Maybe links there.
 
+// windows-gnu's clippy misses that the initializer is already const.
+#![cfg_attr(windows, allow(clippy::missing_const_for_thread_local))]
+
 mod outline;
-pub mod strip;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -14,14 +16,17 @@ use std::rc::Rc;
 use adw::prelude::*;
 use chrono::{DateTime, Days, Local, TimeDelta};
 use mailrs_domain::invitation::{Answer, Card, Invitation, Method, Scope, When};
-use mailrs_domain::{AccountId, Address, EpochMillis};
+use mailrs_domain::{AccountId, EpochMillis};
 use mailrs_sync::{Change, Spot};
 
-use crate::format::{event_moved_from, event_when};
-use crate::ui::calendar::{tint, words};
+use crate::ui::calendar::tint;
 use crate::ui::name;
+use mailrs_client::calendar_words as words;
+use mailrs_client::format::{event_moved_from, event_when};
+use mailrs_client::invitation::strip::{self, Strip};
+use mailrs_client::invitation::{AddTo, Showing};
+use mailrs_client::meeting::{self, Join};
 use mailrs_domain::translate::{fill, fill_plural, gettext};
-use strip::Strip;
 
 /// What the card asks the window to do.
 pub enum Action {
@@ -43,19 +48,6 @@ pub enum Action {
     /// Ask for the calendar permission the account withheld, so the event
     /// can show in Calendar.
     GrantAccess,
-}
-
-/// A calendar the card offers to add a file's events to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AddTo {
-    pub account_id: AccountId,
-    /// The provider's id for the calendar.
-    pub calendar: String,
-    /// What the picker says: the calendar's name, with the account's
-    /// address after it when the person has more than one.
-    pub label: String,
-    /// The account's own calendar, which the picker starts on.
-    pub primary: bool,
 }
 
 /// The calendars of one account a file's events can go on: the ones it
@@ -94,44 +86,6 @@ pub enum Proposal {
     At(EpochMillis),
     /// Whatever the user picks from a calendar.
     Pick,
-}
-
-/// One invitation as the card shows it.
-#[derive(Clone)]
-pub struct Showing {
-    /// The message that carries the invitation, which the card sits in.
-    pub message_id: String,
-    pub invitation: Invitation,
-    /// The other events of the same file, for a card that adds them.
-    pub also: Vec<Invitation>,
-    pub change: Option<Change>,
-    /// The answer the user already sent, if any. It wins over the guest
-    /// list the organizer sent, which was written before the user answered.
-    pub answer: Option<Answer>,
-    /// The addresses of the account the message arrived in, so the card can
-    /// find the user among the guests and call them "You".
-    pub me: Vec<String>,
-    /// Where the event sits in the calendar's copy on this computer, once
-    /// the thread run has looked. `None` until then, and for an event the
-    /// copy lacks.
-    pub on_calendar: Option<Spot>,
-}
-
-impl Showing {
-    /// The address an answer goes out as: the one the invitation reached,
-    /// under the name the organizer put on the guest list, so a reply
-    /// matches the guest it answers for. An invitation that lists none of
-    /// the account's addresses answers as the account itself.
-    pub fn answering_as(&self) -> Option<Address> {
-        let guest = self.invitation.me(&self.me);
-        Some(Address {
-            name: guest.and_then(|guest| guest.who.name.clone()),
-            email: match guest {
-                Some(guest) => guest.who.email.clone(),
-                None => self.me.first()?.clone(),
-            },
-        })
-    }
 }
 
 /// One line of the guest list.
@@ -183,6 +137,9 @@ pub struct EventCard {
     /// Set for a card in a window of its own that has no calendar to add
     /// to, where Add to Calendar has nothing to do and stays off.
     no_add: Cell<bool>,
+    /// Set for the card of a Calendar File window, which holds one file:
+    /// its events may have no id, and it never hands the file to the desktop.
+    file_owned: Cell<bool>,
     picker: gtk::DropDown,
     /// One check button per event of a file that holds several.
     events: gtk::Box,
@@ -206,6 +163,8 @@ pub struct EventCard {
     /// series. It appears for an invitation to one occurrence of a
     /// repeating event and stays hidden for every other.
     reach: gtk::Box,
+    /// The This Event button, which each new invitation sets again.
+    this_one: gtk::ToggleButton,
     /// Which of the two the answer buttons will send. It opens on this
     /// occurrence, which is what the organizer asked about.
     scope: Cell<Scope>,
@@ -230,6 +189,23 @@ pub struct EventCard {
 /// until an answer exists.
 fn dashed(this: bool, answer: Option<Answer>) -> bool {
     this && answer.is_none()
+}
+
+/// The call Join opens, from the invitation's own link, place and notes.
+/// Only a service the app knows: the card shows whatever link the sender
+/// put in the file, and a click here skips the checks a link in the mail
+/// gets. News of a call has nothing to join, nor do several events at once.
+fn join_link(showing: &Showing) -> Option<Join> {
+    let event = &showing.invitation;
+    if !showing.also.is_empty() || event.card() == Card::News {
+        return None;
+    }
+    meeting::join_of(
+        event.conference.as_deref(),
+        event.location.as_deref().unwrap_or_default(),
+        event.description.as_deref().unwrap_or_default(),
+    )
+    .filter(|join| join.service.is_some())
 }
 
 /// The answers in the order the card offers them.
@@ -584,6 +560,7 @@ impl EventCard {
             add,
             targets: RefCell::new(Vec::new()),
             no_add: Cell::new(false),
+            file_owned: Cell::new(false),
             picker,
             events,
             picks: RefCell::new(Vec::new()),
@@ -594,6 +571,7 @@ impl EventCard {
             act: Rc::clone(&on_action),
             access,
             reach,
+            this_one: this_one.clone(),
             scope: Cell::new(Scope::Occurrence),
             went,
             showing: RefCell::new(None),
@@ -668,10 +646,19 @@ impl EventCard {
             .borrow()
             .as_ref()
             .is_some_and(|shown| shown.invitation.uid == showing.invitation.uid);
+        let same_date = self.showing.borrow().as_ref().is_some_and(|shown| {
+            shown.invitation.occurrence.as_ref().map(|o| &o.written)
+                == showing.invitation.occurrence.as_ref().map(|o| &o.written)
+        });
         if !same {
             self.note.set_text("");
             self.note_opened.set(false);
             self.targets.borrow_mut().clear();
+        }
+        // The chooser opens on this occurrence, which is what the
+        // organizer asked about, for each invitation the card shows.
+        if !same || !same_date {
+            self.this_one.set_active(true);
         }
         self.draw(&showing);
         *self.showing.borrow_mut() = Some(showing);
@@ -702,6 +689,14 @@ impl EventCard {
         let held = self.showing.borrow();
         let on_screen = held.as_ref().map(|showing| showing.invitation.uid.as_str());
         still_showing(on_screen, uid)
+    }
+
+    /// Like `shows`, for a calendar's result. The card of a Calendar File
+    /// window also matches an event with no id, since it holds one file.
+    fn shows_target(&self, uid: &str) -> bool {
+        let held = self.showing.borrow();
+        let on_screen = held.as_ref().map(|showing| showing.invitation.uid.as_str());
+        still_shows_target(on_screen, uid, self.file_owned.get())
     }
 
     /// Says what else the user has on while this event runs.
@@ -821,7 +816,7 @@ impl EventCard {
     /// the invitation the card holds, so a redraw after an answer keeps
     /// the button.
     pub fn set_on_calendar(&self, uid: &str, spot: Spot) {
-        if !self.shows(uid) {
+        if !self.shows_target(uid) {
             return;
         }
         let updated = {
@@ -835,12 +830,28 @@ impl EventCard {
         self.place_calendar_button(&updated);
     }
 
+    fn place_join(&self, showing: &Showing) {
+        let join = join_link(showing);
+        if let Some(join) = &join {
+            let label = words::join_words(join);
+            if let Some(content) = self.join.child().and_downcast::<adw::ButtonContent>() {
+                content.set_label(&label);
+            }
+            name(&self.join, &label);
+        }
+        self.join.set_visible(join.is_some());
+        self.join_url.replace(join.map(|j| j.url));
+    }
+
     fn place_calendar_button(&self, showing: &Showing) {
         let button = calendar_button(showing);
         self.show_in_calendar
             .set_visible(button == CalendarButton::Show);
+        // A Calendar File window shows Add only for events it can add itself:
+        // handing the file to the desktop would hand it back to this app.
+        let hands_off = self.file_owned.get() && showing.invitation.card() != Card::Add;
         self.add
-            .set_visible(button == CalendarButton::Add && !self.no_add.get());
+            .set_visible(button == CalendarButton::Add && !self.no_add.get() && !hands_off);
         // Where the events go is asked only while Add to Calendar is the
         // button on offer, for a card that adds them.
         let adding = button == CalendarButton::Add && showing.invitation.card() == Card::Add;
@@ -888,6 +899,27 @@ impl EventCard {
         }
     }
 
+    /// Takes a press off Add to Calendar while the window finds the
+    /// calendars the events can go on, since a press before then has
+    /// nowhere to put them and would hand the file back to the desktop
+    /// instead. `release_add` puts pressing back.
+    pub fn hold_add(&self) {
+        self.add.set_sensitive(false);
+    }
+
+    /// Puts pressing back on Add to Calendar once the calendars it can add
+    /// to are known, where `hold_add` took it off. A list of events left
+    /// with nothing ticked keeps the button grey, as the ticks decide.
+    pub fn release_add(&self) {
+        let free = self.picks.borrow().is_empty() || any_checked(&self.events);
+        self.add.set_sensitive(free);
+    }
+
+    /// Marks this card as the one a Calendar File window owns.
+    pub fn own_by_file(&self) {
+        self.file_owned.set(true);
+    }
+
     /// Takes Add to Calendar off the card, for a window that has no
     /// calendar to add the events to.
     pub fn cannot_add(&self) {
@@ -901,7 +933,7 @@ impl EventCard {
     /// invitation `uid` names. With none, Add to Calendar goes on handing
     /// the file to the desktop.
     pub fn set_targets(&self, uid: &str, targets: Vec<AddTo>) {
-        if !self.shows(uid) {
+        if !self.shows_target(uid) {
             return;
         }
         let labels: Vec<&str> = targets.iter().map(|t| t.label.as_str()).collect();
@@ -919,7 +951,7 @@ impl EventCard {
     /// Show in Calendar, which opens the first of them. `calendar` is
     /// empty when the account never named it.
     pub fn set_added(&self, uid: &str, calendar: &str, spots: &[Spot]) {
-        if !self.shows(uid) {
+        if !self.shows_target(uid) {
             return;
         }
         let Some(first) = spots.first() else {
@@ -973,6 +1005,7 @@ impl EventCard {
             Some(target) if showing_adds(&self.showing) => {
                 (self.act)(Action::Import(picked, target))
             }
+            _ if self.file_owned.get() => {}
             _ => (self.act)(Action::AddToCalendar),
         }
     }
@@ -1033,28 +1066,6 @@ impl EventCard {
             self.when.set_visible(false);
         }
         self.fill_events(showing);
-        // Only a service the app knows: the card shows whatever link the
-        // sender put in the file, and a click here skips the checks a
-        // link in the mail gets.
-        let join = (showing.also.is_empty() && event.card() != Card::News)
-            .then(|| {
-                crate::meeting::join_of(
-                    event.conference.as_deref(),
-                    event.location.as_deref().unwrap_or(""),
-                    event.description.as_deref().unwrap_or(""),
-                )
-            })
-            .flatten()
-            .filter(|j| j.service.is_some());
-        self.join.set_visible(join.is_some());
-        if let Some(join) = &join {
-            let label = words::join_words(join);
-            if let Some(content) = self.join.child().and_downcast::<adw::ButtonContent>() {
-                content.set_label(&label);
-            }
-            name(&self.join, &label);
-        }
-        self.join_url.replace(join.map(|j| j.url));
         self.bar.set_css_classes(&["invitation-bar", "cal-accent"]);
         self.clash.set_visible(false);
         self.strip.set_visible(false);
@@ -1080,6 +1091,7 @@ impl EventCard {
             .set_visible(answerable && event.occurrence.is_some());
         self.fill_proposals(showing, answerable);
         self.place_calendar_button(showing);
+        self.place_join(showing);
         self.mark(showing.answer);
         self.widget.set_visible(true);
     }
@@ -1189,6 +1201,16 @@ impl EventCard {
 /// nothing, since there is no telling it from the next one.
 fn still_showing(on_screen: Option<&str>, uid: &str) -> bool {
     !uid.trim().is_empty() && on_screen == Some(uid)
+}
+
+/// Like `still_showing`, but `owned_by_file` lets an empty id match: the
+/// Calendar File window holds one file whose events may name no id. The mail
+/// window reuses its card across messages, so it keeps the strict rule.
+fn still_shows_target(on_screen: Option<&str>, uid: &str, owned_by_file: bool) -> bool {
+    match owned_by_file {
+        true => on_screen == Some(uid),
+        false => still_showing(on_screen, uid),
+    }
 }
 
 /// Whether the card holds a file that only describes events, which Add
@@ -1317,7 +1339,7 @@ fn joined(parts: &[Option<String>]) -> String {
 /// "4 of 6 said yes", which opens the guest list, in the words the
 /// calendar's event popover uses for the same event.
 fn said_yes(guests: &[Attending]) -> String {
-    crate::ui::calendar::words::said_yes_words(guests.iter().map(|g| g.answer))
+    mailrs_client::calendar_words::said_yes_words(guests.iter().map(|g| g.answer))
 }
 
 thread_local! {
@@ -1456,6 +1478,14 @@ fn news(showing: &Showing, now: chrono::DateTime<Local>) -> Option<String> {
         Some(Change::Updated) => Some(gettext("The organizer changed this meeting")),
         Some(Change::Cancelled) => Some(gettext("The organizer canceled this meeting")),
         None if showing.invitation.cancelled() => Some(gettext("This meeting is canceled")),
+        None if showing.invitation.method == Method::Counter => {
+            showing.invitation.guests.first().map(|guest| {
+                fill(
+                    &gettext("{name} proposed this time"),
+                    &[("name", guest.who.display())],
+                )
+            })
+        }
         None if showing.invitation.method == Method::Reply => None,
         None => None,
     }
@@ -1555,6 +1585,33 @@ mod tests {
     }
 
     #[test]
+    fn join_comes_from_the_invitations_place_or_notes_and_not_from_a_cancelled_one() {
+        let on_zoom = showing(
+            "REQUEST",
+            &["DESCRIPTION:Dial in at https://us02web.zoom.us/j/123?pwd=ab\\, then wait"],
+        );
+        let link = |showing: &Showing| join_link(showing).map(|join| join.url);
+        assert_eq!(
+            link(&on_zoom).as_deref(),
+            Some("https://us02web.zoom.us/j/123?pwd=ab")
+        );
+        let mut in_place = showing("REQUEST", &["LOCATION:https://meet.jit.si/Standup"]);
+        assert_eq!(
+            link(&in_place).as_deref(),
+            Some("https://meet.jit.si/Standup")
+        );
+        let plain = showing("REQUEST", &["LOCATION:Room 2.04"]);
+        assert_eq!(link(&plain), None);
+        let cancelled = showing("CANCEL", &["LOCATION:https://meet.jit.si/Standup"]);
+        assert_eq!(link(&cancelled), None);
+        // The sender's own call link counts, on a service the app knows.
+        in_place.invitation.conference = Some("https://zoom.us/j/9".into());
+        assert_eq!(link(&in_place).as_deref(), Some("https://zoom.us/j/9"));
+        in_place.invitation.conference = Some("https://calls.example.com/9".into());
+        assert_eq!(link(&in_place), None);
+    }
+
+    #[test]
     fn this_meeting_is_dashed_until_answered() {
         assert!(dashed(true, None));
         for answer in Answer::ALL {
@@ -1607,6 +1664,23 @@ mod tests {
         assert!(!still_showing(Some(""), ""));
         assert!(!still_showing(Some("   "), "   "));
         assert!(!still_showing(Some("design@example.com"), ""));
+    }
+
+    #[test]
+    fn calendars_land_only_on_the_invitation_they_went_for() {
+        for owned in [false, true] {
+            assert!(still_shows_target(Some("a@x"), "a@x", owned));
+            assert!(!still_shows_target(Some("b@x"), "a@x", owned));
+            assert!(!still_shows_target(None, "a@x", owned));
+            assert!(!still_shows_target(Some("a@x"), "", owned));
+        }
+    }
+
+    #[test]
+    fn only_a_calendar_file_window_matches_an_empty_id() {
+        assert!(still_shows_target(Some(""), "", true));
+        assert!(!still_shows_target(None, "", true));
+        assert!(!still_shows_target(Some(""), "", false));
     }
 
     #[test]
@@ -1766,5 +1840,49 @@ mod tests {
         assert!(offered[2].1 > offered[1].1);
         assert!(offered[3].1 > offered[2].1);
         assert!(nearby(EpochMillis::MAX).is_empty());
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod checks {
+    use super::*;
+
+    pub fn run() {
+        the_chooser_starts_on_this_event_for_each_invitation();
+    }
+
+    fn one_date_of(uid: &str) -> Showing {
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
+             RECURRENCE-ID:20260310T090000Z\r\nSUMMARY:Stand-up\r\nDTSTART:20260310T090000Z\r\n\
+             ORGANIZER:mailto:priya@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        Showing {
+            message_id: uid.to_string(),
+            invitation: mailrs_domain::invitation::read(&ics).expect("an invitation"),
+            also: Vec::new(),
+            change: None,
+            answer: None,
+            me: Vec::new(),
+            on_calendar: None,
+        }
+    }
+
+    /// The card is kept for the next invitation of a conversation, and
+    /// All Events from the last one would let a No decline a whole series
+    /// the person never chose.
+    fn the_chooser_starts_on_this_event_for_each_invitation() {
+        let card = EventCard::new(|_| {});
+        card.show(one_date_of("first@example.com"));
+        let every = card
+            .reach
+            .last_child()
+            .and_downcast::<gtk::ToggleButton>()
+            .expect("the All Events button");
+        every.set_active(true);
+        assert_eq!(card.scope(), Scope::Series);
+        card.show(one_date_of("second@example.com"));
+        assert_eq!(card.scope(), Scope::Occurrence);
+        assert!(!every.is_active());
     }
 }

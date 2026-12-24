@@ -526,7 +526,10 @@ async fn a_batch_message_lookup_treats_exchange_non_item_403_as_not_found() {
 async fn message_deltas_batches_multiple_folders_in_one_call() {
     let server = MockServer::start().await;
     common::token_endpoint(&server, "refresh-0").await;
-    let delta_link = format!("{}/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=t1", server.uri());
+    let delta_link = format!(
+        "{}/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=t1",
+        server.uri()
+    );
     Mock::given(method("POST"))
         .and(path("/v1.0/$batch"))
         .respond_with(move |req: &wiremock::Request| {

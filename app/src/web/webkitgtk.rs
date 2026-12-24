@@ -415,7 +415,11 @@ impl Rest {
                     // Every view, in case the views do not share a process.
                     // Each owner draws its page again, if it has one.
                     let views: Vec<_> = REST.with(|rest| {
-                        rest.borrow().views.iter().filter_map(|view| view.upgrade()).collect()
+                        rest.borrow()
+                            .views
+                            .iter()
+                            .filter_map(|view| view.upgrade())
+                            .collect()
                     });
                     views.iter().for_each(|view| view.terminate_web_process());
                 }
@@ -688,7 +692,7 @@ fn context() -> webkit::WebContext {
             context.set_cache_model(webkit::CacheModel::DocumentViewer);
             #[cfg(feature = "packaging-appimage")]
             context.add_path_to_sandbox(
-                crate::appimage::root().expect("AppImage root is configured"),
+                mailrs_client::appimage::root().expect("AppImage root is configured"),
                 true,
             );
             context

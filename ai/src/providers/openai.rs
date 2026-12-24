@@ -14,7 +14,8 @@ use super::{
 use crate::history::History;
 use crate::sse::SseReader;
 use crate::{
-    AgentEvent, AiError, DEFAULT_ROUNDS, Model, ModelList, ToolHost, ToolOutcome, ToolSpec,
+    AgentEvent, AiError, ApiProvider, DEFAULT_ROUNDS, Model, ModelList, ToolHost, ToolOutcome,
+    ToolSpec,
 };
 
 /// Added to the system prompt when the server refuses tool definitions.
@@ -35,6 +36,9 @@ pub(crate) struct OpenAiChat {
     pub(super) reasoning_off: bool,
     /// Model requests this turn may make, from Preferences.
     pub(super) rounds: usize,
+    /// The hosted API this chat talks to, when it is not a local server.
+    /// A named API never drops the tools: its error reaches the person.
+    pub(super) profile: Option<ApiProvider>,
     client: reqwest::Client,
 }
 
@@ -44,10 +48,16 @@ struct PendingCall {
     id: String,
     name: String,
     arguments: String,
+    /// Gemini 3 puts a `thought_signature` here and wants it back with the
+    /// call. Kept whole, so whatever a provider adds travels back as sent.
+    extra_content: Option<Value>,
 }
 
 struct Reply {
     content: String,
+    /// The `reasoning_content` of the reply. DeepSeek wants it back after
+    /// a tool call: https://api-docs.deepseek.com/guides/thinking_mode
+    reasoning: String,
     calls: Vec<PendingCall>,
 }
 
@@ -72,8 +82,27 @@ impl OpenAiChat {
             think: false,
             reasoning_off: false,
             rounds: DEFAULT_ROUNDS,
+            profile: None,
             client: http_client(),
         }
+    }
+
+    /// A chat with one of the hosted APIs under "API Key".
+    #[cfg(test)]
+    pub(crate) fn at(mut self, base_url: &str) -> OpenAiChat {
+        self.base_url = trim_base(base_url);
+        self
+    }
+
+    pub(crate) fn named(
+        provider: ApiProvider,
+        api_key: String,
+        model: String,
+        system_prompt: String,
+    ) -> OpenAiChat {
+        let mut chat = OpenAiChat::new(provider.base_url(), Some(api_key), model, system_prompt);
+        chat.profile = Some(provider);
+        chat
     }
 
     /// One request at the very least, so a hand-edited setting of zero still
@@ -111,10 +140,12 @@ impl OpenAiChat {
                     call.id = format!("call_{round}_{index}");
                 }
             }
-            self.history.push(assistant_message(&reply));
+            self.history
+                .push(assistant_message(&reply, self.profile.is_some()));
             if reply.calls.is_empty() {
                 return Ok(reply.content);
             }
+            let mut files = Vec::new();
             for call in reply.calls {
                 let outcome = match parse_tool_input(&call.arguments) {
                     Ok(input) => run_tool(host, events, &call.id, &call.name, input).await,
@@ -125,6 +156,14 @@ impl OpenAiChat {
                     }
                 };
                 let content = match &outcome {
+                    ToolOutcome::File(file) => match file.openai() {
+                        Ok(block) => {
+                            files.push(json!({"type":"text", "text":file.summary()}));
+                            files.push(block);
+                            file.summary()
+                        }
+                        Err(error) => format!("Error: {error}"),
+                    },
                     ToolOutcome::Ok(_) => outcome_text(&outcome),
                     ToolOutcome::Err(message) => format!("Error: {message}"),
                 };
@@ -133,6 +172,9 @@ impl OpenAiChat {
                     "tool_call_id": call.id,
                     "content": content,
                 }));
+            }
+            if !files.is_empty() {
+                self.history.push(json!({"role":"user", "content":files}));
             }
         }
         Err(too_many_rounds(rounds))
@@ -163,7 +205,11 @@ impl OpenAiChat {
                 self.reasoning_off = true;
                 continue;
             }
-            if with_tools && (400..500).contains(&status) && mentions_tools(&message) {
+            if with_tools
+                && self.profile.is_none()
+                && (400..500).contains(&status)
+                && mentions_tools(&message)
+            {
                 tracing::warn!(status, "server rejected tools; continuing without them");
                 self.tools_off = true;
                 continue;
@@ -193,7 +239,10 @@ impl OpenAiChat {
             "stream": true,
             "messages": messages,
         });
-        if !self.think && !self.reasoning_off {
+        let takes_none = self
+            .profile
+            .is_none_or(|provider| provider.takes_no_reasoning(&self.model));
+        if !self.think && !self.reasoning_off && takes_none {
             body["reasoning_effort"] = json!("none");
         }
         if with_tools {
@@ -227,18 +276,28 @@ fn mentions_tools(message: &str) -> bool {
     message.contains("tool") || message.contains("function")
 }
 
-fn assistant_message(reply: &Reply) -> Value {
+/// The assistant's turn as the history keeps it. `named` is a hosted API,
+/// which may insist on getting its reasoning back with a tool call; a local
+/// server has no use for the reasoning, which would only fill the request.
+fn assistant_message(reply: &Reply, named: bool) -> Value {
     let mut message = json!({"role": "assistant", "content": reply.content});
+    if named && !reply.calls.is_empty() && !reply.reasoning.is_empty() {
+        message["reasoning_content"] = json!(reply.reasoning);
+    }
     if !reply.calls.is_empty() {
         message["tool_calls"] = reply
             .calls
             .iter()
             .map(|call| {
-                json!({
+                let mut json = json!({
                     "id": call.id,
                     "type": "function",
                     "function": {"name": call.name, "arguments": call.arguments},
-                })
+                });
+                if let Some(extra) = &call.extra_content {
+                    json["extra_content"] = extra.clone();
+                }
+                json
             })
             .collect();
     }
@@ -250,10 +309,14 @@ async fn read_stream(
     events: &async_channel::Sender<AgentEvent>,
 ) -> Result<Reply, AiError> {
     let mut content = String::new();
+    let mut reasoning_content = String::new();
+    let mut finish: Option<String> = None;
+    let mut done = false;
     let mut tags = ThinkTags::default();
     let mut calls: BTreeMap<u64, PendingCall> = BTreeMap::new();
     while let Some(event) = sse.next().await? {
         if event.data.trim() == "[DONE]" {
+            done = true;
             break;
         }
         let chunk: Value = serde_json::from_str(&event.data)
@@ -265,7 +328,13 @@ async fn read_stream(
         let Some(choice) = chunk["choices"].get(0) else {
             continue;
         };
+        if let Some(reason) = choice["finish_reason"].as_str() {
+            finish = Some(reason.to_string());
+        }
         let delta = &choice["delta"];
+        if let Some(text) = delta["reasoning_content"].as_str() {
+            reasoning_content.push_str(text);
+        }
         // LM Studio, vLLM and DeepSeek name the field `reasoning_content`;
         // Ollama and OpenRouter name it `reasoning`.
         let reasoning = delta["reasoning_content"]
@@ -295,11 +364,36 @@ async fn read_stream(
             if let Some(arguments) = fragment["function"]["arguments"].as_str() {
                 call.arguments.push_str(arguments);
             }
+            if !fragment["extra_content"].is_null() {
+                call.extra_content = Some(fragment["extra_content"].clone());
+            }
         }
     }
     give(tags.finish(), &mut content, events).await;
+    // A reply the server cut short must not pass for a whole one: Apply
+    // would put half a draft over the person's text.
+    match finish.as_deref() {
+        Some("length") => {
+            return Err(AiError::Api(
+                "the reply hit the model's length limit before it finished".to_string(),
+            ));
+        }
+        Some("content_filter") => {
+            return Err(AiError::Api(
+                "the provider's content filter stopped the reply before it finished".to_string(),
+            ));
+        }
+        // Some local servers end with `[DONE]` and give no reason.
+        None if !done => {
+            return Err(AiError::Api(
+                "the connection closed before the reply finished".to_string(),
+            ));
+        }
+        _ => {}
+    }
     Ok(Reply {
         content,
+        reasoning: reasoning_content,
         calls: calls.into_values().collect(),
     })
 }

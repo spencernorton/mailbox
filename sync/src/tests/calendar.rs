@@ -251,6 +251,7 @@ fn primary() -> Cal {
         hidden: false,
         reminders: Vec::new(),
         all_day_reminders: None,
+        ..Default::default()
     }
 }
 
@@ -319,6 +320,7 @@ async fn the_assistant_keeps_the_call_a_waiting_event_asks_for() {
         zone: "UTC".into(),
         busy: true,
         meet_request: Some("r1".into()),
+        teams_request: true,
         ..Ev::default()
     };
     copy.save(h.account_id, lunch.clone()).await.unwrap();
@@ -338,6 +340,47 @@ async fn the_assistant_keeps_the_call_a_waiting_event_asks_for() {
     let body = held[0].body.as_ref().unwrap();
     assert_eq!(body.title, "Lunch with Ana");
     assert_eq!(body.meet_request.as_deref(), Some("r1"));
+    assert!(body.teams_request);
+}
+
+/// A new event is in no queue while its Undo toast is up. It still reads
+/// back with the call it asks for, so an edit made before the toast closes
+/// keeps the call, and one that takes it off is not undone by the next.
+#[tokio::test]
+async fn an_edit_under_the_undo_toast_keeps_or_drops_the_call_on_purpose() {
+    use mailrs_domain::calendar::series::Step;
+    let h = harness().await;
+    h.fake.with(|s| s.calendars = vec![primary()]);
+    let (_, copy) = calendar_with_copy(&h);
+    copy.refresh(h.account_id, NINE).await.unwrap();
+    let (account, id) = (h.account_id, crate::calendar_copy::new_event_id());
+    let lunch = Ev {
+        calendar: "primary".into(),
+        id: id.clone(),
+        title: "Lunch".into(),
+        start: NINE,
+        end: NINE + HOUR,
+        zone: "UTC".into(),
+        busy: true,
+        meet_request: Some("r1".into()),
+        teams_request: true,
+        ..Ev::default()
+    };
+    copy.hold(account, vec![Step::Save(lunch)]).await.unwrap();
+    let read = copy.event(account, "primary", &id).await.unwrap().unwrap();
+    assert_eq!(read.meet_request.as_deref(), Some("r1"));
+    assert!(read.teams_request);
+    let without = Ev {
+        title: "Lunch with Ana".into(),
+        meet_request: None,
+        teams_request: false,
+        ..read
+    };
+    copy.hold(account, vec![Step::Save(without)]).await.unwrap();
+    // The create is queued by now and still asks; the edit held over it
+    // took the call off.
+    let read = copy.event(account, "primary", &id).await.unwrap().unwrap();
+    assert_eq!((read.meet_request, read.teams_request), (None, false));
 }
 
 /// ADR 0001: a change queued here goes out right after the edit that
@@ -737,6 +780,7 @@ fn cal(id: &str, name: &str, access: Access) -> Cal {
         hidden: false,
         reminders: Vec::new(),
         all_day_reminders: None,
+        ..Default::default()
     }
 }
 
@@ -1005,6 +1049,124 @@ async fn a_file_added_twice_is_one_event() {
     assert_eq!(first.spots.len(), 1);
     assert_eq!(first.spots[0].id, again.spots[0].id);
     assert_eq!(first.spots[0].start, NINE);
+}
+
+/// What Google and Apple export for a weekly series with one date moved:
+/// two blocks with one UID, the second with a RECURRENCE-ID.
+fn series_with_a_moved_date() -> Vec<mailrs_domain::invitation::Invitation> {
+    let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:PUBLISH\r\n\
+        BEGIN:VEVENT\r\nUID:wk@x\r\nDTSTART:20260310T090000Z\r\nDTEND:20260310T093000Z\r\n\
+        RRULE:FREQ=WEEKLY;COUNT=4\r\nSUMMARY:Stand-up\r\nEND:VEVENT\r\n\
+        BEGIN:VEVENT\r\nUID:wk@x\r\nRECURRENCE-ID:20260317T090000Z\r\n\
+        DTSTART:20260317T100000Z\r\nDTEND:20260317T103000Z\r\nSUMMARY:Stand-up\r\nEND:VEVENT\r\n\
+        END:VCALENDAR\r\n";
+    mailrs_domain::invitation::read_all(text)
+}
+
+/// The series goes on the calendar with its moved date, whichever the file
+/// lists first.
+#[tokio::test]
+async fn a_series_and_its_moved_date_are_added_in_either_order() {
+    for reversed in [false, true] {
+        let h = harness().await;
+        h.fake
+            .with(|s| s.calendars = vec![cal("primary", "Personal", Access::Owner)]);
+        let (calendar, copy) = calendar_with_copy(&h);
+        copy.refresh(h.account_id, NINE).await.unwrap();
+        let mut file = series_with_a_moved_date();
+        assert_eq!(file.len(), 2);
+        if reversed {
+            file.reverse();
+        }
+
+        let added = calendar
+            .import(h.account_id, None, &file)
+            .await
+            .unwrap()
+            .done()
+            .unwrap();
+
+        assert_eq!(added.skipped, 0);
+        let events = held(&h, "wk@x");
+        let series = events
+            .iter()
+            .find(|e| e.series.is_none())
+            .expect("the series");
+        assert_eq!(
+            series.rules,
+            ["RRULE:FREQ=WEEKLY;COUNT=4"],
+            "reversed: {reversed}"
+        );
+        let moved = events
+            .iter()
+            .find(|e| e.series.is_some())
+            .unwrap_or_else(|| panic!("the moved date, reversed: {reversed}"));
+        assert_eq!(moved.start, series.start + 7 * 24 * HOUR + HOUR);
+    }
+}
+
+/// A booking tool's file names no id for its events; the import makes one
+/// from each event's own details, so the file added twice is still one
+/// event, without the copy the file never asked for.
+#[tokio::test]
+async fn a_file_with_no_ids_adds_and_reopens_as_one() {
+    let h = harness().await;
+    h.fake
+        .with(|s| s.calendars = vec![cal("primary", "Personal", Access::Owner)]);
+    let (calendar, copy) = calendar_with_copy(&h);
+    copy.refresh(h.account_id, NINE).await.unwrap();
+    let blank = [ticket("", "Outbound")];
+    // The id the import will file the event under, made from the event's
+    // own details before the import takes it.
+    let made = blank[0].to_event("primary", "UTC").expect("an event");
+
+    let first = calendar
+        .import(h.account_id, None, &blank)
+        .await
+        .unwrap()
+        .done()
+        .unwrap();
+    let again = calendar
+        .import(h.account_id, None, &blank)
+        .await
+        .unwrap()
+        .done()
+        .unwrap();
+
+    assert_eq!(first.spots.len(), 1, "the unnamed event went on");
+    assert_eq!(first.skipped, 0);
+    assert_eq!(first.spots[0].id, again.spots[0].id);
+    assert_eq!(
+        held(&h, &made.uid).len(),
+        1,
+        "one event, found by the id made for it"
+    );
+}
+
+/// Two identical events with no id are one event, and the count says so.
+#[tokio::test]
+async fn identical_events_in_one_file_count_once() {
+    let h = harness().await;
+    h.fake
+        .with(|s| s.calendars = vec![cal("primary", "Personal", Access::Owner)]);
+    let (calendar, copy) = calendar_with_copy(&h);
+    copy.refresh(h.account_id, NINE).await.unwrap();
+    let twice = [ticket("", "Outbound"), ticket("", "Outbound")];
+
+    let added = calendar
+        .import(h.account_id, None, &twice)
+        .await
+        .unwrap()
+        .done()
+        .unwrap();
+
+    assert_eq!(added.spots.len(), 1);
+    assert_eq!(
+        added.uids.len(),
+        1,
+        "one UID for each spot, for the booking link"
+    );
+    assert_eq!(added.skipped, 0);
 }
 
 #[tokio::test]

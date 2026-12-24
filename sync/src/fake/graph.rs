@@ -124,6 +124,12 @@ pub struct GraphState {
     /// Messages whose plain text Graph answers with this status of their
     /// own: a 400 refuses that message, a 503 is the server's trouble.
     pub refused_texts: BTreeMap<String, u16>,
+    /// Messages Microsoft answers 403 for, as one it quarantined.
+    /// When set, listing the folders answers this.
+    pub folders_error: Option<GraphError>,
+    /// The folder of each delta page read.
+    pub delta_reads: Vec<String>,
+    pub forbidden: std::collections::HashSet<String>,
     /// The most messages one listing page holds, below what was asked, as
     /// Graph may answer a short page with a next link.
     pub listing_page: Option<usize>,
@@ -152,6 +158,9 @@ pub struct GraphState {
     pub event_log: Vec<Logged>,
     /// `transactionId` to the event it made, so a retried create finds it.
     pub transactions: HashMap<String, String>,
+    /// The file UID kept on an event (by event id). Graph answers it only
+    /// to a call that expands the property, never in a create or a delta.
+    pub file_uids: HashMap<String, String>,
     pub responses: Vec<Answered>,
     /// The body of every event create and change, as sent.
     pub event_bodies: Vec<serde_json::Value>,
@@ -159,13 +168,21 @@ pub struct GraphState {
     pub start_lookups: Vec<Vec<String>>,
     /// The ids of each `$batch` request of whole events, twenty at most.
     pub master_reads: Vec<Vec<String>>,
+    /// The start and end of every calendar view or view delta asked for.
+    pub view_asks: Vec<(String, String)>,
     pub contact_folders: Vec<ContactFolder>,
     /// Contact id to its folder and the contact.
     pub contacts: BTreeMap<String, (String, GraphContact)>,
     pub contact_log: Vec<Logged>,
     pub photos: HashMap<String, Vec<u8>>,
+    /// What each contact keeps in the app's own extended property.
+    pub contact_extras: HashMap<String, String>,
     /// The next `send_draft` sends and then answers with a network error.
     pub send_answer_lost: bool,
+    /// Fails the next photo upload once, as a dropped line would.
+    pub photo_fails_once: Option<GraphError>,
+    /// When set, reading a contact's extended property answers this.
+    pub extras_error: Option<GraphError>,
     pub rules: Vec<MessageRule>,
     pub replies: AutomaticReplies,
     pub reply_writes: ReplyWrites,
@@ -181,6 +198,11 @@ pub struct GraphState {
     pub refused: HashMap<Area, GraphError>,
     /// One-shot error returned by the next `messages()` batch lookup.
     pub fail_next_messages: Option<GraphError>,
+    /// What a write that asks for a Teams meeting answers, as a tenant
+    /// that turned Teams off does.
+    pub teams_refused: Option<GraphError>,
+    /// A second create under one `transactionId` answers 409, not 400.
+    pub duplicate_conflicts: bool,
     pub granted: Option<Granted>,
 }
 
@@ -324,6 +346,11 @@ impl FakeGraph {
 
     /// Every call in `area` answers `err` from now on, as a tenant that
     /// blocks the feature does.
+    /// Makes listing the folders answer `err`, or work again with `None`.
+    pub fn fail_folder_listing(&self, err: Option<GraphError>) {
+        self.with(|s| s.folders_error = err);
+    }
+
     pub fn refuse(&self, area: Area, err: GraphError) {
         self.with(|s| s.refused.insert(area, err));
     }
@@ -680,8 +707,25 @@ impl GraphApi for FakeGraph {
         self.with(|s| contacts::contact_name(s, id))
     }
 
-    async fn update_contact(&self, id: &str, body: &Value) -> Answer<GraphContact> {
-        self.with(|s| contacts::update_contact(s, id, body))
+    async fn contact_extras(&self, id: &str) -> Answer<Option<String>> {
+        self.with(|s| contacts::contact_extras(s, id))
+    }
+
+    async fn set_contact_photo(&self, id: &str, bytes: Vec<u8>) -> Answer<()> {
+        self.with(|s| contacts::set_contact_photo(s, id, bytes))
+    }
+
+    async fn delete_contact(&self, id: &str, etag: Option<&str>) -> Answer<()> {
+        self.with(|s| contacts::delete_contact(s, id, etag))
+    }
+
+    async fn update_contact(
+        &self,
+        id: &str,
+        body: &Value,
+        etag: Option<&str>,
+    ) -> Answer<GraphContact> {
+        self.with(|s| contacts::update_contact(s, id, body, etag))
     }
 
     async fn rules(&self) -> Answer<Vec<MessageRule>> {
@@ -690,6 +734,10 @@ impl GraphApi for FakeGraph {
 
     async fn create_rule(&self, rule: &MessageRule) -> Answer<MessageRule> {
         self.with(|s| settings::create_rule(s, rule))
+    }
+
+    async fn update_rule(&self, id: &str, rule: &MessageRule) -> Answer<MessageRule> {
+        self.with(|s| settings::update_rule(s, id, rule))
     }
 
     async fn delete_rule(&self, id: &str) -> Answer<()> {

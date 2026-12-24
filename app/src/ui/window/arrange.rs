@@ -8,11 +8,11 @@ use gtk::{gio, glib};
 use mailrs_domain::{Account, AccountId, Label};
 
 use super::MainWindow;
-use crate::plugins::Contributions;
-use crate::settings::{Change, Settings};
 use crate::ui::confirm::{Tone, confirm};
 use crate::ui::sidebar::Extras;
 use crate::ui::{Mailbox, Standard, smart_editor};
+use mailrs_client::plugins::Contributions;
+use mailrs_client::settings::{Change, Settings};
 use mailrs_domain::translate::{fill, gettext};
 
 impl MainWindow {
@@ -45,7 +45,7 @@ impl MainWindow {
             .iter()
             .filter_map(|(email, index)| Some((find(email)?, *index)))
             .collect();
-        crate::format::set_account_colors(colors);
+        mailrs_client::format::set_account_colors(colors);
         let named: Vec<(AccountId, &str, Option<&str>)> = sorted
             .iter()
             .map(|(a, _)| {
@@ -53,7 +53,7 @@ impl MainWindow {
                 (a.id, a.email.as_str(), name)
             })
             .collect();
-        crate::format::set_account_labels(crate::format::account_labels(&named));
+        mailrs_client::format::set_account_labels(mailrs_client::format::account_labels(&named));
         let extras = Extras {
             sidebar: settings.sidebar.clone(),
             vips: settings
@@ -75,6 +75,7 @@ impl MainWindow {
                 .collect(),
             not_downloading,
             switchable,
+            muted_inboxes: settings.muted_inboxes.iter().copied().collect(),
         };
         (sorted, extras)
     }

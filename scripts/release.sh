@@ -3,7 +3,7 @@
 # changelog section and the store listings' release notes, brings the
 # translation template up to the new version, runs the gate, commits "Release X.Y.Z", tags vX.Y.Z,
 # and pushes. The pushed tag starts .github/workflows/release.yml, which
-# builds the .deb, the tarball and the zip and publishes the release.
+# builds the .deb, the tarball, the zip and the Windows installer and publishes the release.
 #
 #   scripts/release.sh              0.1.0 -> 0.1.1
 #   scripts/release.sh minor        0.1.0 -> 0.2.0
@@ -50,6 +50,9 @@ push_release() {
     echo "Pushed v$version. GitHub builds and publishes it:"
     echo "  https://github.com/c9dev/penguin-mail/actions/workflows/release.yml"
     echo "The apt, dnf and Flatpak repositories update from that release."
+    echo
+    echo "Once the release is out, point Homebrew and Scoop at it and merge the result:"
+    echo "  scripts/brew-cask.sh $version && scripts/scoop-manifest.sh $version"
     echo
     echo "Flathub builds from its own repository, so update it by hand:"
     echo "  scripts/flatpak-sources.sh --flathub v$version <dir>"

@@ -7,7 +7,10 @@
 
 mod controls;
 mod files;
+mod markup;
 mod model_catalog;
+
+use markup::to_pango;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -18,15 +21,15 @@ use adw::prelude::*;
 use gtk::{gdk, glib, pango};
 use mailrs_ai::AgentEvent;
 
-use crate::assistant::Analysis;
-use crate::assistant::chat::{Chat, Question, Tools};
-use crate::assistant::sources::{ApprovalRequest, Verdict};
-use crate::assistant::turn::{
+use mailrs_client::assistant::Analysis;
+use mailrs_client::assistant::chat::{Chat, Question, Tools};
+use mailrs_client::assistant::sources::{ApprovalRequest, Verdict};
+use mailrs_client::assistant::turn::{
     self, Phase, Step, ToolState, Turn, Update, thinking_title, tool_label,
 };
-use crate::assistant::{self, ToolRequest, to_pango};
-use crate::core::Core;
-use crate::settings::{AiProvider, Settings};
+use mailrs_client::assistant::{self, ToolRequest};
+use mailrs_client::core::Core;
+use mailrs_client::settings::{AiProvider, Settings};
 use mailrs_domain::translate::gettext;
 
 /// Starting points shown in an empty chat. The reader types over them, so
@@ -99,7 +102,7 @@ impl AssistantPane {
         settings: impl Fn() -> Settings + 'static,
         on_setup: impl Fn() + 'static,
         on_allow: impl Fn(String) + 'static,
-        on_change: impl Fn(crate::settings::Change) + 'static,
+        on_change: impl Fn(mailrs_client::settings::Change) + 'static,
         on_analyze: impl Fn(Analysis) + 'static,
     ) -> Rc<AssistantPane> {
         let (approvals, asked) = async_channel::unbounded::<ApprovalRequest>();
@@ -288,6 +291,11 @@ impl AssistantPane {
         let weak = Rc::downgrade(&pane);
         glib::spawn_future_local(async move {
             while let Ok(request) = asked.recv().await {
+                // A question the turn dropped before its turn came, as
+                // Stop does, gets no card.
+                if request.reply.is_closed() {
+                    continue;
+                }
                 let Some(pane) = weak.upgrade() else { break };
                 let verdict = pane.decide(&request.question, true).await;
                 if verdict == Verdict::Always {
@@ -435,6 +443,20 @@ impl AssistantPane {
             });
     }
 
+    /// A screenshot of the approval card with a question too long for the
+    /// card, as `MAILRS_DEMO_ASSISTANT_CARD` shows it in demo mode.
+    pub fn demo_card(self: &Rc<Self>) {
+        let this = Rc::clone(self);
+        // The demo has no model, so the pane would show its setup page.
+        this.stack.set_visible_child_name("chat");
+        glib::spawn_future_local(async move {
+            let text = "Add “Planning review” to the calendar for dana@reyes.studio, Mon 12 Jan 10:00 to 11:00?\n\nWhere: Room 4, second floor\n\nDescription: ".to_string()
+                + &"Bring the figures for the second quarter and the notes from the last review. ".repeat(12)
+                + "The last line, which a cut would hide.\n\nGuests get an invitation: tom@example.com, ann@example.com.\u{0}";
+            this.decide(&text, true).await;
+        });
+    }
+
     /// Puts the cursor in the question box, or on the set-up page's button
     /// while that page covers the box. With the cursor in a hidden box no
     /// key does anything, shortcuts included.
@@ -484,7 +506,11 @@ impl AssistantPane {
         self.ask_shown(text.clone(), text, Arc::default());
     }
 
-    pub fn analyze(self: &Rc<Self>, action: Analysis, context: crate::assistant::AnalysisContext) {
+    pub fn analyze(
+        self: &Rc<Self>,
+        action: Analysis,
+        context: mailrs_client::assistant::AnalysisContext,
+    ) {
         if self.running.get() {
             return;
         }
@@ -700,7 +726,6 @@ impl AssistantPane {
             .wrap(true)
             .wrap_mode(pango::WrapMode::WordChar)
             .xalign(0.0)
-            .selectable(true)
             .css_classes(if problem {
                 ["assistant-note", "error"]
             } else {
@@ -728,7 +753,7 @@ impl AssistantPane {
             .css_classes(["card", "assistant-confirm"])
             .build();
         let words = gtk::Label::builder()
-            .label(crate::assistant::show_marks(question))
+            .label(mailrs_client::assistant::show_marks(question))
             .wrap(true)
             // A web address or a command line has no spaces to break
             // at, and the person has to read all of it.
@@ -747,13 +772,16 @@ impl AssistantPane {
                 .hscrollbar_policy(gtk::PolicyType::Never)
                 .propagate_natural_height(true)
                 .max_content_height(280)
+                .margin_bottom(8)
                 .build(),
         );
-        let buttons = gtk::Box::builder()
-            .spacing(8)
-            .halign(gtk::Align::End)
-            .margin_bottom(12)
+        let buttons = adw::WrapBox::builder()
+            .child_spacing(8)
+            .line_spacing(8)
+            .align(1.0)
+            .margin_start(12)
             .margin_end(12)
+            .margin_bottom(12)
             .build();
         let deny = gtk::Button::with_label(&gettext("Don't Allow"));
         let allow = gtk::Button::builder()

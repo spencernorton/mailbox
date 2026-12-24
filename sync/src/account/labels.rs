@@ -5,10 +5,11 @@ use std::collections::BTreeSet;
 
 use mailrs_domain::{ChangeEvent, Label, LabelKind, RemoteMailbox};
 use mailrs_gmail::{LabelColor, is_reserved_label_name};
+use mailrs_store::messages::{self, Change};
 use mailrs_store::{labels, mailboxes, remote_refs};
 
 use super::AccountSync;
-use crate::SyncError;
+use crate::{BackendError, SyncError};
 
 impl AccountSync {
     /// Lists the server's mailboxes and brings the stored ones in line: a
@@ -17,6 +18,7 @@ impl AccountSync {
     /// call, 1 quota unit on Gmail. Says whether anything changed, and only
     /// then tells the window, since the sidebar redraws on `LabelsChanged`.
     pub async fn refresh_labels(&self) -> Result<bool, SyncError> {
+        let _turn = self.labels_turn.lock().await;
         let remote = self.mail.mailboxes().await?;
         self.store_listing(remote).await
     }
@@ -70,10 +72,15 @@ impl AccountSync {
         // deleted one is out of date by the time it is stored, so only a
         // role mailbox not yet stored comes from it.
         let local = self.mail.capabilities().local_mailboxes;
+        let colors_here = self.mail.keeps_colors_here();
         let (changed, threads, moved) = self
             .db
             .write(move |c| {
                 let stored = mailboxes::listed(c, account_id)?;
+                let mut remote = remote;
+                if colors_here {
+                    mailboxes::keep_colors(c, account_id, &mut remote)?;
+                }
                 if local {
                     let mut changed = false;
                     for mailbox in remote
@@ -143,6 +150,7 @@ impl AccountSync {
         if is_reserved_label_name(name) {
             return Err(SyncError::ReservedLabel(name.to_string()));
         }
+        let _turn = self.labels_turn.lock().await;
         let remote = self.mail.create_mailbox(name).await?;
         let label = self.user_label(&remote);
         let account_id = self.account_id;
@@ -203,6 +211,7 @@ impl AccountSync {
         // A look during the rename would find the old name gone and let
         // its mail go.
         let _moves = self.mail.hold_moves().await;
+        let _turn = self.labels_turn.lock().await;
         let prefix = format!("{old}/");
         let mut renamed = vec![self.mail.rename_mailbox(id, &name).await?];
         let mut moved = vec![(id.to_string(), renamed[0].id.clone())];
@@ -211,6 +220,7 @@ impl AccountSync {
         // so a folder server's listing already names them anew; Gmail
         // renames each label on its own.
         let renames = self.renames();
+        let colors_here = self.mail.keeps_colors_here();
         let listed = match renames && !children.is_empty() {
             true => Some(self.mail.mailboxes().await?),
             false => None,
@@ -245,7 +255,11 @@ impl AccountSync {
         let placed_order = order.clone();
         self.db
             .write(move |c| {
-                for ((from, to), mailbox) in pairs.iter().zip(&renamed) {
+                let stored = mailboxes::listed(c, account_id)?;
+                for ((from, to), mailbox) in pairs.iter().zip(&mut renamed) {
+                    if colors_here && let Some(held) = stored.iter().find(|s| s.id == *from) {
+                        mailbox.color.clone_from(&held.color);
+                    }
                     match renames {
                         true => {
                             mailboxes::rename(c, account_id, from, mailbox)?;
@@ -293,8 +307,24 @@ impl AccountSync {
 
     /// Gives a label one of Gmail's colours.
     pub async fn set_label_color(&self, id: &str, color: LabelColor) -> Result<(), SyncError> {
-        let remote = self.mail.set_mailbox_color(id, &color).await?;
         let account_id = self.account_id;
+        let remote = match self.mail.set_mailbox_color(id, &color).await {
+            Err(BackendError::Unsupported) if self.mail.keeps_colors_here() => {
+                let key = id.to_string();
+                let mut held = self
+                    .db
+                    .read(move |c| {
+                        Ok(mailboxes::listed(c, account_id)?
+                            .into_iter()
+                            .find(|m| m.id == key))
+                    })
+                    .await?
+                    .ok_or(BackendError::NotFound)?;
+                held.color = Some(color.background_color);
+                held
+            }
+            other => other?,
+        };
         self.db
             .write(move |c| mailboxes::upsert(c, account_id, &remote))
             .await?;
@@ -311,11 +341,27 @@ impl AccountSync {
 
     /// Deletes a label. Its mail stays, without the label.
     pub async fn delete_label(&self, id: &str) -> Result<(), SyncError> {
+        let _turn = self.labels_turn.lock().await;
         self.mail.delete_mailbox(id).await?;
         let (account_id, key) = (self.account_id, id.to_string());
+        // A folder server deleted the mail in the folder with it. Gmail's
+        // labels leave the mail where it is.
+        let folders = self.renames() && !self.mail.capabilities().labels;
         let threads = self
             .db
-            .write(move |c| mailboxes::delete(c, account_id, &key))
+            .write(move |c| {
+                let mut touched = Vec::new();
+                if folders {
+                    let held = remote_refs::in_mailbox_where(c, account_id, &key, |_, _| true)?;
+                    let erase: Vec<_> = held
+                        .into_iter()
+                        .map(|message_id| Change::Erase { message_id })
+                        .collect();
+                    touched.extend(messages::apply(c, account_id, &erase)?.threads);
+                }
+                touched.extend(mailboxes::delete(c, account_id, &key)?);
+                Ok(touched)
+            })
             .await?;
         self.emit(ChangeEvent::LabelsChanged { account_id });
         self.emit_threads(threads.into_iter().collect::<BTreeSet<_>>());

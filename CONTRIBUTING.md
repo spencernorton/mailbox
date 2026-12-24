@@ -25,8 +25,13 @@ in code, tests or text: tests use `example.com` addresses and made-up names.
 
 ```
 domain/   shared types, Gmail's label names, categories
+tls/      the TLS checks every connection shares, and the certificates a
+          person accepted
 mime/     reading mail: charsets, address lists, HTML to text
 gmail/    Gmail REST client, OAuth, quota limiter
+graph/    Microsoft Graph client and OAuth
+jmap/     JMAP client
+ews/      Exchange Web Services client, with NTLM
 discover/ from an address to its mail servers: the provider table, MX,
           autoconfig files, SRV records and a probe
 dav/      CalDAV and CardDAV: WebDAV's XML, a client, and calendars and
@@ -39,8 +44,12 @@ pgp/      OpenPGP mail through the person's own gpg
 smime/    S/MIME mail through their gpgsm
 ai/       model providers, tool calls, the Claude Code bridge
 cli/      mailbox-cli, the command-line tool
+client/   the app's logic without GTK: HTML cleaning, the conversation
+          page, drafts, settings, plugins, the assistant and its tools
 app/      the GTK 4 and libadwaita app, with the calendar view in
           app/src/ui/calendar/
+testmail/ Dovecot, Mailpit and Radicale in Docker, for the tests that want
+          a real server
 ```
 
 The terms the code uses are defined in [CONTEXT.md](CONTEXT.md).
@@ -64,7 +73,7 @@ build is plain Penguin Mail. The Debian package builds with
 ```sh
 cargo test --workspace                                                # no network
 cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy -p mailrs --all-targets --features packaging-norvi -- -D warnings
+cargo clippy -p mailrs -p mailrs-client --all-targets --features mailrs/packaging-norvi -- -D warnings
 cargo clippy -p mailrs-cli --all-targets --features packaging-norvi -- -D warnings
 scripts/update-po.sh --check                                          # translation template current
 scripts/metainfo.sh --check                                           # release list matches CHANGELOG.md

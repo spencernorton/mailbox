@@ -120,6 +120,13 @@ async fn read_all(h: &super::Outlook) -> mailrs_domain::calendar::EventPage {
         .unwrap()
 }
 
+fn computers_zone() -> String {
+    match mailrs_domain::calendar::local::zone().name() {
+        "Etc/UTC" => "UTC".to_string(),
+        name => name.to_string(),
+    }
+}
+
 fn millis(text: &str) -> i64 {
     chrono::DateTime::parse_from_rfc3339(text)
         .unwrap()
@@ -396,12 +403,18 @@ async fn shown_on(h: &super::Outlook, day: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn calendars_come_with_their_colour_and_access() {
+async fn calendars_come_with_their_colour_access_and_teams_support() {
     let h = outlook().await;
+    h.fake.with(|s| {
+        s.calendars[0].allowed_online_meeting_providers = vec!["teamsForBusiness".into()];
+    });
+    // A personal Outlook account answers "unknown" here (seen live on
+    // 2026-11-29): no Teams.
     h.fake.add_calendar(GraphCalendar {
         id: "cal-2".into(),
         name: "Holidays".into(),
         can_edit: false,
+        allowed_online_meeting_providers: vec!["unknown".into()],
         ..GraphCalendar::default()
     });
     let list = h
@@ -416,6 +429,8 @@ async fn calendars_come_with_their_colour_and_access() {
     let main = list.iter().find(|c| c.id == "cal-1").unwrap();
     assert!(main.primary && main.access == Access::Owner && main.color == "#0078d4");
     let holidays = list.iter().find(|c| c.id == "cal-2").unwrap();
+    assert!(main.supports_teams);
+    assert!(!holidays.supports_teams);
     assert_eq!(holidays.access, Access::Reader);
     assert!(holidays.color.starts_with('#'));
 }
@@ -511,7 +526,7 @@ async fn a_weekly_lisbon_meeting_stays_at_nine_after_the_clocks_change() {
 }
 
 #[tokio::test]
-async fn a_zone_outlook_names_that_the_table_lacks_reads_as_utc() {
+async fn a_zone_outlook_names_that_the_table_lacks_reads_in_the_computers_zone() {
     let h = outlook().await;
     let (master, first) = first_of_lisbon(GraphEvent {
         original_start_time_zone: Some("Mars Standard Time".into()),
@@ -522,7 +537,7 @@ async fn a_zone_outlook_names_that_the_table_lacks_reads_as_utc() {
     let page = read_all(&h).await;
     assert_eq!(
         page.events.iter().find(|e| e.id == "m2").unwrap().zone,
-        "UTC"
+        computers_zone()
     );
 }
 
@@ -582,6 +597,127 @@ async fn a_repeat_outlook_cannot_hold_is_refused_in_plain_words() {
 }
 
 #[tokio::test]
+async fn teams_is_requested_with_the_invitation_and_read_back_as_a_join_link() {
+    let h = outlook().await;
+    let calendar = h.sync.services().calendar.clone().unwrap();
+    let mut local = Event {
+        calendar: "cal-1".into(),
+        id: "pmteams".into(),
+        // The retry finds the first try's event by this.
+        uid: "teams@penguin".into(),
+        title: "Planning".into(),
+        start: 1_790_000_000_000,
+        end: 1_790_003_600_000,
+        zone: "UTC".into(),
+        busy: true,
+        teams_request: true,
+        guests: vec![mailrs_domain::calendar::Guest {
+            email: "ana@example.com".into(),
+            ..Default::default()
+        }],
+        ..Event::default()
+    };
+    let made = calendar
+        .put_event(&local, None, true, Notify::Guests)
+        .await
+        .unwrap();
+    assert_eq!(
+        made.conference.as_deref(),
+        Some(format!("https://teams.microsoft.com/meet/{}", made.id).as_str())
+    );
+    let retried = calendar
+        .put_event(&local, None, true, Notify::Guests)
+        .await
+        .unwrap();
+    assert_eq!(made.id, retried.id);
+    assert_eq!(made.conference, retried.conference);
+    h.fake.with(|s| {
+        // The first try's body; the retry went as a change of the event.
+        let body = s.event_bodies.first().unwrap();
+        assert_eq!(
+            body["attendees"][0]["emailAddress"]["address"],
+            "ana@example.com"
+        );
+        assert_eq!(body["isOnlineMeeting"], true);
+        assert_eq!(body["onlineMeetingProvider"], "teamsForBusiness");
+    });
+
+    local.id = "pminperson".into();
+    local.teams_request = false;
+    let in_person = calendar
+        .put_event(&local, None, true, Notify::Guests)
+        .await
+        .unwrap();
+    assert!(in_person.conference.is_none());
+    h.fake.with(|s| {
+        assert!(
+            s.event_bodies
+                .last()
+                .unwrap()
+                .get("isOnlineMeeting")
+                .is_none()
+        )
+    });
+
+    // The Meeting row asks for one on an event with no guests too.
+    local.id = "pmsolo".into();
+    local.teams_request = true;
+    local.guests.clear();
+    let solo = calendar
+        .put_event(&local, None, true, Notify::Guests)
+        .await
+        .unwrap();
+    assert!(solo.conference.is_some());
+}
+
+#[tokio::test]
+async fn a_tenant_without_teams_still_gets_the_invitation() {
+    for err in [
+        GraphError::AccessDenied {
+            code: "ErrorAccessDenied".into(),
+        },
+        GraphError::Http {
+            status: 400,
+            code: "ErrorInvalidRequest".into(),
+            message: "Teams meetings are turned off".into(),
+        },
+    ] {
+        let h = outlook().await;
+        h.fake.with(|s| s.teams_refused = Some(err));
+        let calendar = h.sync.services().calendar.clone().unwrap();
+        let local = Event {
+            calendar: "cal-1".into(),
+            id: "pmnoteams".into(),
+            title: "Planning".into(),
+            start: 1_790_000_000_000,
+            end: 1_790_003_600_000,
+            zone: "UTC".into(),
+            busy: true,
+            teams_request: true,
+            guests: vec![mailrs_domain::calendar::Guest {
+                email: "ana@example.com".into(),
+                ..Default::default()
+            }],
+            ..Event::default()
+        };
+        let made = calendar
+            .put_event(&local, None, true, Notify::Guests)
+            .await
+            .unwrap();
+        assert!(made.teams_refused && made.conference.is_none());
+        h.fake.with(|s| {
+            assert!(
+                s.event_bodies
+                    .last()
+                    .unwrap()
+                    .get("isOnlineMeeting")
+                    .is_none()
+            );
+        });
+    }
+}
+
+#[tokio::test]
 async fn a_new_event_takes_graphs_id_and_names_its_own_as_the_transaction() {
     let h = outlook().await;
     let calendar = h.sync.services().calendar.clone().unwrap();
@@ -620,6 +756,8 @@ fn asking_for_a_call() -> Event {
     }
 }
 
+/// A create an older Mailbox queued asks for its call under `meet_request`,
+/// and goes out after the update all the same.
 #[tokio::test]
 async fn a_work_account_asks_graph_for_a_teams_meeting() {
     let h = super::outlook_named("Microsoft 365").await;
@@ -638,7 +776,7 @@ async fn a_work_account_asks_graph_for_a_teams_meeting() {
     assert!(
         made.conference
             .as_deref()
-            .is_some_and(|link| link.starts_with("https://teams.microsoft.com/l/meetup-join/")),
+            .is_some_and(|link| link.starts_with("https://teams.microsoft.com/meet/")),
         "{:?}",
         made.conference
     );
@@ -660,25 +798,78 @@ async fn an_outlook_com_account_never_asks_for_teams() {
 
 #[tokio::test]
 async fn an_edit_adds_teams_to_an_event_that_had_none() {
-    let h = super::outlook_named("Microsoft 365").await;
+    // As the Meeting row asks now, and as an older Mailbox queued it.
+    for (teams_request, meet_request) in [(true, None), (false, Some("pmcall-meet".to_string()))] {
+        let h = super::outlook_named("Microsoft 365").await;
+        let calendar = h.sync.services().calendar.clone().unwrap();
+        let plain = Event {
+            meet_request: None,
+            ..asking_for_a_call()
+        };
+        let made = calendar
+            .put_event(&plain, None, true, Notify::Guests)
+            .await
+            .unwrap();
+        assert!(
+            h.fake
+                .with(|s| s.events[&made.id].1.online_meeting.is_none())
+        );
+        let asking = Event {
+            teams_request,
+            meet_request,
+            ..made.clone()
+        };
+        let edited = calendar
+            .put_event(&asking, None, false, Notify::Guests)
+            .await
+            .unwrap();
+        let sent = h.fake.with(|s| s.event_bodies.last().cloned()).unwrap();
+        assert_eq!(sent["isOnlineMeeting"], serde_json::json!(true), "{sent}");
+        assert!(
+            h.fake
+                .with(|s| s.events[&made.id].1.online_meeting.is_some())
+        );
+        assert!(edited.conference.is_some());
+        // Sent again, as after a lost answer, it asks for no second call.
+        let again = calendar
+            .put_event(&asking, None, false, Notify::Guests)
+            .await
+            .unwrap();
+        let sent = h.fake.with(|s| s.event_bodies.last().cloned()).unwrap();
+        assert!(sent.get("isOnlineMeeting").is_none(), "{sent}");
+        assert_eq!(again.conference, edited.conference);
+    }
+}
+
+/// Adding Teams to an event a tenant without Teams already holds: the rest
+/// of the edit goes through, and the answer says the meeting did not.
+#[tokio::test]
+async fn a_tenant_without_teams_still_takes_the_rest_of_an_edit() {
+    let h = outlook().await;
     let calendar = h.sync.services().calendar.clone().unwrap();
-    let plain = Event {
-        meet_request: None,
-        ..asking_for_a_call()
-    };
     let made = calendar
-        .put_event(&plain, None, true, Notify::Guests)
+        .put_event(
+            &Event {
+                meet_request: None,
+                ..asking_for_a_call()
+            },
+            None,
+            true,
+            Notify::Guests,
+        )
         .await
         .unwrap();
-    assert!(
-        h.fake
-            .with(|s| s.events[&made.id].1.online_meeting.is_none())
-    );
+    h.fake.with(|s| {
+        s.teams_refused = Some(GraphError::AccessDenied {
+            code: "ErrorAccessDenied".into(),
+        });
+    });
     let edited = calendar
         .put_event(
             &Event {
-                meet_request: Some("pmcall-meet".into()),
-                ..made.clone()
+                title: "Design review, part two".into(),
+                teams_request: true,
+                ..made
             },
             None,
             false,
@@ -686,13 +877,8 @@ async fn an_edit_adds_teams_to_an_event_that_had_none() {
         )
         .await
         .unwrap();
-    let sent = h.fake.with(|s| s.event_bodies.last().cloned()).unwrap();
-    assert_eq!(sent["isOnlineMeeting"], serde_json::json!(true), "{sent}");
-    assert!(
-        h.fake
-            .with(|s| s.events[&made.id].1.online_meeting.is_some())
-    );
-    assert!(edited.conference.is_some());
+    assert!(edited.teams_refused && edited.conference.is_none());
+    assert_eq!(edited.title, "Design review, part two");
 }
 
 #[tokio::test]
@@ -807,6 +993,39 @@ async fn an_event_gone_from_graph_is_listed_as_removed_on_the_next_read() {
 }
 
 #[tokio::test]
+async fn declining_one_occurrence_is_not_taken_for_a_deletion() {
+    let h = outlook().await;
+    h.fake.put_event("cal-1", weekly_standup());
+    h.fake.put_event(
+        "cal-1",
+        occurrence("o2", "2026-10-26T09:00:00.0000000", "Standup", "occurrence"),
+    );
+    let series = read_all(&h)
+        .await
+        .events
+        .into_iter()
+        .find(|e| e.id == "m1")
+        .unwrap();
+    let id = occurrence_id(&series, millis("2026-10-26T09:00:00Z"));
+    let answer = h
+        .sync
+        .services()
+        .calendar
+        .clone()
+        .unwrap()
+        .answer_event("cal-1", &id, "me@outlook.com", Answer::No, None)
+        .await;
+    assert!(
+        h.fake.with(|s| s.responses.iter().any(|r| r.event == "o2")),
+        "Graph took the decline"
+    );
+    assert!(
+        answer.is_ok(),
+        "a decline Graph took is not an error: {answer:?}"
+    );
+}
+
+#[tokio::test]
 async fn answering_an_event_on_the_calendar_answers_the_event() {
     let h = outlook().await;
     h.fake.put_event(
@@ -831,6 +1050,62 @@ async fn answering_an_event_on_the_calendar_answers_the_event() {
     );
 }
 
+/// One meeting as three copies: the account's own invitation, a meeting
+/// the account organizes, and the organizer's copy of someone else's
+/// meeting read through a calendar they share with the account. Graph
+/// refuses an answer to the last ("you're the meeting organizer"), so
+/// only it leaves the account out of its guests and offers no answer.
+#[tokio::test]
+async fn the_organizers_shared_copy_of_a_meeting_offers_the_account_no_answer() {
+    let h = outlook().await;
+    let person = |address: &str| EmailAddress {
+        name: None,
+        address: Some(address.into()),
+    };
+    let meeting = |id: &str, organizer: &str, is_organizer: bool| GraphEvent {
+        id: id.into(),
+        ical_uid: Some(format!("{id}@outlook")),
+        subject: Some("Sea day".into()),
+        start: Some(at("2026-10-05T09:00:00.0000000")),
+        end: Some(at("2026-10-05T10:00:00.0000000")),
+        is_organizer,
+        organizer: Some(mailrs_graph::Recipient {
+            email_address: person(organizer),
+        }),
+        attendees: vec![Attendee {
+            email_address: person("me@outlook.com"),
+            status: None,
+            kind: Some("required".into()),
+        }],
+        ..GraphEvent::default()
+    };
+    h.fake
+        .put_event("cal-1", meeting("invited", "anja@outlook.com", false));
+    h.fake
+        .put_event("cal-1", meeting("mine", "me@outlook.com", true));
+    h.fake
+        .put_event("cal-1", meeting("shared", "anja@outlook.com", true));
+    let page = read_all(&h).await;
+    let me_of = |id: &str| {
+        page.events
+            .iter()
+            .find(|e| e.id == id)
+            .unwrap()
+            .guests
+            .iter()
+            .any(|g| g.me)
+    };
+    assert!(me_of("invited"), "the account answers its own invitation");
+    assert!(
+        me_of("mine"),
+        "the account is still a guest of its own meeting"
+    );
+    assert!(
+        !me_of("shared"),
+        "the organizer's shared copy takes no answer from the account"
+    );
+}
+
 #[tokio::test]
 async fn an_organization_that_blocks_the_calendar_turns_it_off() {
     let h = outlook().await;
@@ -850,6 +1125,26 @@ async fn an_organization_that_blocks_the_calendar_turns_it_off() {
         .await;
     assert!(matches!(answer, Err(BackendError::Unsupported)));
     assert!(!h.sync.services().offers().calendar);
+}
+
+/// A colleague takes back a shared calendar: Graph's 403 for that calendar
+/// is its own, and leaves the account's calendar service on.
+#[tokio::test]
+async fn one_calendar_that_says_no_leaves_the_calendar_service_on() {
+    let h = outlook().await;
+    h.fake.refuse(
+        Area::Calendar,
+        GraphError::AccessDenied {
+            code: "ErrorAccessDenied".into(),
+        },
+    );
+    let calendar = h.sync.services().calendar.clone().unwrap();
+    let answer = calendar.event_changes("cal-1", None, None, 0).await;
+    assert!(
+        matches!(answer, Err(BackendError::Forbidden(_))),
+        "{answer:?}"
+    );
+    assert!(h.sync.services().offers().calendar);
 }
 
 #[tokio::test]
@@ -878,7 +1173,7 @@ async fn the_window_moves_on_once_a_month_has_passed() {
     let h = outlook().await;
     let calendar = h.sync.services().calendar.clone().unwrap();
     let old_end = crate::now_millis() + 700 * 86_400_000 - 40 * 86_400_000;
-    let token = serde_json::json!({ "end": old_end, "link": "fake:delta:cal-1:0", "series": [], "shape": 1 }).to_string();
+    let token = serde_json::json!({ "end": old_end, "link": "fake:delta:cal-1:0", "series": [], "shape": 4 }).to_string();
     let answer = calendar.event_changes("cal-1", Some(&token), None, 0).await;
     assert!(matches!(answer, Err(BackendError::StateLost)));
 }
@@ -1085,6 +1380,24 @@ async fn importing_a_known_uid_updates_it_and_a_new_one_invites_nobody() {
     };
     let made = calendar.import_event(&fresh).await.unwrap();
     assert!(h.fake.with(|s| s.events[&made.id].1.attendees.is_empty()));
+}
+
+#[tokio::test]
+async fn a_file_opened_twice_finds_the_event_the_first_time_made() {
+    let h = outlook().await;
+    let calendar = h.sync.services().calendar.clone().unwrap();
+    let file = Event {
+        calendar: "cal-1".into(),
+        id: "pm1".into(),
+        uid: "file@x".into(),
+        title: "Offsite".into(),
+        ..Event::default()
+    };
+    let first = calendar.import_event(&file).await.unwrap();
+    assert_eq!(first.uid, "file@x", "Graph's own UID is not the file's");
+    let again = calendar.import_event(&file).await.unwrap();
+    assert_eq!(again.id, first.id);
+    assert_eq!(h.fake.with(|s| s.events.len()), 1);
 }
 
 #[tokio::test]
@@ -1368,8 +1681,48 @@ async fn editing_the_title_of_a_tentative_all_day_event_keeps_its_availability()
         )
         .await
         .unwrap();
-    let sent = h.fake.with(|s| s.event_bodies.last().cloned()).unwrap();
-    assert_eq!(sent["showAs"], "tentative");
+    let kept = h.fake.with(|s| s.events["e-tentative"].1.show_as.clone());
+    assert_eq!(kept.as_deref(), Some("tentative"));
+}
+
+/// Show As stays out of an edit that leaves it alone, so an edit that
+/// changes tentative time and nothing else has to be seen as a change.
+#[tokio::test]
+async fn a_change_between_busy_and_tentative_reaches_outlook() {
+    let h = outlook().await;
+    let calendar = h.sync.services().calendar.clone().unwrap();
+    let busy = calendar
+        .put_event(
+            &Event {
+                teams_request: false,
+                meet_request: None,
+                ..asking_for_a_call()
+            },
+            None,
+            true,
+            Notify::Guests,
+        )
+        .await
+        .unwrap();
+    for (status, show_as) in [
+        (Status::Tentative, "tentative"),
+        (Status::Confirmed, "busy"),
+    ] {
+        calendar
+            .put_event(
+                &Event {
+                    status,
+                    ..busy.clone()
+                },
+                None,
+                false,
+                Notify::Guests,
+            )
+            .await
+            .unwrap();
+        let kept = h.fake.with(|s| s.events[&busy.id].1.show_as.clone());
+        assert_eq!(kept.as_deref(), Some(show_as));
+    }
 }
 
 #[tokio::test]
@@ -1409,7 +1762,7 @@ async fn an_out_of_office_made_here_goes_to_graph_as_oof_and_comes_back_as_one()
 }
 
 #[tokio::test]
-async fn an_edit_that_keeps_the_repeat_sends_it_again() {
+async fn an_edit_that_leaves_the_repeat_and_the_times_sends_neither() {
     let h = outlook().await;
     let made = weekly_made_here(&h).await;
     let calendar = h.sync.services().calendar.clone().unwrap();
@@ -1426,8 +1779,279 @@ async fn an_edit_that_keeps_the_repeat_sends_it_again() {
         .await
         .unwrap();
     let sent = h.fake.with(|s| s.event_bodies.last().cloned()).unwrap();
-    assert!(sent["recurrence"].is_object(), "{sent}");
+    for key in ["recurrence", "start", "end", "isAllDay"] {
+        assert!(sent.get(key).is_none(), "{key} in {sent}");
+    }
+    assert_eq!(sent["subject"], "Weekly, renamed");
     assert!(h.fake.with(|s| s.events[&made.id].1.recurrence.is_some()));
+}
+
+#[tokio::test]
+async fn an_edit_that_changes_the_repeat_sends_it() {
+    let h = outlook().await;
+    let made = weekly_made_here(&h).await;
+    let calendar = h.sync.services().calendar.clone().unwrap();
+    calendar
+        .put_event(
+            &Event {
+                rules: vec!["RRULE:FREQ=WEEKLY;BYDAY=TU".into()],
+                ..made.clone()
+            },
+            None,
+            false,
+            Notify::Guests,
+        )
+        .await
+        .unwrap();
+    let sent = h.fake.with(|s| s.event_bodies.last().cloned()).unwrap();
+    assert!(sent["recurrence"].is_object(), "{sent}");
+}
+
+/// Outlook keeps more than the copy: tentative, a confidential mark and a
+/// place with an address. A new title must not flatten them.
+#[tokio::test]
+async fn a_new_title_leaves_show_as_privacy_and_place_alone() {
+    let h = outlook().await;
+    h.fake.put_event(
+        "cal-1",
+        GraphEvent {
+            id: "t1".into(),
+            subject: Some("Talk".into()),
+            start: Some(at("2026-10-06T10:00:00.0000000")),
+            end: Some(at("2026-10-06T11:00:00.0000000")),
+            show_as: Some("tentative".into()),
+            sensitivity: Some("confidential".into()),
+            location: Some(mailrs_graph::Location {
+                display_name: "Room 1".into(),
+            }),
+            ..GraphEvent::default()
+        },
+    );
+    let page = read_all(&h).await;
+    let held = page.events.iter().find(|e| e.id == "t1").unwrap().clone();
+    let calendar = h.sync.services().calendar.clone().unwrap();
+    calendar
+        .put_event(
+            &Event {
+                title: "Talk, renamed".into(),
+                ..held
+            },
+            None,
+            false,
+            Notify::Guests,
+        )
+        .await
+        .unwrap();
+    let sent = h.fake.with(|s| s.event_bodies.last().cloned()).unwrap();
+    for key in ["showAs", "sensitivity", "location"] {
+        assert!(sent.get(key).is_none(), "{key} in {sent}");
+    }
+    let kept = h.fake.with(|s| s.events["t1"].1.clone());
+    assert_eq!(
+        (kept.show_as.as_deref(), kept.sensitivity.as_deref()),
+        (Some("tentative"), Some("confidential"))
+    );
+}
+
+/// "This event only" on an occurrence nobody changed before: Graph answers
+/// with an id of its own, and the copy must keep one row for the day.
+#[tokio::test]
+async fn an_occurrence_changed_here_is_one_row_under_graphs_id() {
+    use crate::calendar_copy::event_change::{Choice, Edit, EventChange, Undo};
+    use mailrs_domain::calendar::series::RepeatScope;
+    let h = outlook().await;
+    h.fake.put_event("cal-1", weekly_standup());
+    h.fake.put_event(
+        "cal-1",
+        occurrence("o2", "2026-10-26T09:00:00.0000000", "Standup", "occurrence"),
+    );
+    let copy = copy_of(&h);
+    copy.refresh(h.account_id, millis("2026-10-20T00:00:00Z"))
+        .await
+        .unwrap();
+    let (account, from) = (h.account_id, millis("2026-10-26T00:00:00Z"));
+    let opened =
+        h.db.read(move |c| {
+            store::occurrences(
+                c,
+                &[account],
+                from,
+                from + 86_400_000,
+                store::CalendarScope::Shown,
+            )
+        })
+        .await
+        .unwrap()
+        .remove(0);
+    let edited = Event {
+        title: "Standup, long one".into(),
+        ..Event::clone(&opened.event)
+    };
+    let change = EventChange::Edit {
+        occurrence: opened,
+        edited,
+        how: Edit {
+            seen: true,
+            ..Edit::default()
+        },
+    };
+    let choice = Choice {
+        scope: Some(RepeatScope::This),
+        notify: Notify::Guests,
+    };
+    copy.change(h.account_id, change, choice, Undo::Skip)
+        .await
+        .unwrap();
+    copy.send(h.account_id).await.unwrap();
+    assert_eq!(shown_on(&h, "2026-10-26").await, ["09:00"]);
+    let waiting: i64 =
+        h.db.read(move |c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM events WHERE account_id = ?1 AND pending = 1",
+                [account],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(waiting, 0, "no row waits for a send that went out");
+}
+
+/// A range read of a series that still runs gives the series, not each of
+/// its occurrences as an event of their own.
+#[tokio::test]
+async fn an_older_range_gives_the_series_whole_and_no_plain_occurrences() {
+    let h = outlook().await;
+    h.fake.put_event("cal-1", weekly_standup());
+    h.fake.put_event(
+        "cal-1",
+        occurrence("o1", "2026-10-05T09:00:00.0000000", "Standup", "occurrence"),
+    );
+    h.fake.put_event(
+        "cal-1",
+        occurrence(
+            "o3",
+            "2026-10-19T09:00:00.0000000",
+            "Standup, long",
+            "exception",
+        ),
+    );
+    let calendar = h.sync.services().calendar.clone().unwrap();
+    let page = calendar
+        .event_range(
+            "cal-1",
+            millis("2026-10-01T00:00:00Z"),
+            millis("2026-11-01T00:00:00Z"),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut ids: Vec<&str> = page.events.iter().map(|e| e.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["m1", "o3"], "{ids:?}");
+    let master = page.events.iter().find(|e| e.id == "m1").unwrap();
+    assert!(master.rules.iter().any(|r| r.starts_with("RRULE:")));
+    let changed = page.events.iter().find(|e| e.id == "o3").unwrap();
+    assert_eq!(changed.original_start, Some(millis("2026-10-19T09:00:00Z")));
+}
+
+/// A create whose answer was lost: Graph refuses the second one with
+/// `ErrorDuplicateTransactionId`. The retry finds the event by its UID and
+/// sends the body, with the edit made meanwhile, as a change of it.
+#[tokio::test]
+async fn a_create_retried_after_a_lost_answer_updates_the_event_it_made() {
+    let h = outlook().await;
+    let calendar = h.sync.services().calendar.clone().unwrap();
+    let first = Event {
+        calendar: "cal-1".into(),
+        id: "pmlost".into(),
+        uid: "lost@penguin".into(),
+        title: "Lunch".into(),
+        start: millis("2026-10-06T12:00:00Z"),
+        end: millis("2026-10-06T13:00:00Z"),
+        zone: "UTC".into(),
+        busy: true,
+        ..Event::default()
+    };
+    calendar
+        .put_event(&first, None, true, Notify::Guests)
+        .await
+        .unwrap();
+    let retry = Event {
+        title: "Lunch, later".into(),
+        ..first
+    };
+    let made = calendar
+        .put_event(&retry, None, true, Notify::Guests)
+        .await
+        .unwrap();
+    assert_eq!(h.fake.with(|s| s.events.len()), 1);
+    assert_eq!(
+        h.fake
+            .with(|s| s.events[&made.id].1.subject.clone())
+            .as_deref(),
+        Some("Lunch, later")
+    );
+}
+
+/// The same with a Teams meeting asked for: the duplicate is no refusal of
+/// the meeting, under either status Graph gives it.
+#[tokio::test]
+async fn a_teams_create_retried_after_a_lost_answer_keeps_its_meeting() {
+    for conflicts in [false, true] {
+        let h = outlook().await;
+        h.fake.with(|s| s.duplicate_conflicts = conflicts);
+        let calendar = h.sync.services().calendar.clone().unwrap();
+        let event = Event {
+            calendar: "cal-1".into(),
+            id: "pmlost".into(),
+            uid: "lost@penguin".into(),
+            title: "Planning".into(),
+            start: millis("2026-10-06T12:00:00Z"),
+            end: millis("2026-10-06T13:00:00Z"),
+            zone: "UTC".into(),
+            busy: true,
+            teams_request: true,
+            guests: vec![mailrs_domain::calendar::Guest {
+                email: "ana@example.com".into(),
+                ..Default::default()
+            }],
+            ..Event::default()
+        };
+        let mut last = None;
+        for _ in 0..2 {
+            last = Some(
+                calendar
+                    .put_event(&event, None, true, Notify::Guests)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let made = last.unwrap();
+        assert!(!made.teams_refused, "409: {conflicts}");
+        assert!(made.conference.is_some(), "409: {conflicts}");
+        assert_eq!(h.fake.with(|s| s.events.len()), 1);
+    }
+}
+
+/// Graph takes a calendar view of five years at most: the first read of a
+/// copy that went back six years asks for nothing longer, and the older
+/// months come in views of their own.
+#[tokio::test]
+async fn a_whole_read_from_six_years_back_asks_no_view_longer_than_graph_takes() {
+    let h = outlook().await;
+    let calendar = h.sync.services().calendar.clone().unwrap();
+    let now = crate::now_millis();
+    calendar
+        .event_changes("cal-1", None, None, now - 6 * 365 * 86_400_000)
+        .await
+        .unwrap();
+    let asks = h.fake.with(|s| s.view_asks.clone());
+    assert!(asks.len() >= 2, "{asks:?}");
+    for (start, end) in asks {
+        let days = (millis(&end) - millis(&start)) / 86_400_000;
+        assert!(days <= 1825, "{start} to {end} is {days} days");
+    }
 }
 
 /// The owner's live run on 2026-10-05: Monday's occurrence moved to 08:30
@@ -1496,6 +2120,34 @@ async fn a_token_of_the_old_shape_reads_the_calendar_whole() {
     let end = crate::now_millis() + 730 * 86_400_000;
     let token =
         serde_json::json!({ "end": end, "link": "fake:delta:cal-1:0", "series": [] }).to_string();
+    let answer = calendar.event_changes("cal-1", Some(&token), None, 0).await;
+    assert!(matches!(answer, Err(BackendError::StateLost)), "{answer:?}");
+}
+
+/// A token of shape 1 predates the organizer's shared copy rule, so the
+/// calendar is read whole once to drop the answers it offered.
+#[tokio::test]
+async fn a_token_of_shape_one_reads_the_calendar_whole() {
+    let h = outlook().await;
+    let calendar = h.sync.services().calendar.clone().unwrap();
+    let end = crate::now_millis() + 730 * 86_400_000;
+    let token =
+        serde_json::json!({ "end": end, "link": "fake:delta:cal-1:0", "series": [], "shape": 1 })
+            .to_string();
+    let answer = calendar.event_changes("cal-1", Some(&token), None, 0).await;
+    assert!(matches!(answer, Err(BackendError::StateLost)), "{answer:?}");
+}
+
+/// Mailbox and Penguin Mail each numbered a shape 3, and neither holds what
+/// the other's added, so a token of either reads the calendar whole once.
+#[tokio::test]
+async fn a_token_of_shape_three_reads_the_calendar_whole() {
+    let h = outlook().await;
+    let calendar = h.sync.services().calendar.clone().unwrap();
+    let end = crate::now_millis() + 730 * 86_400_000;
+    let token =
+        serde_json::json!({ "end": end, "link": "fake:delta:cal-1:0", "series": [], "shape": 3 })
+            .to_string();
     let answer = calendar.event_changes("cal-1", Some(&token), None, 0).await;
     assert!(matches!(answer, Err(BackendError::StateLost)), "{answer:?}");
 }
@@ -2075,12 +2727,11 @@ async fn a_shape_one_token_re_reads_outlook_category_colours() {
     copy.refresh(h.account_id, crate::now_millis())
         .await
         .unwrap();
-    let healed = h
-        .db
-        .read(move |c| store::event(c, account, "cal-1", "e-health"))
-        .await
-        .unwrap()
-        .unwrap();
+    let healed =
+        h.db.read(move |c| store::event(c, account, "cal-1", "e-health"))
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(healed.color.as_deref(), Some("#47d041"));
 }
 
@@ -2112,12 +2763,11 @@ async fn category_lookup_failure_does_not_break_calendar_sync() {
         .await
         .unwrap();
     let account = h.account_id;
-    let stored = h
-        .db
-        .read(move |c| store::event(c, account, "cal-1", "e-ok"))
-        .await
-        .unwrap()
-        .unwrap();
+    let stored =
+        h.db.read(move |c| store::event(c, account, "cal-1", "e-ok"))
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(stored.title, "Check-in");
     assert_eq!(stored.color, None);
 }
@@ -2243,8 +2893,7 @@ async fn outlook_category_write_back_sets_clears_and_preserves_multi_categories(
 
     // 2. Editing title without changing colour preserves existing multi-category list.
     h.fake.with(|s| {
-        s.events.get_mut(&created.id).unwrap().1.categories =
-            vec!["Work".into(), "Extra".into()];
+        s.events.get_mut(&created.id).unwrap().1.categories = vec!["Work".into(), "Extra".into()];
     });
     calendar
         .put_event(
@@ -2421,11 +3070,17 @@ async fn schedules_read_each_guests_taken_time() {
         );
     });
     let calendar = h.sync.services().calendar.clone().unwrap();
-    let from = Utc.with_ymd_and_hms(2026, 12, 15, 7, 0, 0).unwrap().timestamp_millis();
+    let from = Utc
+        .with_ymd_and_hms(2026, 12, 15, 7, 0, 0)
+        .unwrap()
+        .timestamp_millis();
     let to = from + 24 * 3_600_000;
     let found = calendar
         .schedules(
-            &["Priya@fernwood.example".into(), "someone@elsewhere.example".into()],
+            &[
+                "Priya@fernwood.example".into(),
+                "someone@elsewhere.example".into(),
+            ],
             from,
             to,
         )
@@ -2444,17 +3099,64 @@ async fn schedules_read_each_guests_taken_time() {
     );
     assert_eq!(
         busy[0].start,
-        Utc.with_ymd_and_hms(2026, 12, 15, 21, 30, 0).unwrap().timestamp_millis()
+        Utc.with_ymd_and_hms(2026, 12, 15, 21, 30, 0)
+            .unwrap()
+            .timestamp_millis()
     );
     let working = found[0].working.as_ref().expect("Priya's working week");
-    assert_eq!(working.zone, "America/Los_Angeles", "the Windows name, read as IANA");
+    assert_eq!(
+        working.zone, "America/Los_Angeles",
+        "the Windows name, read as IANA"
+    );
     assert_eq!(
         (working.hours.start_minutes, working.hours.end_minutes),
         (8 * 60 + 30, 17 * 60)
     );
-    assert_eq!(working.hours.days, [true, false, true, false, true, false, false]);
+    assert_eq!(
+        working.hours.days,
+        [true, false, true, false, true, false, false]
+    );
     assert_eq!(found[1].busy, None, "an outside address says nothing");
     assert_eq!(found[1].working, None);
     let asked = h.fake.with(|s| s.schedule_calls.clone());
     assert_eq!(asked.len(), 1, "one call for both");
+}
+
+/// A one-off call made in Berlin, as Graph answers it under
+/// `Prefer: outlook.timezone="UTC"`: 17:30 UTC in October, with the zone it
+/// was made in kept in `originalStartTimeZone`.
+fn berlin_call(zone: &str) -> GraphEvent {
+    GraphEvent {
+        id: "s1".into(),
+        ical_uid: Some("call@contoso".into()),
+        subject: Some("Call".into()),
+        start: Some(at("2026-10-05T17:30:00.0000000")),
+        end: Some(at("2026-10-05T18:30:00.0000000")),
+        kind: Some("singleInstance".into()),
+        original_start_time_zone: Some(zone.into()),
+        ..GraphEvent::default()
+    }
+}
+
+#[tokio::test]
+async fn a_one_off_event_keeps_the_zone_it_was_made_in_and_its_instants() {
+    let h = outlook().await;
+    h.fake
+        .put_event("cal-1", berlin_call("W. Europe Standard Time"));
+    let page = read_all(&h).await;
+    let call = page.events.iter().find(|e| e.id == "s1").unwrap();
+    assert_eq!(call.zone, "Europe/Berlin");
+    assert_eq!(call.start, millis("2026-10-05T17:30:00Z"));
+    assert_eq!(call.end, millis("2026-10-05T18:30:00Z"));
+}
+
+#[tokio::test]
+async fn a_one_off_event_in_a_zone_the_table_lacks_reads_in_the_computers_zone() {
+    let h = outlook().await;
+    h.fake
+        .put_event("cal-1", berlin_call("tzone://Microsoft/Custom"));
+    let page = read_all(&h).await;
+    let call = page.events.iter().find(|e| e.id == "s1").unwrap();
+    assert_eq!(call.zone, computers_zone());
+    assert_eq!(call.start, millis("2026-10-05T17:30:00Z"));
 }

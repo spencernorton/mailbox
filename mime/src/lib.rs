@@ -7,8 +7,10 @@ pub mod charset;
 pub mod delivery;
 pub mod head;
 pub mod html;
+pub mod markup;
 pub mod notes;
 mod parts;
+pub mod pkpass;
 pub mod provenance;
 mod read;
 mod receipt;
@@ -16,10 +18,12 @@ pub mod snippet;
 mod summary;
 
 pub use parts::{
-    MAX_DEPTH, Part, Parts, body, content_id, is_calendar, is_hidden, numbered,
+    MAX_DEPTH, Part, Parts, body, content_id, is_calendar, is_hidden, is_readable, numbered,
 };
 pub use read::{
     Span, Spans, Transfer, decode_span, files, opened, outline, outline_from, part, parts, read,
     undo_transfer_encoding,
 };
-pub use summary::{Summary, first_recipient, headers, preview, preview_up_to, summary};
+pub use summary::{
+    Summary, first_recipient, headers, preview, preview_text, preview_up_to, summary,
+};

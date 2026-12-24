@@ -16,6 +16,10 @@ pub enum ImapError {
     /// validate for that name, or a server without TLS 1.2.
     #[error("TLS with {host} failed: {detail}")]
     Tls { host: String, detail: String },
+    /// The server showed a certificate the system does not trust, or a
+    /// pinned server showed another one. The person may accept it.
+    #[error("{0}")]
+    Certificate(std::sync::Arc<mailrs_tls::CertIssue>),
     /// The server holds as many connections for this account as it allows.
     #[error("the server allows no more connections: {text}")]
     TooManyConnections { text: String },
@@ -40,6 +44,10 @@ pub enum ImapError {
     /// large, a name already taken.
     #[error("the server refused: {0}")]
     Refused(String),
+    /// The whole message went to the SMTP server and the connection ended
+    /// before its answer, so the message may have gone out.
+    #[error("the connection ended before the server confirmed the message: {0}")]
+    Unconfirmed(String),
     /// A value the client will not put in a command, so nothing went to
     /// the server: a mailbox name that is not modified UTF-7, a flag that
     /// is not an IMAP atom, a section or search text IMAP cannot carry.
@@ -67,6 +75,7 @@ impl ImapError {
                 host,
                 detail: hide(detail),
             },
+            ImapError::Certificate(issue) => ImapError::Certificate(issue),
             ImapError::TooManyConnections { text } => {
                 ImapError::TooManyConnections { text: hide(text) }
             }
@@ -76,6 +85,7 @@ impl ImapError {
             ImapError::Unsupported(what) => ImapError::Unsupported(what),
             ImapError::BandwidthLimit { text } => ImapError::BandwidthLimit { text: hide(text) },
             ImapError::Refused(text) => ImapError::Refused(hide(text)),
+            ImapError::Unconfirmed(text) => ImapError::Unconfirmed(hide(text)),
             ImapError::Invalid(text) => ImapError::Invalid(hide(text)),
         }
     }
@@ -85,7 +95,10 @@ impl ImapError {
     pub(crate) fn drops_connection(&self) -> bool {
         matches!(
             self,
-            ImapError::Network(_) | ImapError::Protocol(_) | ImapError::Tls { .. }
+            ImapError::Network(_)
+                | ImapError::Protocol(_)
+                | ImapError::Tls { .. }
+                | ImapError::Certificate(_)
         )
     }
 }

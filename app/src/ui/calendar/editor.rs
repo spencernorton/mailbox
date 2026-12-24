@@ -1,9 +1,10 @@
 //! The event editor: a window of its own beside the main one, with the
-//! event's fields in two columns, what it is, when and with whom on the
-//! left, and its calendar, everyone's free/busy, reminders and options on
-//! the right, one column when the window is narrow, and a page for a
-//! custom repeat. It shows a `Draft` and changes it through the draft's
-//! setters; the rules live there.
+//! event's fields in two columns, what it is, when, its Time zone beside
+//! the times it reads, and with whom on the left, and its calendar,
+//! everyone's free/busy, reminders and options on the right, one column
+//! when the window is narrow, and a page for a custom repeat. It shows a
+//! `Draft` and changes it through the draft's setters; the rules live
+//! there.
 //!
 //! Every handler below closes over `Rc::downgrade(&editor)`, never
 //! `Rc::clone`. The window's own widget tree holds the handlers, and a
@@ -16,36 +17,36 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use adw::prelude::*;
-use chrono::{Datelike, NaiveDate, NaiveTime, Timelike, Weekday};
+use chrono::{Datelike, NaiveDate, NaiveTime, Offset, Weekday};
 use chrono_tz::{TZ_VARIANTS, Tz};
 use gtk::glib;
-use mailrs_domain::calendar::repeat::{Custom, Ends, Frequency, Repeat};
 use mailrs_domain::calendar::hours::WorkingHours;
+use mailrs_domain::calendar::repeat::{Custom, Ends, Frequency, Repeat};
 use mailrs_domain::calendar::{
     self, Attachment, BusySpan, Calendar, Declines, Reminder, ReminderMethod,
 };
 use mailrs_domain::translate::{fill, gettext, ngettext};
 use mailrs_domain::{AccountId, EpochMillis, Provider};
-use mailrs_sync::{Offers, OwnCalls};
+use mailrs_sync::Offers;
 
 use super::attachments::{self, Uploaded};
 use super::colour_pick::ColourPick;
-use super::draft::{self, Availability, Draft, Meeting, Part, TypeChoice};
+use super::draft::{self, Availability, Draft, Meeting, OwnCalls, Part, TypeChoice};
 use super::free_busy::{Answers, Schedules, days_covered};
-use super::layout;
 use super::planner;
 use super::schedule::{Named, Person, ScheduleView};
 use super::tint;
-use super::words::{self, REMINDER_CHOICES};
-use crate::plugins::external::MeetingPayload;
-use crate::plugins::{MeetingLink, PluginMeetingProvider};
 use crate::ui;
 use crate::ui::autocomplete::{self, Contacts};
+use mailrs_client::calendar_layout as layout;
+use mailrs_client::calendar_words::{self as words, REMINDER_CHOICES};
+use mailrs_client::plugins::external::MeetingPayload;
+use mailrs_client::plugins::{MeetingLink, PluginMeetingProvider};
 
 /// Which field gets initial keyboard focus when the editor window opens.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -85,7 +86,9 @@ pub struct Choices {
     pub providers: HashMap<AccountId, Provider>,
     /// Outlook master categories `(display_name, #rrggbb)` per account.
     pub categories: HashMap<AccountId, Vec<(String, String)>>,
-    /// What the Meeting row offers besides the account's own calls.
+    /// The accounts whose new invitations get a Teams meeting by default.
+    pub teams_defaults: HashSet<AccountId>,
+    /// What the Meeting row offers besides the calendar's own calls.
     pub meetings: Rc<Meetings>,
     /// Asks an account's server when people are free, for the Scheduling
     /// group. `None` leaves the group out.
@@ -150,6 +153,9 @@ struct Editor {
     window: adw::Window,
     nav: adw::NavigationView,
     draft: RefCell<Draft>,
+    /// The draft as the window first showed it, to tell what the person
+    /// changed since.
+    shown: RefCell<Option<Draft>>,
     save: gtk::Button,
     view_zone: Tz,
     /// The end row's own date button and its popover calendar, set again
@@ -162,6 +168,9 @@ struct Editor {
     start_time: RefCell<Option<gtk::DropDown>>,
     /// The Time zone row, shown only for a timed event.
     zone_row: RefCell<Option<adw::ComboRow>>,
+    /// The zone names beside the start and end times, shown while the
+    /// event's zone differs from the system's.
+    zone_tags: RefCell<Option<(gtk::Label, gtk::Label)>>,
     /// Set while a handler is writing a widget from the draft rather than
     /// the other way round, so that write does not read back as a change.
     quiet: Cell<bool>,
@@ -235,6 +244,8 @@ struct Editor {
     meeting_row: RefCell<Option<(adw::ComboRow, adw::Spinner)>>,
     /// The choices the Meeting row lists now, in its order.
     meeting_list: RefCell<Vec<MeetingChoice>>,
+    /// The accounts whose new invitations get a Teams meeting by default.
+    teams_defaults: HashSet<AccountId>,
     meetings: Rc<Meetings>,
     /// The meeting command running now and its id; aborting kills the
     /// command.
@@ -324,9 +335,39 @@ fn editing(draft: &Draft) -> Option<Editing> {
 }
 
 thread_local! {
-    /// The windows open on an existing event, by what each edits.
-    static OPEN: RefCell<Vec<(Editing, glib::WeakRef<adw::Window>)>> =
+    /// The editors open now, oldest first, by what each edits: `None` for a
+    /// new event. A window drops its editor as it closes. The app asks
+    /// about these in its tray copy too, which never starts GTK, so nothing
+    /// here touches a widget while none is open.
+    static OPEN: RefCell<Vec<(Option<Editing>, Weak<Editor>)>> =
         const { RefCell::new(Vec::new()) };
+}
+
+/// The open editors, oldest first.
+fn open_editors() -> Vec<Rc<Editor>> {
+    OPEN.with_borrow(|open| open.iter().filter_map(|(_, e)| e.upgrade()).collect())
+}
+
+/// Whether an event window is open, on a new event or an existing one.
+pub(crate) fn any_open() -> bool {
+    !open_editors().is_empty()
+}
+
+/// The event windows holding something not saved yet, oldest first. A
+/// window that only shows an event as it was is left out.
+pub(crate) fn unsaved() -> Vec<adw::Window> {
+    open_editors()
+        .into_iter()
+        .filter(|editor| editor.unsaved())
+        .map(|editor| editor.window.clone())
+        .collect()
+}
+
+/// Closes every event window without a question.
+pub(crate) fn close_all() {
+    for editor in open_editors() {
+        editor.window.close();
+    }
 }
 
 /// Shows the editor in a window of its own, beside `parent`'s window
@@ -343,16 +384,14 @@ pub fn open(
     on_save: impl Fn(Draft) + 'static,
 ) {
     let edits = editing(&draft);
-    let already = edits.as_ref().and_then(|edits| {
-        OPEN.with_borrow_mut(|open| {
-            open.retain(|(_, window)| window.upgrade().is_some());
-            open.iter()
-                .find(|(e, _)| e == edits)
-                .and_then(|(_, window)| window.upgrade())
-        })
+    let already = OPEN.with_borrow_mut(|open| {
+        open.retain(|(_, editor)| editor.strong_count() > 0);
+        open.iter()
+            .find(|(e, _)| edits.is_some() && *e == edits)
+            .and_then(|(_, editor)| editor.upgrade())
     });
-    if let Some(window) = already {
-        window.present();
+    if let Some(editor) = already {
+        editor.window.present();
         return;
     }
     let is_new = draft.is_new();
@@ -379,9 +418,6 @@ pub fn open(
     // The app's own window classes, light or dark, and its application,
     // as a composer's window takes them.
     crate::ui::window::track_dark_class(&window);
-    if let Some(edits) = edits {
-        OPEN.with_borrow_mut(|open| open.push((edits, window.downgrade())));
-    }
     let view_zone = draft::local_zone();
     let addresses = choices
         .writable
@@ -393,6 +429,7 @@ pub fn open(
         window: window.clone(),
         nav: nav.clone(),
         draft: RefCell::new(draft),
+        shown: RefCell::new(None),
         save: save.clone(),
         view_zone,
         end_date: RefCell::new(None),
@@ -400,6 +437,7 @@ pub fn open(
         start_date: RefCell::new(None),
         start_time: RefCell::new(None),
         zone_row: RefCell::new(None),
+        zone_tags: RefCell::new(None),
         quiet: Cell::new(false),
         zone_touched: Cell::new(false),
         title_row: RefCell::new(None),
@@ -441,6 +479,7 @@ pub fn open(
         next_upload: Cell::new(0),
         meeting_row: RefCell::new(None),
         meeting_list: RefCell::new(Vec::new()),
+        teams_defaults: choices.teams_defaults.clone(),
         meetings: Rc::clone(&choices.meetings),
         making: RefCell::new(None),
         next_making: Cell::new(0),
@@ -451,6 +490,7 @@ pub fn open(
         horizon: RefCell::new(Answers::default()),
         own_hours: choices.working_hours,
     });
+    OPEN.with_borrow_mut(|open| open.push((edits, Rc::downgrade(&editor))));
 
     let header = adw::HeaderBar::builder()
         .show_start_title_buttons(false)
@@ -481,6 +521,9 @@ pub fn open(
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
     let (form, narrow) = editor.form(&choices, contacts);
+    // Laying the form out settles what a new event starts with.
+    let shown = editor.draft.borrow().clone();
+    editor.shown.replace(Some(shown));
     toolbar.set_content(Some(&form));
     window.add_breakpoint(narrow);
     // The window is named for the event once it has a title, so two of
@@ -587,6 +630,8 @@ pub fn open(
         this.hand_uploads_to_queue();
         let draft = this.draft.borrow().clone();
         this.window.close();
+        // The save has the draft now, so this window holds nothing unsaved.
+        drop(this);
         on_save(draft);
     });
     // The one strong reference. Dropping it here, rather than in any
@@ -646,6 +691,23 @@ pub fn open(
 }
 
 impl Editor {
+    /// Whether the window holds something not saved yet: a change since it
+    /// opened, a new event that came with anything in it, or a guest still
+    /// typed, a file still uploading or a meeting link still being made.
+    fn unsaved(&self) -> bool {
+        let draft = self.draft.borrow();
+        let typed = self
+            .guest_entry
+            .borrow()
+            .as_ref()
+            .is_some_and(|entry| !entry.text().trim().is_empty());
+        typed
+            || !self.uploads.borrow().is_empty()
+            || self.making.borrow().is_some()
+            || self.shown.borrow().as_ref() != Some(&*draft)
+            || (draft.is_new() && draft.carries_anything())
+    }
+
     fn refresh_save(&self) {
         self.save.set_sensitive(self.may_save());
     }
@@ -667,7 +729,11 @@ impl Editor {
     /// options in the right one. The breakpoint it answers stacks the
     /// columns in a narrow window, left over right. Each part a guest may
     /// not change shows read-only.
-    fn form(self: &Rc<Self>, choices: &Choices, contacts: Contacts) -> (gtk::Widget, adw::Breakpoint) {
+    fn form(
+        self: &Rc<Self>,
+        choices: &Choices,
+        contacts: Contacts,
+    ) -> (gtk::Widget, adw::Breakpoint) {
         let title_group = self.title_group();
         let when_group = self.when_group();
         let decline_group = self.decline_group();
@@ -681,7 +747,9 @@ impl Editor {
         let reminders_group = self.reminders_group_widget(choices);
         let notes_group = self.notes_group();
         let files_group = self.files_group_widget();
-        self.kind_hidden.borrow_mut().push(files_group.clone().upcast());
+        self.kind_hidden
+            .borrow_mut()
+            .push(files_group.clone().upcast());
         let options_group = self.options_group();
         let schedule_group = self.schedule_group();
         let best_group = self.best_group();
@@ -756,7 +824,11 @@ impl Editor {
             adw::BreakpointCondition::parse(&format!("max-width: {NARROW}sp"))
                 .expect("a valid breakpoint"),
         );
-        narrow.add_setter(&columns, "orientation", Some(&gtk::Orientation::Vertical.to_value()));
+        narrow.add_setter(
+            &columns,
+            "orientation",
+            Some(&gtk::Orientation::Vertical.to_value()),
+        );
         narrow.add_setter(&columns, "homogeneous", Some(&false.to_value()));
         narrow.add_setter(&columns, "spacing", Some(&24.to_value()));
         narrow.add_setter(&columns, "margin-start", Some(&12.to_value()));
@@ -974,7 +1046,7 @@ impl Editor {
                 text.set_sensitive(decline.meetings != Declines::Nothing);
             }
         }
-        self.refresh_meeting(strict_typed);
+        self.refresh_meeting();
         self.refresh_show_as();
     }
 
@@ -1037,15 +1109,10 @@ impl Editor {
             .active(self.draft.borrow().all_day)
             .build();
 
-        let (start, end) = {
+        let (start_day, start_time, end_day, end_time_value) = {
             let d = self.draft.borrow();
-            (d.start, d.end)
+            (d.start_day(), d.start_clock(), d.end_day(), d.end_clock())
         };
-        let start_zone = self.draft.borrow().date_zone();
-        let start_day = local_day(start, start_zone);
-        let start_time = local_time(start, start_zone);
-        let end_day = self.draft.borrow().end_date();
-        let end_time_value = local_time(end, start_zone);
 
         let start_date = date_button(start_day, &gettext("Start date"), {
             let weak = Rc::downgrade(self);
@@ -1125,9 +1192,14 @@ impl Editor {
         let starts = adw::ActionRow::builder().title(gettext("Starts")).build();
         starts.add_suffix(&start_date);
         starts.add_suffix(&start_time_drop);
+        let (start_tag, end_tag) = (zone_tag_label(), zone_tag_label());
+        starts.add_suffix(&start_tag);
         let ends = adw::ActionRow::builder().title(gettext("Ends")).build();
         ends.add_suffix(&end_date_button);
         ends.add_suffix(&end_time_drop);
+        ends.add_suffix(&end_tag);
+        *self.zone_tags.borrow_mut() = Some((start_tag, end_tag));
+        self.show_zone_tags();
 
         let weak = Rc::downgrade(self);
         let (t1, t2) = (start_time_drop.clone(), end_time_drop.clone());
@@ -1157,61 +1229,39 @@ impl Editor {
         group.add(&all_day);
         group.add(&starts);
         group.add(&ends);
+        // The zone sits with the times, not under More, so a calendar set
+        // to another zone shows which one the times are read in.
+        group.add(&self.zone_row());
         group
     }
 
     fn set_start_date(self: &Rc<Self>, day: NaiveDate) {
-        let zone = self.draft.borrow().date_zone();
-        let time = {
-            let d = self.draft.borrow();
-            local_time(d.start, zone)
-        };
-        let at = layout::instant_at(day, time_to_hours(time), &zone);
-        self.draft.borrow_mut().set_start(at);
+        self.draft.borrow_mut().pick_start_day(day);
         self.show_end();
         self.refresh_save();
         // A moved start date can change which monthly ordinal the
         // Repeats row means, or take "the last <day>" off the table.
-        self.refresh_repeat_row();
+        self.refresh_repeat_row(true);
         self.refresh_schedule();
     }
 
     fn set_start_time(self: &Rc<Self>, time: NaiveTime) {
-        let zone: Tz = self.draft.borrow().zone.parse().unwrap_or(self.view_zone);
-        let day = {
-            let d = self.draft.borrow();
-            local_day(d.start, zone)
-        };
-        let at = layout::instant_at(day, time_to_hours(time), &zone);
-        self.draft.borrow_mut().set_start(at);
+        self.draft.borrow_mut().pick_start_clock(time);
         self.show_end();
         self.refresh_schedule();
     }
 
+    // The end rows show what the draft holds, since an end before the
+    // start moves to the next day.
     fn set_end_date(self: &Rc<Self>, day: NaiveDate) {
-        {
-            let mut draft = self.draft.borrow_mut();
-            let zone = draft.date_zone();
-            let at = if draft.all_day {
-                let last = day.max(local_day(draft.start, zone));
-                layout::instant_at(last, 24.0, &zone)
-            } else {
-                layout::instant_at(day, time_to_hours(local_time(draft.end, zone)), &zone)
-            };
-            draft.set_end(at);
-        }
+        self.draft.borrow_mut().pick_end_day(day);
         self.show_end();
         self.refresh_schedule();
     }
 
     fn set_end_time(self: &Rc<Self>, time: NaiveTime) {
-        let zone: Tz = self.draft.borrow().zone.parse().unwrap_or(self.view_zone);
-        let day = {
-            let d = self.draft.borrow();
-            local_day(d.end, zone)
-        };
-        let at = layout::instant_at(day, time_to_hours(time), &zone);
-        self.draft.borrow_mut().set_end(at);
+        self.draft.borrow_mut().pick_end_clock(time);
+        self.show_end();
         self.refresh_schedule();
     }
 
@@ -1219,32 +1269,33 @@ impl Editor {
     /// handlers reading the change back in.
     fn show_start(&self) {
         self.quiet.set(true);
-        let zone = self.draft.borrow().date_zone();
-        let start = self.draft.borrow().start;
-        let day = local_day(start, zone);
+        let (day, time) = {
+            let draft = self.draft.borrow();
+            (draft.start_day(), draft.start_clock())
+        };
         if let Some((button, calendar)) = self.start_date.borrow().as_ref() {
             button.set_label(&format_date(day));
             crate::ui::set_calendar_date(calendar, &day_to_glib(day));
         }
         if let Some(drop) = self.start_time.borrow().as_ref() {
-            select_time(drop, local_time(start, zone));
+            select_time(drop, time);
         }
         self.quiet.set(false);
+        self.show_zone_tags();
     }
 
-    /// Shows the Time zone row for a timed event only, on the draft's
-    /// zone once the row has its list.
+    /// Shows the Time zone row for a timed event only, on the zone the
+    /// draft's times are read in.
     fn show_zone(&self) {
         let Some(row) = self.zone_row.borrow().clone() else {
             return;
         };
         let (all_day, zone) = {
             let draft = self.draft.borrow();
-            (draft.all_day, draft.zone.clone())
+            (draft.all_day, draft.shown_zone())
         };
         row.set_visible(!all_day);
-        if row.model().is_some()
-            && let Some(i) = TZ_VARIANTS.iter().position(|tz| tz.name() == zone)
+        if let Some(i) = TZ_VARIANTS.iter().position(|tz| *tz == zone)
             && row.selected() != i as u32
         {
             // The row's handler would mark the zone as the person's own
@@ -1259,9 +1310,10 @@ impl Editor {
     /// handlers reading the change back in.
     fn show_end(&self) {
         self.quiet.set(true);
-        let draft = self.draft.borrow();
-        let day = draft.end_date();
-        let time = local_time(draft.end, draft.date_zone());
+        let (day, time) = {
+            let draft = self.draft.borrow();
+            (draft.end_day(), draft.end_clock())
+        };
         if let Some((button, calendar)) = self.end_date.borrow().as_ref() {
             button.set_label(&format_date(day));
             crate::ui::set_calendar_date(calendar, &day_to_glib(day));
@@ -1270,6 +1322,25 @@ impl Editor {
             select_time(drop, time);
         }
         self.quiet.set(false);
+        self.show_zone_tags();
+    }
+
+    /// Names the zone beside each time when it is not the system's, so a
+    /// clock read in another zone is never mistaken for local time.
+    fn show_zone_tags(&self) {
+        let Some((start_tag, end_tag)) = self.zone_tags.borrow().clone() else {
+            return;
+        };
+        let (zone, start, end, all_day) = {
+            let d = self.draft.borrow();
+            (d.shown_zone(), d.start, d.end, d.all_day)
+        };
+        for (tag, at) in [(start_tag, start), (end_tag, end)] {
+            let text = zone_tag(zone, self.view_zone, at).filter(|_| !all_day);
+            tag.set_visible(text.is_some());
+            tag.set_label(text.as_deref().unwrap_or_default());
+            tag.set_tooltip_text(Some(zone.name()));
+        }
     }
 
     // ---- Repeats ----
@@ -1279,7 +1350,7 @@ impl Editor {
         let row = adw::ComboRow::builder().title(gettext("Repeats")).build();
         crate::ui::name_combo_row_items(&row);
         *self.repeat_row.borrow_mut() = Some(row.clone());
-        self.refresh_repeat_row();
+        self.refresh_repeat_row(false);
         let weak = Rc::downgrade(self);
         row.connect_selected_notify(move |row| {
             let Some(this) = weak.upgrade() else { return };
@@ -1307,15 +1378,8 @@ impl Editor {
     /// thing, or the closest thing still offered, after the start date
     /// moves. Called once when the row is built, and again from
     /// `set_start_date`.
-    fn refresh_repeat_row(self: &Rc<Self>) {
-        let day = {
-            let draft = self.draft.borrow();
-            let zone: Tz = draft.zone.parse().unwrap_or(self.view_zone);
-            local_day(draft.start, zone)
-        };
-        let presets = calendar::repeat::presets(day);
-        let carried = self.draft.borrow().repeat.carried(day);
-        self.draft.borrow_mut().repeat = carried.clone();
+    fn refresh_repeat_row(self: &Rc<Self>, carry: bool) {
+        let (presets, carried) = self.draft.borrow_mut().repeat_choices(carry);
         let names: Vec<String> = presets
             .iter()
             .map(words::repeat_words)
@@ -1345,11 +1409,7 @@ impl Editor {
     }
 
     fn open_custom_page(self: &Rc<Self>) {
-        let start_day = {
-            let draft = self.draft.borrow();
-            let zone: Tz = draft.zone.parse().unwrap_or(self.view_zone);
-            local_day(draft.start, zone)
-        };
+        let start_day = self.draft.borrow().start_day();
         let seed = match &self.draft.borrow().repeat {
             Repeat::Custom(custom) => custom.clone(),
             _ => Custom {
@@ -1372,11 +1432,7 @@ impl Editor {
         let page = adw::PreferencesPage::new();
         let main = adw::PreferencesGroup::new();
 
-        let start_day = {
-            let draft = self.draft.borrow();
-            let zone: Tz = draft.zone.parse().unwrap_or(self.view_zone);
-            local_day(draft.start, zone)
-        };
+        let start_day = self.draft.borrow().start_day();
         let state = self.custom_state.borrow().clone();
         let every = adw::SpinRow::with_range(1.0, 99.0, 1.0);
         every.set_title(&gettext("Every"));
@@ -1658,10 +1714,16 @@ impl Editor {
                     draft.provider = provider;
                     // An existing event keeps its own zone wherever it
                     // moves; only a new one takes its calendar's.
-                    if is_new && !this.zone_touched.get() && calendar.zone.parse::<Tz>().is_ok() {
-                        draft.zone = calendar.zone.clone();
+                    if is_new
+                        && !this.zone_touched.get()
+                        && let Ok(zone) = calendar.zone.parse::<Tz>()
+                    {
+                        draft.set_zone(zone);
                     }
                 }
+                this.show_zone();
+                this.show_start();
+                this.show_end();
                 *this.reminders_calendar.borrow_mut() = calendar.clone();
                 if this.draft.borrow().reminders.is_none() {
                     this.rebuild_reminders();
@@ -1698,6 +1760,7 @@ impl Editor {
         row.connect_changed(move |row| {
             let Some(this) = weak.upgrade() else { return };
             this.draft.borrow_mut().place = row.text().to_string();
+            this.refresh_meeting();
         });
         group.add(&row);
         group
@@ -1839,6 +1902,7 @@ impl Editor {
             rows.push(row);
         }
         *self.guest_rows.borrow_mut() = rows;
+        self.refresh_meeting();
         // Whether a file says the guests can open it follows the list.
         self.rebuild_files();
         self.refresh_schedule();
@@ -2003,6 +2067,7 @@ impl Editor {
             let Some(this) = weak.upgrade() else { return };
             let (start, end) = buffer.bounds();
             this.draft.borrow_mut().notes = buffer.text(&start, &end, false).to_string();
+            this.refresh_meeting();
         });
         group.add(&frame);
         group
@@ -2329,50 +2394,55 @@ impl Editor {
         }
     }
 
-    // ---- Options ----
-
-    /// The rarer choices, laid open: the time zone, show as, private, the
-    /// colour or category, and the meeting.
-    fn options_group(self: &Rc<Self>) -> adw::PreferencesGroup {
-        let group = adw::PreferencesGroup::builder()
-            .title(gettext("Options"))
-            .build();
-        let all_day = self.draft.borrow().all_day;
-
-        let zone_row = adw::ComboRow::builder()
+    /// The Time zone the event's times are read in: the calendar's own
+    /// until the person picks another, which then sticks through
+    /// calendar changes. Its list is built when the editor opens.
+    fn zone_row(self: &Rc<Self>) -> adw::ComboRow {
+        let row = adw::ComboRow::builder()
             .title(gettext("Time zone"))
             .enable_search(true)
             .build();
-        crate::ui::name_combo_row_items(&zone_row);
-        zone_row.set_visible(!all_day);
-        zone_row.set_sensitive(self.may(Part::Zone));
+        crate::ui::name_combo_row_items(&row);
+        row.set_visible(!self.draft.borrow().all_day);
+        row.set_sensitive(self.may(Part::Zone));
         let names: Vec<&str> = TZ_VARIANTS.iter().map(|tz| tz.name()).collect();
-        let expression = gtk::PropertyExpression::new(
+        row.set_model(Some(&gtk::StringList::new(&names)));
+        row.set_expression(Some(&gtk::PropertyExpression::new(
             gtk::StringObject::static_type(),
             None::<gtk::Expression>,
             "string",
-        );
-        zone_row.set_expression(Some(&expression));
-        zone_row.set_model(Some(&gtk::StringList::new(&names)));
-        let current = self.draft.borrow().zone.clone();
-        if let Some(i) = TZ_VARIANTS.iter().position(|tz| tz.name() == current) {
-            zone_row.set_selected(i as u32);
+        )));
+        let current = self.draft.borrow().shown_zone();
+        if let Some(i) = TZ_VARIANTS.iter().position(|tz| *tz == current) {
+            row.set_selected(i as u32);
         }
         let weak = Rc::downgrade(self);
-        zone_row.connect_selected_notify(move |row| {
+        row.connect_selected_notify(move |row| {
             let Some(this) = weak.upgrade() else { return };
             if this.quiet.get() {
                 return;
             }
             if let Some(tz) = TZ_VARIANTS.get(row.selected() as usize) {
-                this.draft.borrow_mut().zone = tz.name().to_string();
+                this.draft.borrow_mut().set_zone(*tz);
                 this.zone_touched.set(true);
+                this.show_start();
+                this.show_end();
                 // The timeline reads the day in the event's zone.
                 this.refresh_schedule();
             }
         });
-        group.add(&zone_row);
-        *self.zone_row.borrow_mut() = Some(zone_row.clone());
+        *self.zone_row.borrow_mut() = Some(row.clone());
+        row
+    }
+
+    // ---- Options ----
+
+    /// The rarer choices, laid open: show as, private, the colour or
+    /// category, and the meeting.
+    fn options_group(self: &Rc<Self>) -> adw::PreferencesGroup {
+        let group = adw::PreferencesGroup::builder()
+            .title(gettext("Options"))
+            .build();
 
         let show_as = adw::ComboRow::builder()
             .title(gettext("Show as"))
@@ -2499,7 +2569,11 @@ impl Editor {
     fn refresh_color(&self) {
         let (account_id, calendar, current) = {
             let draft = self.draft.borrow();
-            (draft.account_id, draft.calendar.clone(), draft.color.clone())
+            (
+                draft.account_id,
+                draft.calendar.clone(),
+                draft.color.clone(),
+            )
         };
         let provider = self.providers.get(&account_id).copied();
         let categories = self
@@ -2537,7 +2611,7 @@ impl Editor {
         self.draft.borrow_mut().set_start(at);
         self.show_start();
         self.show_end();
-        self.refresh_repeat_row();
+        self.refresh_repeat_row(true);
         self.refresh_save();
         self.refresh_schedule();
     }
@@ -2565,7 +2639,7 @@ impl Editor {
     /// ([`days_covered`]), for the timeline.
     fn day_span(&self) -> Span {
         let draft = self.draft.borrow();
-        let (_, from, to) = days_covered(draft.start, draft.end, draft.date_zone());
+        let (_, from, to) = days_covered(draft.start, draft.end, draft.rows_zone());
         (draft.account_id, from, to)
     }
 
@@ -2663,7 +2737,10 @@ impl Editor {
         glib::spawn_future_local(async move {
             let reply = handle.await.ok().flatten();
             let Some(this) = weak.upgrade() else { return };
-            let kept = this.answers(over).borrow_mut().take(generation, &asked, reply);
+            let kept = this
+                .answers(over)
+                .borrow_mut()
+                .take(generation, &asked, reply);
             if kept && this.schedule_shown() {
                 this.show_schedule();
             }
@@ -2714,7 +2791,10 @@ impl Editor {
             who.push((own.clone(), own.clone(), true));
         }
         for guest in &draft.guests {
-            if own.as_ref().is_some_and(|o| o.eq_ignore_ascii_case(&guest.email)) {
+            if own
+                .as_ref()
+                .is_some_and(|o| o.eq_ignore_ascii_case(&guest.email))
+            {
                 continue;
             }
             let name = guest.name.clone().unwrap_or_else(|| guest.email.clone());
@@ -2729,7 +2809,7 @@ impl Editor {
                 busy: busy_in(timeline, address, *you),
             })
             .collect();
-        let zone = draft.date_zone();
+        let zone = draft.rows_zone();
         self.schedule
             .show(&people, (draft.start, draft.end), zone, timeline.checking());
 
@@ -2743,7 +2823,9 @@ impl Editor {
         let mut left_out = Vec::new();
         // Someone still being asked about could be busy at any time
         // offered, so nothing is offered until everyone has answered.
-        let waiting = who.iter().any(|(_, address, _)| horizon.get(address).is_none());
+        let waiting = who
+            .iter()
+            .any(|(_, address, _)| horizon.get(address).is_none());
         for (name, address, you) in &who {
             let Some(answer) = horizon.get(address) else {
                 continue;
@@ -2814,25 +2896,30 @@ impl Editor {
 
     // ---- Meeting ----
 
-    /// Lists the Meeting row's choices for the draft's account and keeps
-    /// the pick the new list still holds; an own call the account cannot
-    /// make goes back to None. The row shows only when it offers more than
-    /// None, and never for out of office or focus time, which take no
+    /// Lists the Meeting row's choices for the draft's calendar and keeps
+    /// the pick the new list still holds; an own call the calendar does
+    /// not offer goes back to None. Until the person picks, a new
+    /// invitation's row follows its account's Teams default
+    /// ([`Draft::settle_meeting`]). The row shows only when it offers more
+    /// than None, and never for out of office or focus time, which take no
     /// call.
-    fn refresh_meeting(self: &Rc<Self>, typed: bool) {
+    fn refresh_meeting(self: &Rc<Self>) {
         let Some((row, _)) = self.meeting_row.borrow().clone() else {
             return;
         };
-        let list = meeting_choices(
-            self.account_offers().own_calls,
-            self.meetings.providers.len(),
-        );
-        // Read before the rebuild below, which moves the selection.
-        let was = pick_before(
-            &self.meeting_list.borrow(),
-            row.selected(),
-            &self.draft.borrow().meeting,
-        );
+        let typed = self.draft.borrow().kind.decline().is_some() && self.account_offers().declines;
+        let (own, was) = {
+            let mut draft = self.draft.borrow_mut();
+            let key = (draft.account_id, draft.calendar.clone());
+            let own = draft.own_calls(self.calendars.get(&key));
+            draft.settle_meeting(own, self.teams_defaults.contains(&key.0));
+            // Read before the rebuild below, which moves the selection. A
+            // row nobody has picked from shows what the draft settled on.
+            let list = self.meeting_list.borrow();
+            let list = if draft.meeting_picked { &list[..] } else { &[] };
+            (own, pick_before(list, row.selected(), &draft.meeting))
+        };
+        let list = meeting_choices(own, self.meetings.providers.len());
         let index = if typed { 0 } else { index_of(&list, was) };
         if index == 0 && was != MeetingChoice::None {
             self.stop_making();
@@ -2873,7 +2960,7 @@ impl Editor {
         self.stop_making();
         let meeting = match choice {
             MeetingChoice::None => Meeting::None,
-            MeetingChoice::Own(_) => Meeting::Own,
+            MeetingChoice::Own(own) => Meeting::Own(own),
             MeetingChoice::Provider(index) => match &self.meetings.providers[index].link {
                 MeetingLink::Fixed(link) => {
                     if let Some((row, _)) = self.meeting_row.borrow().as_ref() {
@@ -2887,7 +2974,7 @@ impl Editor {
                 }
             },
         };
-        self.draft.borrow_mut().meeting = meeting;
+        self.draft.borrow_mut().pick_meeting(meeting);
         self.refresh_save();
     }
 
@@ -2969,7 +3056,7 @@ impl Editor {
     }
 }
 
-/// The Meeting row's choices: None, the account's own call service when
+/// The Meeting row's choices: None, the calendar's own call service when
 /// it has one, then each plugin provider in order.
 fn meeting_choices(own: Option<OwnCalls>, providers: usize) -> Vec<MeetingChoice> {
     std::iter::once(MeetingChoice::None)
@@ -2978,19 +3065,20 @@ fn meeting_choices(own: Option<OwnCalls>, providers: usize) -> Vec<MeetingChoice
         .collect()
 }
 
-/// The Meeting row's pick before a refill: the choice it shows, or before
-/// its first fill the call a waiting event already asks for.
+/// The Meeting row's pick before a refill: the choice it shows, or while
+/// nobody has picked from it the call the draft asks for.
 fn pick_before(list: &[MeetingChoice], selected: u32, meeting: &Meeting) -> MeetingChoice {
     match list.get(selected as usize) {
         Some(choice) => *choice,
-        // `index_of` finds whichever own call the account makes.
-        None if *meeting == Meeting::Own => MeetingChoice::Own(OwnCalls::Meet),
-        None => MeetingChoice::None,
+        None => match meeting {
+            Meeting::Own(own) => MeetingChoice::Own(*own),
+            _ => MeetingChoice::None,
+        },
     }
 }
 
 /// Where `pick` sits in `list`. An own call matches whichever service the
-/// account has, and a choice the list lost falls back to None.
+/// calendar has, and a choice the list lost falls back to None.
 fn index_of(list: &[MeetingChoice], pick: MeetingChoice) -> u32 {
     list.iter()
         .position(|choice| match (choice, pick) {
@@ -3159,14 +3247,14 @@ pub(super) fn day_to_glib(day: NaiveDate) -> glib::DateTime {
 }
 
 fn format_date(day: NaiveDate) -> String {
-    crate::format::short_date(day, chrono::Local::now().date_naive())
+    mailrs_client::format::short_date(day, chrono::Local::now().date_naive())
 }
 
 pub(super) fn time_dropdown(current: NaiveTime) -> gtk::DropDown {
     let times = draft::time_choices(current);
     let names: Vec<String> = times
         .iter()
-        .map(|&t| crate::clock_format::time_text(t))
+        .map(|&t| mailrs_client::clock_format::time_text(t))
         .collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     // Centred like the date button beside it: a drop-down left to fill
@@ -3176,10 +3264,39 @@ pub(super) fn time_dropdown(current: NaiveTime) -> gtk::DropDown {
         .enable_search(true)
         .valign(gtk::Align::Center)
         .build();
+    drop.set_expression(Some(&time_expression()));
     if let Some(i) = times.iter().position(|t| *t == current) {
         drop.set_selected(i as u32);
     }
     drop
+}
+
+/// What a time drop-down's search reads: the string each row shows. Without
+/// an expression, typing in the search matches nothing.
+fn time_expression() -> gtk::Expression {
+    gtk::PropertyExpression::new(
+        gtk::StringObject::static_type(),
+        None::<gtk::Expression>,
+        "string",
+    )
+    .upcast()
+}
+
+fn zone_tag_label() -> gtk::Label {
+    gtk::Label::builder()
+        .valign(gtk::Align::Center)
+        .css_classes(["dim-label"])
+        .visible(false)
+        .build()
+}
+
+/// The short name of `zone` at `at` ("UTC", "CET"), or `None` when its clock
+/// reads the same as the system zone's `local` at that instant.
+fn zone_tag(zone: Tz, local: Tz, at: EpochMillis) -> Option<String> {
+    let instant = chrono::DateTime::from_timestamp_millis(at)?;
+    let there = instant.with_timezone(&zone);
+    (there.offset().fix() != instant.with_timezone(&local).offset().fix())
+        .then(|| there.format("%Z").to_string())
 }
 
 /// The time an open `gtk::DropDown` built by [`time_dropdown`] holds now,
@@ -3189,38 +3306,20 @@ pub(super) fn selected_time(drop: &gtk::DropDown) -> Option<NaiveTime> {
         .selected_item()
         .and_downcast::<gtk::StringObject>()?
         .string();
-    crate::clock_format::parse_time_text(&text)
+    mailrs_client::clock_format::parse_time_text(&text)
 }
 
 pub(super) fn select_time(drop: &gtk::DropDown, time: NaiveTime) {
     let times = draft::time_choices(time);
     let names: Vec<String> = times
         .iter()
-        .map(|&t| crate::clock_format::time_text(t))
+        .map(|&t| mailrs_client::clock_format::time_text(t))
         .collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     drop.set_model(Some(&gtk::StringList::new(&refs)));
     if let Some(i) = times.iter().position(|t| *t == time) {
         drop.set_selected(i as u32);
     }
-}
-
-fn time_to_hours(time: NaiveTime) -> f64 {
-    f64::from(time.hour()) + f64::from(time.minute()) / 60.0 + f64::from(time.second()) / 3600.0
-}
-
-fn local_day(at: EpochMillis, zone: Tz) -> NaiveDate {
-    chrono::DateTime::from_timestamp_millis(at)
-        .unwrap_or_default()
-        .with_timezone(&zone)
-        .date_naive()
-}
-
-fn local_time(at: EpochMillis, zone: Tz) -> NaiveTime {
-    chrono::DateTime::from_timestamp_millis(at)
-        .unwrap_or_default()
-        .with_timezone(&zone)
-        .time()
 }
 
 /// The key the Calendar row's model holds for a calendar: its account
@@ -3334,12 +3433,25 @@ mod tests {
             vec![taken(10, 25), taken(30, 40)],
             "only the stretch that is the event's own slot goes"
         );
-        assert_eq!(without_slot(spans.clone(), None), spans, "a new event keeps them all");
+        assert_eq!(
+            without_slot(spans.clone(), None),
+            spans,
+            "a new event keeps them all"
+        );
         assert_eq!(
             without_slot(vec![taken(10, 20), taken(10, 20)], Some((10, 20))),
             vec![taken(10, 20)],
             "a second booking at the same times is a real clash"
         );
+    }
+
+    #[test]
+    fn a_zone_other_than_the_systems_is_named_beside_the_time() {
+        let at = 1_791_214_200_000; // 2026-10-05 15:30 UTC
+        let (utc, berlin) = (chrono_tz::UTC, chrono_tz::Europe::Berlin);
+        assert_eq!(zone_tag(utc, berlin, at).as_deref(), Some("UTC"));
+        assert_eq!(zone_tag(berlin, utc, at).as_deref(), Some("CEST"));
+        assert_eq!(zone_tag(berlin, berlin, at), None);
     }
 
     fn calendar(id: &str, name: &str) -> Calendar {
@@ -3444,7 +3556,7 @@ mod tests {
     fn the_meeting_row_opens_on_the_call_a_waiting_event_asks_for() {
         let work = meeting_choices(Some(OwnCalls::Teams), 1);
         let unfilled = gtk::INVALID_LIST_POSITION;
-        let first = pick_before(&[], unfilled, &Meeting::Own);
+        let first = pick_before(&[], unfilled, &Meeting::Own(OwnCalls::Teams));
         assert_eq!(
             work[index_of(&work, first) as usize],
             MeetingChoice::Own(OwnCalls::Teams)
@@ -3454,7 +3566,10 @@ mod tests {
             MeetingChoice::None
         );
         // Once filled, the row's own pick counts.
-        assert_eq!(pick_before(&work, 0, &Meeting::Own), MeetingChoice::None);
+        assert_eq!(
+            pick_before(&work, 0, &Meeting::Own(OwnCalls::Teams)),
+            MeetingChoice::None
+        );
     }
 
     #[test]

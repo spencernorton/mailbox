@@ -52,6 +52,8 @@ async fn bodies_are_fetched_once_then_served_from_the_cache() {
         provenance: mailrs_domain::Provenance {
             delivered_to: Some(vec![]),
             reply_to: Some(vec![]),
+            // Read from the message, so a message with no such header says so.
+            authentication: Some(Default::default()),
             ..Default::default()
         },
         ..Default::default()
@@ -283,6 +285,7 @@ async fn list_trash(h: &super::Harness) -> Vec<String> {
     let connected = HashMap::from([(h.account_id, Arc::clone(&h.sync))]);
     let lists = Mailboxes::new(Arc::new(super::Connected(connected)), h.db.clone());
     let scope = Scope::of_mail_accounts(&[Account {
+        mail_off: false,
         id: h.account_id,
         email: "me@example.com".into(),
         state: AccountState::Ok,

@@ -13,8 +13,8 @@ use mailrs_sync::calendar_copy::{Refreshed, TurnedDown};
 
 use super::shortcuts::{CalendarKey, Route, calendar_key, route};
 use super::{MainWindow, toast_title};
-use crate::settings::{Change, Space};
 use crate::ui::calendar::range::ViewKind;
+use mailrs_client::settings::{Change, Space};
 
 /// What a toast says about a change the provider turned down.
 fn turned_down_words(turned_down: &TurnedDown) -> String {
@@ -26,6 +26,14 @@ fn turned_down_words(turned_down: &TurnedDown) -> String {
             &[("title", &turned_down.title), ("file", file)],
         );
     }
+    if turned_down.without_teams {
+        return fill(
+            &gettext(
+                "“{title}” was saved without a Teams meeting, because Microsoft would not add one",
+            ),
+            &[("title", &turned_down.title)],
+        );
+    }
     if !turned_down.kept_theirs.is_empty() {
         let parts: Vec<&str> = turned_down.kept_theirs.iter().map(String::as_str).collect();
         return fill(
@@ -33,7 +41,7 @@ fn turned_down_words(turned_down: &TurnedDown) -> String {
                 "Someone else changed {field} on “{title}” at the same time; their version was kept",
             ),
             &[
-                ("field", &crate::protection::joined(&parts)),
+                ("field", &mailrs_client::protection::joined(&parts)),
                 ("title", &turned_down.title),
             ],
         );
@@ -55,6 +63,8 @@ impl MainWindow {
     pub(super) fn space(&self) -> Space {
         match self.spaces.visible_child_name().as_deref() {
             Some("calendar") => Space::Calendar,
+            Some("tasks") => Space::Tasks,
+            Some("contacts") => Space::Contacts,
             _ => Space::Mail,
         }
     }
@@ -68,13 +78,19 @@ impl MainWindow {
     /// Shows `space` through the switch, which then shows it and
     /// remembers it, unless the accounts leave it nothing to show
     /// (`offered::may_show`).
-    pub(super) fn show_space(self: &Rc<Self>, space: Space) {
-        if !crate::offered::may_show(space, self.sidebar.switch.is_visible(), &self.accounts()) {
+    pub(in crate::ui) fn show_space(self: &Rc<Self>, space: Space) {
+        if !mailrs_client::offered::may_show(
+            space,
+            self.sidebar.calendar_offered(),
+            &self.accounts(),
+        ) {
             return;
         }
         let name = match space {
             Space::Mail => "mail",
             Space::Calendar => "calendar",
+            Space::Tasks => "tasks",
+            Space::Contacts => "contacts",
         };
         self.sidebar.switch.set_active_name(Some(name));
     }
@@ -91,6 +107,8 @@ impl MainWindow {
     fn space_picked(self: &Rc<Self>) {
         let space = match self.sidebar.switch.active_name().as_deref() {
             Some("calendar") => Space::Calendar,
+            Some("tasks") => Space::Tasks,
+            Some("contacts") => Space::Contacts,
             _ => Space::Mail,
         };
         if space == self.space() {
@@ -109,8 +127,31 @@ impl MainWindow {
                 // the list that had the focus is gone.
                 self.calendar.take_focus();
             }
+            Space::Tasks => {
+                self.spaces.set_visible_child_name("tasks");
+                self.sidebar.show_tasks(&self.tasks.sidebar);
+                self.tasks.shown();
+            }
+            Space::Contacts => {
+                self.spaces.set_visible_child_name("contacts");
+                self.sidebar.show_contacts(&self.contacts.sidebar);
+                self.contacts.reload();
+                // Reading is where Google asks for a missing permission, or
+                // says the People API is off in the person's project, so
+                // opening Contacts names the step that fixes either.
+                if let Some(app) = self.app.upgrade() {
+                    app.refresh_contacts(true);
+                }
+            }
         }
-        self.set_calendar_only_actions_enabled(space == Space::Calendar);
+        let mut scene = self.scene();
+        scene.space = space;
+        self.gate(&scene);
+        if let Some(app) = self.app.upgrade() {
+            app.contacts_visible.set(space == Space::Contacts);
+            app.tasks_visible.set(space == Space::Tasks);
+        }
+        // What the space asks for changes the window's arrangement.
         self.rearrange_room();
         if let Some(app) = self.app.upgrade()
             && app.settings_with(|s| s.space) != space
@@ -150,25 +191,9 @@ impl MainWindow {
             if let Some(app) = win.app.upgrade() {
                 app.change_settings(Change::ShowDeclinedEvents(on));
             }
-            win.calendar.reload();
         });
         self.actions.add_action(&declined);
-        self.set_calendar_only_actions_enabled(false);
-    }
-
-    /// Enables or disables the actions that make sense only while the
-    /// calendar shows: "Refresh" in its menu, and "Show Declined
-    /// Events".
-    fn set_calendar_only_actions_enabled(&self, enabled: bool) {
-        for name in ["show-declined-events", "refresh-calendar"] {
-            if let Some(action) = self
-                .actions
-                .lookup_action(name)
-                .and_downcast::<gio::SimpleAction>()
-            {
-                action.set_enabled(enabled);
-            }
-        }
+        self.gate(&self.scene());
     }
 
     /// A key on the calendar page. Letters give way while a field has the
@@ -206,28 +231,21 @@ impl MainWindow {
     }
 
     /// Hands the calendar the accounts just read, and shows or hides the
-    /// switch: it shows once a running account offers a calendar (ruling
-    /// R9), unless no account has mail. The first read also goes back to
-    /// the space shown last.
+    /// switch: it shows with any account, since a calendar link needs no
+    /// account that offers a calendar, and the calendar space says so when
+    /// none does. The first read also goes back to the space shown last.
     pub(super) fn accounts_for_calendar(self: &Rc<Self>, accounts: &[Account]) {
-        let mut started = Vec::new();
-        let mut waiting = false;
-        for account in accounts {
-            match self.core.account(account.id) {
-                Some(running) => started.push(running.services().offers()),
-                None => waiting = true,
-            }
-        }
         let remembered = self.settings().space;
         // With calendar accounts alone there is no mail to switch to: the
         // calendar shows, and the switch stays away.
-        let only_calendars = crate::offered::only_calendars(accounts);
-        let visible =
-            !only_calendars && crate::offered::shows_space_switch(&started, waiting, remembered);
+        let only_calendars = mailrs_client::offered::only_calendars(accounts);
+        let calendar = !accounts.is_empty();
+        self.sidebar.set_calendar_offered(calendar);
+        let visible = !only_calendars && !accounts.is_empty();
         self.sidebar.set_switch_visible(visible);
         if only_calendars {
             self.show_space(Space::Calendar);
-        } else if !visible && self.space() == Space::Calendar {
+        } else if !calendar && self.space() == Space::Calendar {
             self.show_space(Space::Mail);
         }
         if visible && !self.space_restored.get() {
@@ -326,7 +344,20 @@ mod tests {
             reason: reason.map(str::to_string),
             left_out: None,
             kept_theirs: Vec::new(),
+            without_teams: false,
         }
+    }
+
+    #[test]
+    fn a_refused_teams_meeting_is_named_with_the_event() {
+        let refused = TurnedDown {
+            without_teams: true,
+            ..turned_down(None)
+        };
+        assert_eq!(
+            turned_down_words(&refused),
+            "“Dentist” was saved without a Teams meeting, because Microsoft would not add one"
+        );
     }
 
     #[test]

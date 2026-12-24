@@ -889,7 +889,10 @@ mod tests {
             assert_eq!(leaves(&action, &label_account(), &work), None);
             assert_eq!(leaves_bin(&action, &label_account(), &roles, None), None);
         }
-        assert_eq!(leaves(&TriageAction::MarkRead, &label_account(), &trash), None);
+        assert_eq!(
+            leaves(&TriageAction::MarkRead, &label_account(), &trash),
+            None
+        );
     }
 
     #[test]

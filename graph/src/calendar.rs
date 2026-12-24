@@ -6,10 +6,17 @@ use serde_json::{Value, json};
 
 use crate::error::GraphError;
 use crate::http::{BatchRequest, DeltaPage, Graph, IMMUTABLE_IDS, Method, Page};
-use crate::mail::with_query;
+use crate::mail::{ExtendedProperty, with_query};
 use crate::model::{DateTimeZone, EmailAddress, ItemBody, Recipient, Removed, default_if_null};
 
 const UTC: &str = "outlook.timezone=\"UTC\"";
+/// Our own named property on an event, where a file's UID is kept: Graph
+/// gives an event its own `iCalUId` and ignores the one in the file.
+pub const EVENT_UID_ID: &str = "String {b6e33f5e-7c5a-4d1e-9a3c-5c6f1d2e8a40} Name penguin.uid";
+/// Every field of [`GraphEvent`]. Graph returns `cancelledOccurrences` of a
+/// series only when `$select` names it, and then only the fields named.
+const EVENT_FIELDS: &str = "id,iCalUId,subject,body,start,end,isAllDay,location,showAs,isCancelled,sensitivity,organizer,attendees,responseStatus,isOrganizer,isReminderOn,reminderMinutesBeforeStart,onlineMeeting,recurrence,type,seriesMasterId,originalStart,originalStartTimeZone,cancelledOccurrences,categories";
+const PAGE_PREFER: &str = "odata.maxpagesize=50";
 
 /// The most addresses one `getSchedule` call asks about.
 pub const SCHEDULES_PER_CALL: usize = 20;
@@ -66,7 +73,6 @@ pub struct FreeBusyError {
     pub message: String,
     pub response_code: String,
 }
-const PAGE_PREFER: &str = "odata.maxpagesize=50";
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
@@ -80,6 +86,8 @@ pub struct GraphCalendar {
     pub can_edit: bool,
     pub is_default_calendar: bool,
     pub owner: Option<EmailAddress>,
+    #[serde(deserialize_with = "default_if_null")]
+    pub allowed_online_meeting_providers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -208,8 +216,28 @@ pub struct GraphEvent {
     /// `/me/outlook/masterCategories`.
     #[serde(deserialize_with = "default_if_null")]
     pub categories: Vec<String>,
+    /// [`EVENT_UID_ID`], when a call expands it.
+    pub single_value_extended_properties: Option<Vec<ExtendedProperty>>,
     #[serde(rename = "@removed")]
     pub removed: Option<Removed>,
+}
+
+impl GraphEvent {
+    /// The UID of the file the event was made from, if it came back
+    /// with [`EVENT_UID_ID`]; else Graph's own.
+    pub fn uid(&self) -> Option<&str> {
+        self.single_value_extended_properties
+            .iter()
+            .flatten()
+            .find(|p| p.id.eq_ignore_ascii_case(EVENT_UID_ID))
+            .map(|p| p.value.as_str())
+            .or(self.ical_uid.as_deref())
+    }
+}
+
+/// The body entry that keeps `uid` on a new event.
+pub fn uid_property(uid: &str) -> Value {
+    json!([{ "id": EVENT_UID_ID, "value": uid }])
 }
 
 /// The answers an invitation takes.
@@ -228,7 +256,7 @@ impl Graph {
                 ("$top", "100"),
                 (
                     "$select",
-                    "id,name,hexColor,color,canEdit,isDefaultCalendar,owner",
+                    "id,name,hexColor,color,canEdit,isDefaultCalendar,owner,allowedOnlineMeetingProviders",
                 ),
             ],
         )
@@ -260,7 +288,12 @@ impl Graph {
 
     /// One event with its recurrence, such as a series master.
     pub async fn event(&self, id: &str) -> Result<GraphEvent, GraphError> {
-        self.get_with(&format!("me/events/{id}"), &[], &[UTC]).await
+        self.get_with(
+            &format!("me/events/{id}"),
+            &[("$select", EVENT_FIELDS)],
+            &[UTC],
+        )
+        .await
     }
 
     /// The occurrences of series `series` between `start` and `end`, each
@@ -325,8 +358,11 @@ impl Graph {
         let requests: Vec<BatchRequest> = ids
             .iter()
             .map(|id| {
-                BatchRequest::get(format!("me/events/{id}"))
-                    .header("Prefer", &format!("{IMMUTABLE_IDS}, {UTC}"))
+                BatchRequest::get(with_query(
+                    &format!("me/events/{id}"),
+                    &[("$select", EVENT_FIELDS)],
+                ))
+                .header("Prefer", &format!("{IMMUTABLE_IDS}, {UTC}"))
             })
             .collect();
         Ok(self
@@ -348,13 +384,25 @@ impl Graph {
         calendar: &str,
         uid: &str,
     ) -> Result<Vec<GraphEvent>, GraphError> {
-        let filter = format!("iCalUId eq '{}'", uid.replace('\'', "''"));
+        let uid = uid.replace('\'', "''");
+        let path = format!("me/calendars/{calendar}/events");
         let page: Page<GraphEvent> = self
             .get_with(
-                &format!("me/calendars/{calendar}/events"),
-                &[("$filter", &filter)],
+                &path,
+                &[("$filter", &format!("iCalUId eq '{uid}'"))],
                 &[UTC],
             )
+            .await?;
+        if !page.value.is_empty() {
+            return Ok(page.value);
+        }
+        // An event made from a file has Graph's UID; the file's is in the property.
+        let filter = format!(
+            "singleValueExtendedProperties/any(p: p/id eq '{EVENT_UID_ID}' and p/value eq '{uid}')"
+        );
+        let expand = format!("singleValueExtendedProperties($filter=id eq '{EVENT_UID_ID}')");
+        let page: Page<GraphEvent> = self
+            .get_with(&path, &[("$filter", &filter), ("$expand", &expand)], &[UTC])
             .await?;
         Ok(page.value)
     }

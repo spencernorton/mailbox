@@ -259,7 +259,11 @@ async fn deleting_from_a_smart_folder_leaves_the_inbox_message_alone() {
 
     assert_eq!(places(&h, &ids["work"]).await, ["Trash"]);
     assert_eq!(on_server(&h, &ids["work"]).await, "Trash");
-    assert_eq!(places(&h, &inbox).await, ["INBOX"], "the Inbox keeps its reply");
+    assert_eq!(
+        places(&h, &inbox).await,
+        ["INBOX"],
+        "the Inbox keeps its reply"
+    );
     assert_eq!(on_server(&h, &inbox).await, "INBOX");
     assert_eq!(places(&h, &ids["travel"]).await, ["Travel"]);
 }

@@ -10,16 +10,16 @@ use std::rc::Rc;
 use adw::prelude::*;
 use chrono::{Datelike, Days, NaiveDate};
 use gtk::{gdk, gio, glib};
-use mailrs_domain::calendar::Calendar;
 use mailrs_domain::calendar::list;
-use mailrs_domain::translate::{date_locale, fill, gettext};
+use mailrs_domain::calendar::{Access, Calendar};
+use mailrs_domain::translate::{date_locale, fill, fill_plural, gettext};
 use mailrs_domain::{Account, AccountId, AccountState, EpochMillis, Provider};
 use mailrs_store::services::Miss;
 use mailrs_sync::{Missing, Offers, Waiting, Withheld};
 
 use super::range::{Range, ViewKind};
 use super::tint;
-use super::words;
+use mailrs_client::calendar_words as words;
 
 /// How far an account's calendars reach into the sidebar, worked out
 /// from what its provider offers and what its own consent withheld.
@@ -59,15 +59,36 @@ pub struct SidebarAccount {
     /// Calendar offers only New Calendar and the rows lose Unsubscribe.
     pub subscribes: bool,
     pub provider: Provider,
+    /// Added for its calendar and contacts beside a mail account at the
+    /// same address.
+    pub mail_off: bool,
     pub state: AccountState,
+    /// Why a subscription's last read failed, by calendar id. The rows
+    /// carry a quiet mark and the reason.
+    pub problems: HashMap<String, String>,
 }
 
 impl SidebarAccount {
+    /// The holder of the calendars subscribed to by link, which the list
+    /// shows as its own group rather than as an account.
+    pub fn is_feeds(&self) -> bool {
+        self.provider == Provider::Feeds
+    }
+
+    /// What the account's heading says: its address, or for the holder of
+    /// subscriptions, their group's name.
+    pub fn title(&self) -> String {
+        match self.is_feeds() {
+            true => gettext("Subscriptions"),
+            false => self.address.clone(),
+        }
+    }
+
     /// The account holds calendars and no mail. The mail sidebar has no
     /// heading for it, so its heading here carries Sign In Again and
     /// Remove Account.
     pub fn calendar_only(&self) -> bool {
-        !self.provider.serves_mail()
+        !self.provider.serves_mail() || self.mail_off
     }
 
     /// A calendar account whose server stopped taking its password: the
@@ -93,10 +114,10 @@ pub fn sidebar_accounts(
         .iter()
         .filter(|(_, offers, _, _)| !offers.shared_mailbox)
         .map(|(account, offers, withheld, calendars)| {
-            let reach = if crate::offered::calendar_link(account, *offers).shows_connect() {
+            let reach = if mailrs_client::offered::calendar_link(account, *offers).shows_connect() {
                 CalendarReach::NotConnected
             } else if !offers.calendar {
-                CalendarReach::NotOffered(crate::offered::reason(
+                CalendarReach::NotOffered(mailrs_client::offered::reason(
                     account,
                     Missing::Calendar,
                     missed(account.id),
@@ -116,7 +137,9 @@ pub fn sidebar_accounts(
                 changeable: offers.calendar_list,
                 subscribes: offers.subscriptions,
                 provider: account.provider,
+                mail_off: account.mail_off,
                 state: account.state,
+                problems: HashMap::new(),
             }
         })
         .collect()
@@ -149,6 +172,15 @@ pub fn take_off_the_list(
 /// keeps its heading all the same: Sign In Again and Remove Account are
 /// nowhere else.
 pub fn shows_heading(account: &SidebarAccount) -> bool {
+    // The subscriptions' group has nothing to say without a subscription.
+    if account.is_feeds() {
+        return match &account.reach {
+            CalendarReach::Calendars(list) | CalendarReach::PrimaryOnly(list) => {
+                !list.is_empty() || !account.hidden.is_empty()
+            }
+            _ => false,
+        };
+    }
     account.calendar_only()
         || !matches!(&account.reach, CalendarReach::Calendars(list) if list.is_empty() && !account.hidden.is_empty())
 }
@@ -171,6 +203,8 @@ pub enum RowItem {
     Rename,
     Delete,
     Unsubscribe,
+    /// Read a subscription again now.
+    Refresh,
 }
 
 /// What a calendar row's menu offers: hiding and a colour for every
@@ -195,6 +229,9 @@ pub fn row_menu(calendar: &Calendar, changeable: bool, subscribes: bool) -> Vec<
     if allows.unsubscribe && subscribes {
         items.push(RowItem::Unsubscribe);
     }
+    if calendar.access == Access::Feed {
+        items.push(RowItem::Refresh);
+    }
     items
 }
 
@@ -202,7 +239,7 @@ pub fn row_menu(calendar: &Calendar, changeable: bool, subscribes: bool) -> Vec<
 /// whose calendars the sidebar lists.
 pub fn adding_accounts(rows: &[SidebarAccount]) -> Vec<(AccountId, String)> {
     rows.iter()
-        .filter(|row| row.changeable)
+        .filter(|row| row.changeable && !row.is_feeds())
         .filter(|row| {
             matches!(
                 row.reach,
@@ -310,12 +347,12 @@ pub fn waiting_accounts(accounts: &[(Account, Offers, Withheld)]) -> Vec<Account
 }
 
 /// The first day, on or before `day`, of the week
-/// [`crate::locale_time::week_start_weekday`] starts: the mini month's
+/// [`mailrs_client::locale_time::week_start_weekday`] starts: the mini month's
 /// own copy of `range::week_start_of` (private there).
 fn week_start_of(day: NaiveDate) -> NaiveDate {
     mailrs_domain::calendar::week::week_start_on_or_before(
         day,
-        crate::locale_time::week_start_weekday(),
+        mailrs_client::locale_time::week_start_weekday(),
     )
 }
 
@@ -342,11 +379,11 @@ fn weeks_shown(first: NaiveDate) -> usize {
 }
 
 /// "M", "T", "W", … for the mini month's weekday row, starting on
-/// [`crate::locale_time::week_start_weekday`], from a known Monday so
+/// [`mailrs_client::locale_time::week_start_weekday`], from a known Monday so
 /// the locale's own weekday names decide the letter.
 fn weekday_initials() -> Vec<String> {
     let monday = NaiveDate::from_ymd_opt(2024, 1, 1).expect("2024-01-01 is a Monday");
-    mailrs_domain::calendar::week::week_columns(crate::locale_time::week_start_weekday())
+    mailrs_domain::calendar::week::week_columns(mailrs_client::locale_time::week_start_weekday())
         .into_iter()
         .map(|day| {
             (monday + Days::new(u64::from(day.num_days_from_monday())))
@@ -379,6 +416,9 @@ pub enum AddKind {
 /// What the person chose in the calendar list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListChange {
+    Birthdays(bool),
+    /// Showed or hid the tasks with a date.
+    Tasks(bool),
     /// Ticked or unticked a calendar's check.
     Shown {
         account: AccountId,
@@ -397,8 +437,17 @@ pub enum ListChange {
         calendar: String,
         color: Option<String>,
     },
+    /// Muted a calendar's event reminders, or turned them back on.
+    Muted {
+        account: AccountId,
+        calendar: String,
+        muted: bool,
+    },
     /// Folded an account's calendars under its heading, or opened them.
-    Folded { address: String, folded: bool },
+    Folded {
+        address: String,
+        folded: bool,
+    },
     /// Asked to rename a calendar, which opens a dialog.
     Rename {
         account: AccountId,
@@ -415,7 +464,18 @@ pub enum ListChange {
         calendar: String,
     },
     /// Asked to add a calendar to an account, which opens a dialog.
-    Add { account: AccountId, kind: AddKind },
+    Add {
+        account: AccountId,
+        kind: AddKind,
+    },
+    /// Asked to read a subscription again now.
+    Refresh {
+        account: AccountId,
+        calendar: String,
+    },
+    /// Asked to subscribe to a calendar by its link, which opens a dialog.
+    /// It belongs to no account.
+    Link,
 }
 
 type OnDate = dyn Fn(NaiveDate);
@@ -459,6 +519,8 @@ pub struct CalendarSidebar {
     /// whole sidebar.
     weekday_labels: Vec<gtk::Label>,
     calendar_list: gtk::Box,
+    birthdays: gtk::CheckButton,
+    tasks: gtk::CheckButton,
     /// "Offline, last updated 14:32" under the mini month, hidden while
     /// nothing is wrong. Sits above `calendar_list`, not under it, so it
     /// stays on screen without scrolling whatever that list holds.
@@ -478,6 +540,8 @@ pub struct CalendarSidebar {
     /// The accounts, by lower-case address, whose calendars sit folded
     /// under their heading.
     folded: Rc<RefCell<HashSet<String>>>,
+    /// The calendars whose reminders are muted, as `settings::muted_key`.
+    muted: RefCell<HashSet<String>>,
     on_date: Rc<OnDate>,
     on_change: Rc<OnChange>,
     on_grant: Rc<OnGrant>,
@@ -485,6 +549,14 @@ pub struct CalendarSidebar {
 }
 
 impl CalendarSidebar {
+    pub fn set_birthdays(&self, shown: bool) {
+        self.birthdays.set_active(shown);
+    }
+
+    pub fn set_tasks(&self, shown: bool) {
+        self.tasks.set_active(shown);
+    }
+
     /// `on_date` runs for a day cell, and for the mini month's own
     /// Previous/Next Month arrows with the 1st of that month. The view
     /// goes to the date and calls `show` again, so the grid and the mini
@@ -677,6 +749,29 @@ impl CalendarSidebar {
         offline_line.set_visible(false);
         content.append(&offline_line);
 
+        let birthdays = gtk::CheckButton::builder()
+            .label(gettext("Birthdays"))
+            .margin_start(8)
+            .margin_top(8)
+            .build();
+        crate::ui::name(&birthdays, &gettext("Birthdays"));
+        birthdays.connect_toggled({
+            let on_change = Rc::clone(&on_change);
+            move |button| on_change(ListChange::Birthdays(button.is_active()))
+        });
+        content.append(&birthdays);
+        let tasks = gtk::CheckButton::builder()
+            .label(gettext("Tasks"))
+            .margin_start(8)
+            .margin_top(4)
+            .build();
+        crate::ui::name(&tasks, &gettext("Tasks"));
+        tasks.connect_toggled({
+            let on_change = Rc::clone(&on_change);
+            move |button| on_change(ListChange::Tasks(button.is_active()))
+        });
+        content.append(&tasks);
+
         let calendar_list = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(0)
@@ -737,12 +832,15 @@ impl CalendarSidebar {
             days,
             weekday_labels,
             calendar_list,
+            birthdays,
+            tasks,
             offline_line,
             listed: RefCell::new(Vec::new()),
             waiting_section,
             waiting_list,
             waiting_shown,
             folded: Rc::new(RefCell::new(HashSet::new())),
+            muted: RefCell::new(HashSet::new()),
             on_date,
             on_change,
             on_grant,
@@ -831,6 +929,7 @@ impl CalendarSidebar {
                     w.start,
                     w.all_day,
                     &chrono::Local,
+                    chrono::Local::now().date_naive(),
                 ))
                 .css_classes(["waiting-when", "dim-label"])
                 .xalign(0.0)
@@ -889,7 +988,12 @@ impl CalendarSidebar {
         crate::ui::describe(
             &row,
             &w.title,
-            &words::waiting_card_detail(w.start, w.all_day, &chrono::Local),
+            &words::waiting_card_detail(
+                w.start,
+                w.all_day,
+                &chrono::Local,
+                chrono::Local::now().date_naive(),
+            ),
         );
         row
     }
@@ -922,7 +1026,7 @@ impl CalendarSidebar {
     }
 
     /// Shows or hides the "Offline, last updated 14:32" line under the
-    /// calendar list; `None` hides it. [`super::words::offline_line`]
+    /// calendar list; `None` hides it. [`mailrs_client::calendar_words::offline_line`]
     /// decides the words.
     pub fn set_offline_line(&self, text: Option<&str>) {
         match text {
@@ -938,6 +1042,14 @@ impl CalendarSidebar {
     /// address, before the first [`Self::show`] builds the list.
     pub fn set_folded(&self, folded: HashSet<String>) {
         self.folded.replace(folded);
+    }
+
+    /// Sets the muted calendars and redraws the list, so each row's menu
+    /// offers the other choice.
+    pub fn set_muted(&self, muted: HashSet<String>) {
+        if self.muted.replace(muted.clone()) != muted {
+            self.rebuild_calendar_list(&self.listed.borrow());
+        }
     }
 
     /// Redraws the mini month around `selected` alone.
@@ -977,7 +1089,12 @@ impl CalendarSidebar {
         while let Some(child) = self.calendar_list.first_child() {
             self.calendar_list.remove(&child);
         }
-        for account in accounts.iter().filter(|a| shows_heading(a)) {
+        // The subscriptions are no account's, so their group closes the list.
+        let ordered = accounts
+            .iter()
+            .filter(|a| !a.is_feeds())
+            .chain(accounts.iter().filter(|a| a.is_feeds()));
+        for account in ordered.filter(|a| shows_heading(a)) {
             // The gap under the heading sits inside the part that folds,
             // so a folded account's heading runs straight on to the next.
             let body = gtk::Box::builder()
@@ -1022,6 +1139,7 @@ impl CalendarSidebar {
                 body.append(&dim_line(&gettext("The server refused the password")));
                 body.append(&sign_in_row(account));
             }
+            let title = account.title();
             let folded = self
                 .folded
                 .borrow()
@@ -1032,8 +1150,8 @@ impl CalendarSidebar {
                 .transition_type(gtk::RevealerTransitionType::SlideDown)
                 .transition_duration(150)
                 .build();
-            let heading = self.heading(&account.address, folded, &revealer);
-            if account.calendar_only() {
+            let heading = self.heading(&account.address, &title, folded, &revealer);
+            if account.calendar_only() && !account.is_feeds() {
                 let line = gtk::Box::builder()
                     .spacing(2)
                     .css_classes(["calendar-account"])
@@ -1048,20 +1166,26 @@ impl CalendarSidebar {
             self.calendar_list.append(&revealer);
         }
         let adding = adding_accounts(accounts);
-        if !adding.is_empty() {
-            self.calendar_list.append(
-                &gtk::Separator::builder()
-                    .css_classes(["calendar-list-end"])
-                    .build(),
-            );
-            let adding: Vec<(AccountId, String, bool)> = adding
-                .into_iter()
-                .map(|(id, address)| {
-                    let subscribes = accounts.iter().any(|a| a.id == id && a.subscribes);
-                    (id, address, subscribes)
-                })
-                .collect();
-            self.calendar_list.append(&add_menu(&adding));
+        // A hairline closes the accounts' lists, so Add Calendar and
+        // Hidden Calendars read as acting on the whole list rather than
+        // on the last account, whose note can sit right above them.
+        // Add Calendar is always there: a link needs no account.
+        self.calendar_list.append(
+            &gtk::Separator::builder()
+                .css_classes(["calendar-list-end"])
+                .build(),
+        );
+        let adding: Vec<(AccountId, String, bool)> = adding
+            .into_iter()
+            .map(|(id, address)| {
+                let subscribes = accounts.iter().any(|a| a.id == id && a.subscribes);
+                (id, address, subscribes)
+            })
+            .collect();
+        self.calendar_list.append(&add_menu(&adding));
+        let subscriptions = accounts.iter().find(|a| a.is_feeds());
+        if let Some(holder) = subscriptions.filter(|a| !a.hidden.is_empty()) {
+            self.calendar_list.append(&hidden_menu(holder));
         }
     }
 
@@ -1069,9 +1193,15 @@ impl CalendarSidebar {
     /// it away and opens them again, as a mail account's heading does.
     /// The chevron shows while the account is folded, or under the
     /// pointer or the focus, so an open list looks as the mockup draws it.
-    fn heading(&self, address: &str, folded: bool, revealer: &gtk::Revealer) -> gtk::Button {
+    fn heading(
+        &self,
+        address: &str,
+        title: &str,
+        folded: bool,
+        revealer: &gtk::Revealer,
+    ) -> gtk::Button {
         let label = gtk::Label::builder()
-            .label(address)
+            .label(title)
             // A2's heading class (`app/data/style.css`) sets the size,
             // weight and faint colour every sidebar heading shares; an
             // account's address stays sentence case, so it takes none of
@@ -1099,7 +1229,7 @@ impl CalendarSidebar {
         }
         crate::ui::describe(
             &button,
-            address,
+            title,
             &gettext("Show or hide this account's calendars"),
         );
         button.update_state(&[gtk::accessible::State::Expanded(Some(!folded))]);
@@ -1155,11 +1285,16 @@ impl CalendarSidebar {
             .build();
         // Two accounts can each have a calendar called Personal; the
         // account address tells them apart.
-        crate::ui::describe(
-            &check,
-            &name,
-            &calendar_detail(address, calendar.access.can_write()),
-        );
+        let problem = account.problems.get(&calendar.id);
+        let detail = match (calendar.access, problem) {
+            (Access::Feed, Some(why)) => fill(
+                &gettext("Subscription. You can only read this calendar. {reason}"),
+                &[("reason", why)],
+            ),
+            (Access::Feed, None) => gettext("Subscription. You can only read this calendar"),
+            _ => calendar_detail(address, calendar.access.can_write()),
+        };
+        crate::ui::describe(&check, &name, &detail);
         let label = gtk::Label::builder()
             .label(&name)
             .css_classes(["calendar-name"])
@@ -1171,6 +1306,14 @@ impl CalendarSidebar {
             .build();
         row.append(&check);
         row.append(&label);
+        // A read that failed keeps the events and says so, quietly.
+        if let Some(why) = problem {
+            let mark = gtk::Image::from_icon_name("dialog-warning-symbolic");
+            mark.add_css_class("calendar-lock");
+            mark.set_pixel_size(12);
+            mark.set_tooltip_text(Some(why));
+            row.append(&mark);
+        }
         if !calendar.access.can_write() {
             let lock = gtk::Image::from_icon_name("penguin-mail-lock-symbolic");
             lock.add_css_class("calendar-lock");
@@ -1184,6 +1327,12 @@ impl CalendarSidebar {
                 calendar,
                 account.changeable,
                 account.subscribes,
+                self.muted
+                    .borrow()
+                    .contains(&mailrs_client::settings::muted_key(
+                        account_id,
+                        &calendar.id,
+                    )),
             ))
             .css_classes(["flat", "circular", "calendar-options"])
             .valign(gtk::Align::Center)
@@ -1202,11 +1351,19 @@ impl CalendarSidebar {
             .button(gdk::BUTTON_SECONDARY)
             .build();
         let menu = options.clone();
-        click.connect_pressed(move |_, _, _, _| menu.popup());
+        click.connect_pressed(move |_, _, _, _| {
+            if crate::ui::safe_popover::may_present(&menu) {
+                menu.popup();
+            }
+        });
         row.add_controller(click);
         let press = gtk::GestureLongPress::new();
         let menu = options.clone();
-        press.connect_pressed(move |_, _, _| menu.popup());
+        press.connect_pressed(move |_, _, _| {
+            if crate::ui::safe_popover::may_present(&menu) {
+                menu.popup();
+            }
+        });
         row.add_controller(press);
         let on_change = Rc::clone(&self.on_change);
         let calendar_id = calendar.id.clone();
@@ -1266,6 +1423,8 @@ impl CalendarSidebar {
 
 /// The window's action that signs an account in again, taking its id.
 const SIGN_IN_AGAIN: &str = "win.account-reconnect";
+/// The window's action that types the address book beside the account.
+const CONTACTS_SERVER: &str = "win.account-contacts-server";
 /// The window's action that asks before removing an account.
 const REMOVE_ACCOUNT: &str = "win.account-remove";
 
@@ -1296,6 +1455,7 @@ fn account_menu(account: &SidebarAccount) -> gtk::MenuButton {
     let menu = gio::Menu::new();
     for (label, action) in [
         (gettext("Sign In Again…"), SIGN_IN_AGAIN),
+        (gettext("Contacts Server…"), CONTACTS_SERVER),
         (gettext("Remove Account…"), REMOVE_ACCOUNT),
     ] {
         let item = gio::MenuItem::new(Some(&label), None);
@@ -1333,21 +1493,40 @@ fn chevron_icon(folded: bool) -> &'static str {
 /// The `calendars` actions the row menus name.
 fn list_actions(on_change: &Rc<OnChange>) -> gio::SimpleActionGroup {
     let actions = gio::SimpleActionGroup::new();
-    let hide = gio::SimpleAction::new(
-        "hide",
-        Some(glib::VariantTy::new("(xs)").expect("a valid type")),
+    for (name, listed) in [("hide", false), ("unhide", true)] {
+        let action = gio::SimpleAction::new(
+            name,
+            Some(glib::VariantTy::new("(xs)").expect("a valid type")),
+        );
+        let on_change = Rc::clone(on_change);
+        action.connect_activate(move |_, target| {
+            if let Some((account, calendar)) = target.and_then(|t| t.get::<(AccountId, String)>()) {
+                on_change(ListChange::Listed {
+                    account,
+                    calendar,
+                    listed,
+                });
+            }
+        });
+        actions.add_action(&action);
+    }
+    let mute = gio::SimpleAction::new(
+        "mute",
+        Some(glib::VariantTy::new("(xsb)").expect("a valid type")),
     );
-    let change = Rc::clone(on_change);
-    hide.connect_activate(move |_, target| {
-        if let Some((account, calendar)) = target.and_then(|t| t.get::<(AccountId, String)>()) {
-            change(ListChange::Listed {
+    let on_mute = Rc::clone(on_change);
+    mute.connect_activate(move |_, target| {
+        if let Some((account, calendar, muted)) =
+            target.and_then(|t| t.get::<(AccountId, String, bool)>())
+        {
+            on_mute(ListChange::Muted {
                 account,
                 calendar,
-                listed: false,
+                muted,
             });
         }
     });
-    actions.add_action(&hide);
+    actions.add_action(&mute);
     let color = gio::SimpleAction::new(
         "color",
         Some(glib::VariantTy::new("(xss)").expect("a valid type")),
@@ -1366,7 +1545,7 @@ fn list_actions(on_change: &Rc<OnChange>) -> gio::SimpleActionGroup {
         }
     });
     actions.add_action(&color);
-    for name in ["rename", "delete", "unsubscribe"] {
+    for name in ["rename", "delete", "unsubscribe", "refresh"] {
         let action = gio::SimpleAction::new(
             name,
             Some(glib::VariantTy::new("(xs)").expect("a valid type")),
@@ -1377,12 +1556,17 @@ fn list_actions(on_change: &Rc<OnChange>) -> gio::SimpleActionGroup {
                 on_change(match action.name().as_str() {
                     "rename" => ListChange::Rename { account, calendar },
                     "unsubscribe" => ListChange::Unsubscribe { account, calendar },
+                    "refresh" => ListChange::Refresh { account, calendar },
                     _ => ListChange::Delete { account, calendar },
                 });
             }
         });
         actions.add_action(&action);
     }
+    let link = gio::SimpleAction::new("link", None);
+    let on_link = Rc::clone(on_change);
+    link.connect_activate(move |_, _| on_link(ListChange::Link));
+    actions.add_action(&link);
     for (name, kind) in [
         ("new", AddKind::New),
         ("subscribe", AddKind::Subscribe),
@@ -1457,6 +1641,14 @@ fn add_menu(accounts: &[(AccountId, String, bool)]) -> gtk::MenuButton {
         let heading = (accounts.len() > 1).then_some(address.as_str());
         menu.append_section(heading, &section);
     }
+    // A link belongs to no account, and says so beside accounts' own.
+    let link = gio::Menu::new();
+    link.append(
+        Some(&gettext("Subscribe to Calendar Link…")),
+        Some("calendars.link"),
+    );
+    let heading = (!accounts.is_empty()).then(|| gettext("Without an Account"));
+    menu.append_section(heading.as_deref(), &link);
     let content = gtk::Box::builder().spacing(6).build();
     content.append(
         &gtk::Image::builder()
@@ -1491,6 +1683,7 @@ fn calendar_menu(
     calendar: &Calendar,
     changeable: bool,
     subscribes: bool,
+    muted: bool,
 ) -> gio::Menu {
     let items = row_menu(calendar, changeable, subscribes);
     let target = (account_id, calendar.id.as_str()).to_variant();
@@ -1499,9 +1692,21 @@ fn calendar_menu(
     let hide = gio::MenuItem::new(Some(&gettext("Hide from the List")), None);
     hide.set_action_and_target_value(Some("calendars.hide"), Some(&target));
     menu.append_item(&hide);
+    let mute = gio::MenuItem::new(
+        Some(&match muted {
+            true => gettext("Unmute Reminders"),
+            false => gettext("Mute Reminders"),
+        }),
+        None,
+    );
+    mute.set_action_and_target_value(
+        Some("calendars.mute"),
+        Some(&(account_id, calendar, !muted).to_variant()),
+    );
+    menu.append_item(&mute);
     let colors = gio::Menu::new();
-    for (index, (hex, _)) in crate::ui::LABEL_COLORS.iter().enumerate() {
-        let entry = gio::MenuItem::new(Some(&crate::ui::label_color_name(index)), None);
+    for (index, (hex, _)) in mailrs_client::format::LABEL_COLORS.iter().enumerate() {
+        let entry = gio::MenuItem::new(Some(&mailrs_client::format::label_color_name(index)), None);
         entry.set_action_and_target_value(
             Some("calendars.color"),
             Some(&(account_id, calendar, *hex).to_variant()),
@@ -1521,6 +1726,7 @@ fn calendar_menu(
     }
     let owned = gio::Menu::new();
     for (item, label, action) in [
+        (RowItem::Refresh, gettext("Refresh"), "calendars.refresh"),
         (RowItem::Rename, gettext("Rename…"), "calendars.rename"),
         (RowItem::Delete, gettext("Delete…"), "calendars.delete"),
         (
@@ -1539,6 +1745,60 @@ fn calendar_menu(
         menu.append_section(None, &owned);
     }
     menu
+}
+
+/// "Hidden Calendars" at the foot of the list, while a subscription is off
+/// it: a menu that puts each one back. An account's own hidden calendars
+/// come back from its settings in Preferences, which a subscription, being
+/// no account's, does not have.
+fn hidden_menu(subscriptions: &SidebarAccount) -> gtk::MenuButton {
+    let menu = gio::Menu::new();
+    for calendar in &subscriptions.hidden {
+        let item = gio::MenuItem::new(
+            Some(&fill(
+                &gettext("Show {calendar}"),
+                &[("calendar", &calendar.name)],
+            )),
+            None,
+        );
+        item.set_action_and_target_value(
+            Some("calendars.unhide"),
+            Some(&(subscriptions.id, calendar.id.as_str()).to_variant()),
+        );
+        menu.append_item(&item);
+    }
+    let count = subscriptions.hidden.len();
+    let content = gtk::Box::builder().spacing(6).build();
+    content.append(
+        &gtk::Label::builder()
+            .label(gettext("Hidden Calendars"))
+            .css_classes(["calendar-name"])
+            .build(),
+    );
+    content.append(
+        &gtk::Label::builder()
+            .label(count.to_string())
+            .css_classes(["hidden-count"])
+            .build(),
+    );
+    let button = gtk::MenuButton::builder()
+        .child(&content)
+        .menu_model(&menu)
+        .css_classes(["flat", "hidden-calendars"])
+        .halign(gtk::Align::Start)
+        .margin_top(12)
+        .build();
+    crate::ui::name(
+        &button,
+        &fill_plural(
+            "{count} hidden calendar",
+            "{count} hidden calendars",
+            count,
+            &[("count", &count.to_string())],
+        ),
+    );
+    crate::ui::name_menu_items_of(&button);
+    button
 }
 
 fn dim_line(text: &str) -> gtk::Label {
@@ -1584,6 +1844,7 @@ mod tests {
 
     fn account(id: AccountId, email: &str) -> Account {
         Account {
+            mail_off: false,
             id,
             email: email.into(),
             state: AccountState::Ok,
@@ -1612,7 +1873,7 @@ mod tests {
 
     #[test]
     fn the_mini_month_shows_only_the_weeks_that_hold_the_month() {
-        crate::locale_time::set_first_weekday_for_test(chrono::Weekday::Mon);
+        mailrs_client::locale_time::set_first_weekday_for_test(chrono::Weekday::Mon);
         let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
         // September 2026 starts on a Tuesday and ends on a Wednesday.
         assert_eq!(weeks_shown(d(2026, 9, 1)), 5);
@@ -1624,9 +1885,9 @@ mod tests {
 
     #[test]
     fn the_weekday_row_starts_on_the_locales_own_first_weekday() {
-        crate::locale_time::set_first_weekday_for_test(chrono::Weekday::Sun);
+        mailrs_client::locale_time::set_first_weekday_for_test(chrono::Weekday::Sun);
         assert_eq!(weekday_initials(), vec!["S", "M", "T", "W", "T", "F", "S"]);
-        crate::locale_time::set_first_weekday_for_test(chrono::Weekday::Mon);
+        mailrs_client::locale_time::set_first_weekday_for_test(chrono::Weekday::Mon);
         assert_eq!(weekday_initials(), vec!["M", "T", "W", "T", "F", "S", "S"]);
     }
 
@@ -1661,7 +1922,9 @@ mod tests {
                 changeable: true,
                 subscribes: true,
                 provider: Provider::Gmail,
+                mail_off: false,
                 state: AccountState::Ok,
+                problems: HashMap::new(),
             }]
         );
     }
@@ -1776,7 +2039,7 @@ mod tests {
         );
         assert_eq!(
             rows[0].reach,
-            CalendarReach::NotOffered(crate::offered::reason(
+            CalendarReach::NotOffered(mailrs_client::offered::reason(
                 &imap(1, "dana@fastmail.example"),
                 Missing::Calendar,
                 None
@@ -1807,8 +2070,8 @@ mod tests {
         let rows = sidebar_accounts(
             &[(
                 account(1, "dana@example.com"),
-                crate::offered::offers_for(None),
-                crate::offered::withheld_for(None),
+                mailrs_client::offered::offers_for(None),
+                mailrs_client::offered::withheld_for(None),
                 Vec::new(),
             )],
             |_| None,
@@ -2001,6 +2264,37 @@ mod tests {
     }
 
     #[test]
+    fn a_subscription_by_link_offers_refresh_rename_and_unsubscribe_but_never_delete() {
+        let mut feed = calendar("feed");
+        feed.access = Access::Feed;
+        let items = row_menu(&feed, true, true);
+        for item in [RowItem::Refresh, RowItem::Rename, RowItem::Unsubscribe] {
+            assert!(items.contains(&item), "{item:?}");
+        }
+        assert!(!items.contains(&RowItem::Delete));
+    }
+
+    #[test]
+    fn the_subscriptions_group_shows_only_while_it_holds_a_calendar() {
+        let group = |list: Vec<Calendar>| SidebarAccount {
+            id: 9,
+            address: "holder".into(),
+            reach: CalendarReach::Calendars(list),
+            hidden: Vec::new(),
+            changeable: true,
+            subscribes: true,
+            provider: Provider::Feeds,
+            mail_off: false,
+            state: AccountState::Ok,
+            problems: HashMap::new(),
+        };
+        assert!(!shows_heading(&group(Vec::new())));
+        assert!(shows_heading(&group(vec![calendar("feed")])));
+        assert_eq!(group(Vec::new()).title(), "Subscriptions");
+        assert!(adding_accounts(&[group(vec![calendar("feed")])]).is_empty());
+    }
+
+    #[test]
     fn the_primary_calendar_is_renamed_but_never_deleted() {
         let primary = Calendar {
             primary: true,
@@ -2172,7 +2466,7 @@ mod tests {
 
     #[test]
     fn the_week_in_view_runs_from_the_week_start_for_seven_days() {
-        crate::locale_time::set_first_weekday_for_test(chrono::Weekday::Mon);
+        mailrs_client::locale_time::set_first_weekday_for_test(chrono::Weekday::Mon);
         assert_eq!(
             in_view(ViewKind::Week, d(2026, 9, 30)),
             Some((d(2026, 9, 28), d(2026, 10, 4)))
@@ -2337,6 +2631,7 @@ mod tests {
     #[test]
     fn delegated_microsoft_shared_mailboxes_are_omitted_from_the_calendar_sidebar() {
         let primary = Account {
+            mail_off: false,
             id: 1,
             email: "you@example.com".into(),
             state: AccountState::Ok,
@@ -2344,6 +2639,7 @@ mod tests {
             provider_name: Some("Microsoft 365".into()),
         };
         let shared_accounts = Account {
+            mail_off: false,
             id: 2,
             email: "accounts@example.org".into(),
             state: AccountState::Ok,
@@ -2351,6 +2647,7 @@ mod tests {
             provider_name: Some("Microsoft 365".into()),
         };
         let refused_org = Account {
+            mail_off: false,
             id: 3,
             email: "locked@corp.example".into(),
             state: AccountState::Ok,

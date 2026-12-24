@@ -46,6 +46,15 @@ pub(super) struct MicrosoftState {
     /// removals and arrivals still reach the store while it pages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbox_repair: Option<Left>,
+    /// Each folder's total and unread count at the last listing, kept so a
+    /// restart can tell which folders changed while the app was closed.
+    #[serde(default)]
+    pub counts: BTreeMap<String, (u64, u64)>,
+    /// The folders a person opened. A folder read once because its counts
+    /// changed has a link in `folders` too, and is not one of them. `None`
+    /// in a state from before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followed: Option<BTreeSet<String>>,
 }
 
 impl MicrosoftState {
@@ -98,9 +107,11 @@ impl<G: GraphApi> Microsoft<G> {
 
     /// Restores any previously followed non-role folders recorded in the
     /// persisted sync state so custom folders keep syncing across restarts.
+    /// An older state names them by their links alone.
     fn restore_followed(&self, state: &MicrosoftState) {
         let mut known = self.known();
-        for folder_id in state.folders.keys() {
+        let linked = || state.folders.keys().cloned().collect();
+        for folder_id in &state.followed.clone().unwrap_or_else(linked) {
             let is_role = known.roles.values().any(|role_id| role_id == folder_id);
             if !is_role && known.names.contains_key(folder_id) {
                 known.followed.insert(folder_id.clone());
@@ -116,18 +127,37 @@ impl<G: GraphApi> Microsoft<G> {
     }
 
     pub(super) async fn feed(&self, since: Option<&SyncState>) -> Result<Changes, BackendError> {
-        let Some(since) = since else {
-            let synced = self.synced().await?;
+        let state = since.map(MicrosoftState::read).transpose()?;
+        if let Some(state) = &state {
+            let listed = self.known().listed;
+            if !listed {
+                // After a restart the saved counts are what the first
+                // listing compares with, so mail a rule filed while the
+                // app was closed still arrives.
+                {
+                    let mut known = self.known();
+                    for (id, (total, unread)) in &state.counts {
+                        known.totals.insert(id.clone(), *total);
+                        known.unreads.insert(id.clone(), *unread);
+                    }
+                }
+                self.list_mailboxes().await?;
+            } else if self.relist_due() {
+                // The folder counts say which other folders got mail. A
+                // failed listing leaves the last known folders and counts,
+                // so the Inbox and the role folders are still read.
+                if let Err(err) = self.list_mailboxes().await {
+                    tracing::warn!(%err, "listing the folders failed; using the last listing");
+                }
+            }
+            self.restore_followed(state);
+        }
+        let synced = self.synced().await?;
+        let Some(mut state) = state else {
             let out = self.feed_start(synced).await?;
             self.note_poll_ok();
             return Ok(out);
         };
-        let mut state = MicrosoftState::read(since)?;
-        if !self.known().listed {
-            self.list_mailboxes().await?;
-        }
-        self.restore_followed(&state);
-        let synced = self.synced().await?;
         let inbox = self.known().roles.get(&Role::Inbox).cloned();
         let repairing = inbox.as_deref().filter(|_| !state.whole_inbox);
         let mut repair_changes = Vec::new();
@@ -188,35 +218,37 @@ impl<G: GraphApi> Microsoft<G> {
         let mut due_folders = due.folders;
         let mut probed_counts: Vec<(String, u64, u64)> = Vec::new();
         if due.probe_counts {
-            let page = self
-                .graph()
-                .folders(None, None)
-                .await
-                .map_err(|err| self.map_graph_err(err))?;
-            let synced_set: HashSet<&str> = synced.iter().map(String::as_str).collect();
-            let known = self.known();
-            for folder in page.value {
-                if !synced_set.contains(folder.id.as_str())
-                    || Some(&folder.id) == inbox.as_ref()
-                {
-                    continue;
-                }
-                let changed = known.totals.get(&folder.id) != Some(&folder.total_item_count)
-                    || known.unreads.get(&folder.id) != Some(&folder.unread_item_count);
-                if changed {
-                    probed_counts.push((
-                        folder.id.clone(),
-                        folder.total_item_count,
-                        folder.unread_item_count,
-                    ));
-                    if !due_folders.contains(&folder.id) {
-                        due_folders.push(folder.id);
+            match self.graph().folders(None, None).await {
+                Ok(page) => {
+                    let known = self.known();
+                    for folder in page.value {
+                        if !synced.contains(&folder.id) || Some(&folder.id) == inbox.as_ref() {
+                            continue;
+                        }
+                        let changed = known.totals.get(&folder.id)
+                            != Some(&folder.total_item_count)
+                            || known.unreads.get(&folder.id) != Some(&folder.unread_item_count);
+                        if changed {
+                            probed_counts.push((
+                                folder.id.clone(),
+                                folder.total_item_count,
+                                folder.unread_item_count,
+                            ));
+                            if !due_folders.contains(&folder.id) {
+                                due_folders.push(folder.id);
+                            }
+                        }
                     }
+                }
+                // As with the listing above, the Inbox is still read.
+                Err(err) => {
+                    tracing::warn!(%err, "counting the folders failed; looking at the Inbox alone");
                 }
             }
         }
         let (mut removed, mut present) = (Vec::new(), Vec::new());
         let mut inbox_caught_up = false;
+        let mut read_to_the_end = Vec::new();
         let mut active = Vec::with_capacity(due_folders.len());
         for folder in due_folders {
             let start = state.folders.get(&folder).cloned();
@@ -240,8 +272,13 @@ impl<G: GraphApi> Microsoft<G> {
             if Some(&folder) == inbox.as_ref() {
                 inbox_caught_up = matches!(left, Left::Delta(_));
             }
+            if matches!(left, Left::Delta(_)) {
+                read_to_the_end.push(folder.clone());
+            }
             state.folders.insert(folder, left.link());
         }
+        // A folder deleted elsewhere: stop following it and list the folders
+        // again, so the store drops it.
         if !batch.gone.is_empty() {
             tracing::warn!(
                 count = batch.gone.len(),
@@ -252,8 +289,7 @@ impl<G: GraphApi> Microsoft<G> {
                 for folder in &batch.gone {
                     state.folders.remove(folder);
                     known.followed.remove(folder);
-                    known.totals.remove(folder);
-                    known.unreads.remove(folder);
+                    known.moved.remove(folder);
                 }
             }
             self.list_mailboxes().await?;
@@ -276,6 +312,9 @@ impl<G: GraphApi> Microsoft<G> {
         // non-Inbox folders on retry.
         let mut changes = repair_changes;
         changes.extend(self.changes_from(removed, present).await?);
+        // A folder marked by its counts is read once; a later change to
+        // them marks it again.
+        self.known().moved.retain(|f| !read_to_the_end.contains(f));
         if due.slow {
             self.slow_poll_done(due.requested);
         } else if due.probe_counts {
@@ -301,14 +340,32 @@ impl<G: GraphApi> Microsoft<G> {
                 }
                 restarted.whole_inbox = state.whole_inbox;
                 restarted.inbox_repair = state.inbox_repair;
+                restarted.counts = self.counts();
+                restarted.followed = Some(self.known().followed.clone());
                 restarted.written()
             }
             None => {
                 state.days = Some(days);
+                state.counts = self.counts();
+                state.followed = Some(self.known().followed.clone());
                 state.written()
             }
         };
         Ok(Changes { changes, state })
+    }
+
+    fn counts(&self) -> BTreeMap<String, (u64, u64)> {
+        let known = self.known();
+        known
+            .totals
+            .iter()
+            .map(|(id, total)| {
+                (
+                    id.clone(),
+                    (*total, known.unreads.get(id).copied().unwrap_or(0)),
+                )
+            })
+            .collect()
     }
 
     /// Where every synced folder stands now, with no changes: each first
@@ -318,6 +375,8 @@ impl<G: GraphApi> Microsoft<G> {
         let mut state = MicrosoftState {
             days: Some(self.settings().window_days),
             whole_inbox: true,
+            counts: self.counts(),
+            followed: Some(self.known().followed.clone()),
             ..MicrosoftState::default()
         };
         let inbox = self.known().roles.get(&Role::Inbox).cloned();
@@ -364,8 +423,7 @@ impl<G: GraphApi> Microsoft<G> {
                     DeltaQuery {
                         folder: entry.folder.clone(),
                         link: entry.link.clone(),
-                        received_since: (entry.link.is_none() && !is_inbox)
-                            .then(|| since.clone()),
+                        received_since: (entry.link.is_none() && !is_inbox).then(|| since.clone()),
                     }
                 })
                 .collect();
@@ -503,6 +561,12 @@ impl<G: GraphApi> Microsoft<G> {
                     changes.extend(self.restated(&message, &now_in));
                 }
                 Err(GraphError::NotFound) => changes.push(RemoteChange::Deleted { id }),
+                // Quarantined after it was stored: it left the folder that
+                // reported it and cannot be read, so the store drops it.
+                Err(GraphError::AccessDenied { code }) => {
+                    super::fetch::skipped(&code);
+                    changes.push(RemoteChange::Deleted { id });
+                }
                 Err(err) => return Err(self.map_graph_err(err)),
             }
         }

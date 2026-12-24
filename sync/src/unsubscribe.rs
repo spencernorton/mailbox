@@ -27,18 +27,66 @@ pub enum Unsubscribe {
     BodyLink(String),
 }
 
-/// Words a link uses when it takes the reader off a list, in the two
-/// languages the owner reads. They match what a sender wrote, not what
-/// Penguin Mail says, so they stay here rather than in the po files.
-const LEAVING: [&str; 8] = [
+/// Words a link uses when it takes the reader off a list, in the
+/// languages Penguin Mail is translated into. They match what a sender
+/// wrote, not what Penguin Mail says, so they stay here rather than in the
+/// po files. All lower case.
+const LEAVING: &[&str] = &[
     "unsubscribe",
     "opt out",
     "opt-out",
     "manage preferences",
     "email preferences",
+    // Portuguese
     "cancelar subscrição",
     "anular subscrição",
     "deixar de receber",
+    "cancelar inscrição",
+    "descadastrar",
+    // German
+    "abbestellen",
+    "abmelden",
+    "austragen",
+    // Spanish
+    "darse de baja",
+    "darte de baja",
+    "cancelar suscripción",
+    "anular suscripción",
+    // French
+    "désabonner",
+    "désinscri",
+    // Italian
+    "disiscriviti",
+    "annulla l'iscrizione",
+    "cancella l'iscrizione",
+    // Polish
+    "wypisz się",
+    "zrezygnuj z subskrypcji",
+    // Romanian
+    "dezabona",
+    // Turkish
+    "abonelikten çık",
+    // Indonesian
+    "berhenti berlangganan",
+    // Vietnamese
+    "hủy đăng ký",
+    // Greek
+    "κατάργηση εγγραφής",
+    // Russian and Ukrainian
+    "отписаться",
+    "відписатися",
+    // Japanese
+    "配信停止",
+    "購読解除",
+    // Korean
+    "수신거부",
+    "수신 거부",
+    "구독 취소",
+    // Chinese
+    "退订",
+    "退訂",
+    "取消订阅",
+    "取消訂閱",
 ];
 
 /// The longest subject a request keeps from the header, in characters.
@@ -82,7 +130,8 @@ pub fn choose(header: &str, one_click: bool) -> Option<Unsubscribe> {
 fn web_link(link: &str) -> bool {
     !link.chars().any(|c| c.is_whitespace() || c.is_control())
         && url::Url::parse(link).is_ok_and(|url| {
-            matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(|h| !h.is_empty())
+            matches!(url.scheme(), "http" | "https")
+                && url.host_str().is_some_and(|h| !h.is_empty())
         })
 }
 
@@ -217,6 +266,30 @@ pub fn choose_with_body(
         .or_else(|| html.and_then(body_link).map(Unsubscribe::BodyLink))
 }
 
+/// How many bytes of a link's words are read. What reads as leaving a list
+/// is a few words, and the cap keeps a mail of unclosed links from costing
+/// one pass over the rest of the message for each.
+const LINK_WORDS: usize = 300;
+
+/// Where the words of the link that opened before `at` end in `lower`: at
+/// the `</a` that closes it or the next `<a` that opens another, whichever
+/// is first, and in any case within [`LINK_WORDS`] bytes.
+fn link_words_end(lower: &str, at: usize) -> usize {
+    let mut limit = (at + LINK_WORDS).min(lower.len());
+    while !lower.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    let window = &lower[at..limit];
+    let opens = window.match_indices("<a").map(|(i, _)| i).find(|i| {
+        matches!(window[i + 2..].chars().next(), Some(c) if c.is_ascii_whitespace() || c == '>')
+    });
+    at + [window.find("</a"), opens]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(window.len())
+}
+
 /// The first web link in `html` whose text or description reads as
 /// leaving a list.
 ///
@@ -240,7 +313,7 @@ fn body_link(html: &str) -> Option<String> {
         };
         let tag = &html[open + 2..open + shut];
         at = open + shut + 1;
-        let end = lower[at..].find("</a").map_or(html.len(), |i| at + i);
+        let end = link_words_end(&lower, at);
         let Some(href) = attribute(tag, "href") else {
             continue;
         };
@@ -569,6 +642,28 @@ mod tests {
         }
     }
 
+    /// A mail made of links that never close used to cost one pass over the
+    /// rest of the message per link, so a megabyte froze the window.
+    #[test]
+    fn a_body_of_unclosed_links_is_searched_in_one_pass() {
+        let html = "<a href=http://a>".repeat(50_000);
+        let started = std::time::Instant::now();
+        assert_eq!(choose_with_body(None, false, Some(&html)), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_words_of_a_link_stop_at_the_next_link() {
+        let html = format!(
+            "<a href=\"http://x.example/a\">Shop <a href=\"http://x.example/out\">Unsubscribe</a> {}",
+            "z".repeat(1000)
+        );
+        assert_eq!(
+            choose_with_body(None, false, Some(&html)),
+            Some(Unsubscribe::BodyLink("http://x.example/out".into()))
+        );
+    }
+
     #[test]
     fn a_broken_body_link_is_skipped() {
         let html = r#"<a href="https:// oops www.news.example/out">Unsubscribe</a>
@@ -577,6 +672,18 @@ mod tests {
             choose_with_body(None, false, Some(html)),
             Some(Unsubscribe::BodyLink("https://news.example/out?u=9".into()))
         );
+    }
+
+    #[test]
+    fn a_body_link_can_read_as_leaving_in_german() {
+        for words in ["Newsletter abbestellen", "Hier abmelden"] {
+            let html = format!(r#"<a href="https://news.example/out?u=9">{words}</a>"#);
+            assert_eq!(
+                choose_with_body(None, false, Some(&html)),
+                Some(Unsubscribe::BodyLink("https://news.example/out?u=9".into())),
+                "{words}"
+            );
+        }
     }
 
     #[test]
@@ -616,5 +723,34 @@ mod tests {
                 "HTTPS://shop.example/o?a=1&b=2".into()
             ))
         );
+    }
+
+    /// Each translated language finds its own unsubscribe link.
+    #[test]
+    fn a_body_link_can_read_as_leaving_in_each_translated_language() {
+        for words in [
+            "Darse de baja",
+            "Se désabonner",
+            "Disiscriviti",
+            "Wypisz się",
+            "Dezabonare",
+            "Abonelikten çık",
+            "Berhenti berlangganan",
+            "Hủy đăng ký",
+            "Κατάργηση εγγραφής",
+            "Отписаться",
+            "Відписатися",
+            "配信停止はこちら",
+            "수신거부",
+            "退订",
+            "取消訂閱",
+        ] {
+            let html = format!(r#"<a href="https://news.example/out?u=9">{words}</a>"#);
+            assert_eq!(
+                choose_with_body(None, false, Some(&html)),
+                Some(Unsubscribe::BodyLink("https://news.example/out?u=9".into())),
+                "{words}"
+            );
+        }
     }
 }

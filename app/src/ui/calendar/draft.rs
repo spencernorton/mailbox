@@ -200,13 +200,33 @@ pub fn type_title(choice: TypeChoice) -> String {
     }
 }
 
+/// The call service a calendar's own server makes a link with when an
+/// event asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnCalls {
+    Meet,
+    Teams,
+}
+
+impl OwnCalls {
+    /// The service `calendar` offers: Microsoft Teams or Google Meet, as its
+    /// provider lists it, and none on any other calendar.
+    pub fn of(calendar: &Calendar) -> Option<OwnCalls> {
+        if calendar.supports_teams {
+            Some(OwnCalls::Teams)
+        } else {
+            calendar.supports_meet.then_some(OwnCalls::Meet)
+        }
+    }
+}
+
 /// The call the person asked for in the editor's Meeting row.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Meeting {
     #[default]
     None,
-    /// The account's own server makes the link on save (`Offers::own_calls`).
-    Own,
+    /// The calendar's own server makes the link on save.
+    Own(OwnCalls),
     /// A provider's link, written into the place or the notes on save.
     Link(String),
 }
@@ -242,6 +262,10 @@ pub struct Draft {
     pub private: bool,
     pub color: Option<String>,
     pub meeting: Meeting,
+    /// Whether the person picked `meeting` themselves. Until they do, a new
+    /// invitation follows the account's Teams default
+    /// ([`Draft::settle_meeting`]).
+    pub meeting_picked: bool,
     /// An ordinary event, out of office or focus time. A working location
     /// or a birthday never reaches the editor.
     pub kind: Kind,
@@ -264,6 +288,12 @@ pub struct Draft {
 }
 
 impl Draft {
+    /// The zone the event's times are read in: its own, or the reader's
+    /// when its own is not one this app knows.
+    pub fn shown_zone(&self) -> Tz {
+        self.zone.parse().unwrap_or(self.view_zone)
+    }
+
     /// A new event on `calendar`, from `start` to `end`.
     pub fn new(
         account_id: AccountId,
@@ -296,6 +326,7 @@ impl Draft {
             private: false,
             color: None,
             meeting: Meeting::None,
+            meeting_picked: false,
             kind: Kind::Event,
             provider: None,
             attachments: Vec::new(),
@@ -336,10 +367,12 @@ impl Draft {
             private: event.private,
             color: event.color.clone(),
             // A call the event's waiting create or save asks for.
-            meeting: match event.meet_request {
-                Some(_) => Meeting::Own,
-                None => Meeting::None,
+            meeting: match (event.teams_request, &event.meet_request) {
+                (true, _) => Meeting::Own(OwnCalls::Teams),
+                (false, Some(_)) => Meeting::Own(OwnCalls::Meet),
+                (false, None) => Meeting::None,
             },
+            meeting_picked: false,
             kind: event.kind.clone(),
             provider: None,
             attachments: event.attachments.clone().unwrap_or_default(),
@@ -355,9 +388,14 @@ impl Draft {
         }
     }
 
-    /// Tags the draft with its account's provider.
+    /// Tags the draft with its account's provider. An event an older
+    /// Mailbox queued for Outlook asks for its call as Google's do, and
+    /// Outlook makes a Teams meeting of it.
     pub fn with_provider(mut self, provider: Option<Provider>) -> Self {
         self.provider = provider;
+        if provider == Some(Provider::Microsoft) && self.meeting == Meeting::Own(OwnCalls::Meet) {
+            self.meeting = Meeting::Own(OwnCalls::Teams);
+        }
         self
     }
 
@@ -419,6 +457,7 @@ impl Draft {
             private: event.private,
             color: same_account.then(|| event.color.clone()).flatten(),
             meeting: Meeting::None,
+            meeting_picked: false,
             kind,
             provider,
             attachments: Vec::new(),
@@ -432,6 +471,49 @@ impl Draft {
             },
             view_zone,
         }
+    }
+
+    /// The call service the draft can ask its server for: the one its
+    /// `calendar` offers, or the one a waiting event asked for there
+    /// already, whose calendar may not have been read since an update.
+    pub fn own_calls(&self, calendar: Option<&Calendar>) -> Option<OwnCalls> {
+        let asked = || match self
+            .before()
+            .filter(|b| b.calendar == self.calendar)?
+            .meeting
+        {
+            Meeting::Own(own) => Some(own),
+            _ => None,
+        };
+        calendar.and_then(OwnCalls::of).or_else(asked)
+    }
+
+    /// Fits the meeting to `own`, the call service the draft's calendar
+    /// offers. A call of the server's own follows a change of calendar to
+    /// the new one's service, and goes where there is none. Until the
+    /// person picks, a new invitation has a Teams meeting where its account
+    /// adds them by default (`teams_default`), unless its place or notes
+    /// already hold a call: no event gets two.
+    pub fn settle_meeting(&mut self, own: Option<OwnCalls>, teams_default: bool) {
+        if self.is_new() && !self.meeting_picked {
+            let wanted = teams_default
+                && own == Some(OwnCalls::Teams)
+                && self.kind == Kind::Event
+                && !self.guests.is_empty()
+                && mailrs_client::meeting::join_of(None, &self.place, &self.notes).is_none();
+            self.meeting = match wanted {
+                true => Meeting::Own(OwnCalls::Teams),
+                false => Meeting::None,
+            };
+        } else if matches!(self.meeting, Meeting::Own(_)) {
+            self.meeting = own.map_or(Meeting::None, Meeting::Own);
+        }
+    }
+
+    /// Takes the person's own pick of a meeting.
+    pub fn pick_meeting(&mut self, meeting: Meeting) {
+        self.meeting = meeting;
+        self.meeting_picked = true;
     }
 
     /// The Show As availability this draft represents.
@@ -519,23 +601,91 @@ impl Draft {
         self.base.is_none()
     }
 
-    /// The zone in which the editor reads and writes the draft's dates.
-    pub fn date_zone(&self) -> Tz {
+    // ---- The date and time rows ----
+
+    /// The zone the date and time rows read in: the event's own, or UTC
+    /// for an all-day event, which is a run of calendar days with no zone
+    /// and is held as midnights of UTC.
+    pub fn rows_zone(&self) -> Tz {
         if self.all_day {
             Tz::UTC
         } else {
-            self.zone.parse().unwrap_or(self.view_zone)
+            self.shown_zone()
         }
     }
 
-    /// The last date of an all-day span is the date before its exclusive end.
-    pub fn end_date(&self) -> NaiveDate {
+    pub fn start_day(&self) -> NaiveDate {
+        local_day(self.start, self.rows_zone())
+    }
+
+    pub fn start_clock(&self) -> NaiveTime {
+        local_clock(self.start, self.rows_zone())
+    }
+
+    /// The day the end row shows. An all-day event's stored end is the
+    /// midnight after its last day, so the row shows the day before it.
+    pub fn end_day(&self) -> NaiveDate {
         let end = if self.all_day {
-            (self.end - 1).max(self.start)
+            (self.end - DAY).max(self.start)
         } else {
             self.end
         };
-        local_day(end, self.date_zone())
+        local_day(end, self.rows_zone())
+    }
+
+    pub fn end_clock(&self) -> NaiveTime {
+        local_clock(self.end, self.rows_zone())
+    }
+
+    fn at(&self, day: NaiveDate, clock: NaiveTime, fallback: EpochMillis) -> EpochMillis {
+        mailrs_domain::calendar::local::instant(&self.rows_zone(), day.and_time(clock))
+            .unwrap_or(fallback)
+    }
+
+    pub fn pick_start_day(&mut self, day: NaiveDate) {
+        let at = self.at(day, self.start_clock(), self.start);
+        self.set_start(at);
+    }
+
+    pub fn pick_start_clock(&mut self, clock: NaiveTime) {
+        let at = self.at(self.start_day(), clock, self.start);
+        self.set_start(at);
+    }
+
+    pub fn pick_end_day(&mut self, day: NaiveDate) {
+        let at = self.at(day, self.end_clock(), self.end);
+        self.set_end(if self.all_day { at + DAY } else { at });
+    }
+
+    /// An end time before the start means the next day.
+    pub fn pick_end_clock(&mut self, clock: NaiveTime) {
+        let day = self.end_day();
+        let mut at = self.at(day, clock, self.end);
+        if at < self.start {
+            at = self.at(day.succ_opt().unwrap_or(day), clock, self.end);
+        }
+        self.set_end(at);
+    }
+
+    /// Reads the event in `zone`, keeping the clock times on screen: 10:00
+    /// in Lisbon becomes 10:00 in New York, and the guests get that hour.
+    pub fn set_zone(&mut self, zone: Tz) {
+        if !self.all_day {
+            let from = self.shown_zone();
+            let wall = |at: EpochMillis| {
+                chrono::DateTime::from_timestamp_millis(at)
+                    .unwrap_or_default()
+                    .with_timezone(&from)
+                    .naive_local()
+            };
+            let moved = |at: EpochMillis| {
+                mailrs_domain::calendar::local::instant(&zone, wall(at)).unwrap_or(at)
+            };
+            let (start, end) = (moved(self.start), moved(self.end));
+            self.start = start;
+            self.end = end.max(start);
+        }
+        self.zone = zone.name().to_string();
     }
 
     /// Moves the start and takes the end along, keeping the length.
@@ -545,9 +695,15 @@ impl Draft {
         self.end = at + length;
     }
 
-    /// Moves the end, never before the start.
+    /// Moves the end, never before the start, and an all-day event's not
+    /// before the end of its first day.
     pub fn set_end(&mut self, at: EpochMillis) {
-        self.end = at.max(self.start);
+        let first = if self.all_day {
+            self.start + DAY
+        } else {
+            self.start
+        };
+        self.end = at.max(first);
     }
 
     /// Both ends at once, as a drag sets them.
@@ -581,9 +737,10 @@ impl Draft {
         if !on && self.zone.parse::<Tz>().is_ok_and(|z| z == Tz::UTC) {
             self.zone = self.view_zone.name().to_string();
         }
-        let first = local_day(self.start, self.view_zone);
+        let zone = self.shown_zone();
+        let first = local_day(self.start, zone);
         if on {
-            let last = local_day((self.end - 1).max(self.start), self.view_zone);
+            let last = local_day((self.end - 1).max(self.start), zone);
             self.start = utc_midnight(first);
             self.end = utc_midnight(last) + DAY;
         } else {
@@ -592,8 +749,7 @@ impl Draft {
                 .unwrap_or_default()
                 .date_naive();
             let nine = first.and_time(NaiveTime::from_hms_opt(9, 0, 0).expect("09:00 exists"));
-            self.start = self
-                .view_zone
+            self.start = zone
                 .from_local_datetime(&nine)
                 .earliest()
                 .map_or(self.start, |t| t.timestamp_millis());
@@ -609,8 +765,8 @@ impl Draft {
     /// uninvited.
     pub fn add_guests(&mut self, text: &str) -> Vec<String> {
         let mut refused = Vec::new();
-        for address in crate::compose::parse_recipients(text) {
-            if !crate::compose::is_address(&address.email) {
+        for address in mailrs_client::compose::parse_recipients(text) {
+            if !mailrs_client::compose::is_address(&address.email) {
                 refused.push(address.email);
             } else if !self
                 .guests
@@ -782,8 +938,44 @@ impl Draft {
         self.guests.iter().any(|guest| !guest.me)
     }
 
+    /// Whether a new event holds more than where and when it goes and the
+    /// title its type fills in, so that dropping it loses something.
+    pub fn carries_anything(&self) -> bool {
+        let blank = Draft {
+            title: type_title(self.type_choice()),
+            repeat: Repeat::Never,
+            place: String::new(),
+            guests: Vec::new(),
+            reminders: None,
+            notes: String::new(),
+            busy: true,
+            status: Status::Confirmed,
+            private: false,
+            color: None,
+            meeting: Meeting::None,
+            meeting_picked: false,
+            attachments: Vec::new(),
+            ..self.clone()
+        };
+        *self != blank
+    }
+
     pub fn can_save(&self) -> bool {
         !self.title.trim().is_empty()
+    }
+
+    /// The Repeats row's menu for the start day, and the choice it shows.
+    /// With `carry`, the draft's choice follows the start day, as when the
+    /// person picks another date.
+    pub fn repeat_choices(&mut self, carry: bool) -> (Vec<Repeat>, Repeat) {
+        let day = self.start_day();
+        if carry {
+            self.repeat = self.repeat.carried(day);
+        }
+        (
+            mailrs_domain::calendar::repeat::presets(day),
+            self.repeat.clone(),
+        )
     }
 
     pub fn rule_changed(&self) -> bool {
@@ -791,9 +983,10 @@ impl Draft {
     }
 
     /// The event the draft stands for. A new one takes `new_id`; the
-    /// account's own call link is asked for under `meet_request`, or the
-    /// request a waiting event already holds, when the person picked
-    /// [`Meeting::Own`] and the event has none yet.
+    /// calendar's own call link is asked for when the meeting is
+    /// [`Meeting::Own`] and the event has none yet: Google Meet under
+    /// `meet_request`, or the request a waiting event already holds, and
+    /// Teams by `Event::teams_request`.
     ///
     /// On someone else's event the account is only a guest of ([`limited`]),
     /// only the guest's reminders, colour and busy change, since Google
@@ -848,8 +1041,13 @@ impl Draft {
         // A call already asked for keeps its request, so the provider
         // makes it once.
         let asked = event.meet_request.take();
-        event.meet_request = (self.meeting == Meeting::Own && event.conference.is_none())
+        let own = match self.meeting {
+            Meeting::Own(own) if event.conference.is_none() => Some(own),
+            _ => None,
+        };
+        event.meet_request = (own == Some(OwnCalls::Meet))
             .then(|| asked.unwrap_or_else(|| meet_request.to_string()));
+        event.teams_request = own == Some(OwnCalls::Teams);
         event.kind = self.kind.clone();
         event.attachments = self.attachments_known.then(|| self.attachments.clone());
         if event.kind.decline().is_some() && self.provider != Some(Provider::Microsoft) {
@@ -858,6 +1056,7 @@ impl Draft {
             event.guests.clear();
             event.place.clear();
             event.meet_request = None;
+            event.teams_request = false;
             event.all_day = false;
             event.busy = true;
             event.status = Status::Confirmed;
@@ -899,7 +1098,7 @@ impl Draft {
     /// several `RRULE` lines) never rebuilds: it holds what it was opened
     /// with whatever day the series moves to.
     fn rules(&self) -> Vec<String> {
-        let zone = self.date_zone();
+        let zone = self.rows_zone();
         let day = local_day(self.start, zone);
         let follows_day = matches!(
             self.repeat,
@@ -945,11 +1144,16 @@ pub fn reaches_guests(before: &Draft, after: &Draft) -> bool {
 /// The zone the desktop is set to, for a new draft nothing else names one
 /// for. `Tz::UTC` when GLib's own identifier does not parse as one.
 pub fn local_zone() -> Tz {
-    gtk::glib::TimeZone::local()
-        .identifier()
-        .as_str()
-        .parse()
-        .unwrap_or(Tz::UTC)
+    // GLib names Windows' zones as the registry does, not as IANA, and
+    // macOS' link whole; the calendar's own reader knows both.
+    mailrs_domain::calendar::local::current()
+}
+
+fn local_clock(at: EpochMillis, zone: Tz) -> NaiveTime {
+    chrono::DateTime::from_timestamp_millis(at)
+        .unwrap_or_default()
+        .with_timezone(&zone)
+        .time()
 }
 
 fn local_day(at: EpochMillis, zone: Tz) -> NaiveDate {
@@ -974,7 +1178,7 @@ pub fn default_calendar(
     writable: &[(AccountId, String, Calendar)],
     last: Option<&str>,
 ) -> Option<(AccountId, Calendar)> {
-    crate::settings::preferred_calendar(writable, None, last)
+    mailrs_client::settings::preferred_calendar(writable, None, last)
 }
 
 /// An explicit task default can use any writable calendar of that account.
@@ -983,7 +1187,7 @@ pub fn preferred_calendar(
     preferred: Option<&str>,
     last: Option<&str>,
 ) -> Option<(AccountId, Calendar)> {
-    crate::settings::preferred_calendar(writable, preferred, last)
+    mailrs_client::settings::preferred_calendar(writable, preferred, last)
 }
 
 /// Whether someone else organizes the event and the account is only a
@@ -1206,6 +1410,7 @@ mod tests {
                 method: ReminderMethod::Notification,
             }],
             all_day_reminders: None,
+            ..Default::default()
         }
     }
 
@@ -1499,7 +1704,7 @@ mod tests {
 
     #[test]
     fn the_guests_see_a_meeting_asked_for() {
-        assert!(reaches(|d| d.meeting = Meeting::Own));
+        assert!(reaches(|d| d.meeting = Meeting::Own(OwnCalls::Meet)));
         assert!(reaches(
             |d| d.meeting = Meeting::Link("https://zoom.us/j/1".into())
         ));
@@ -1604,9 +1809,9 @@ mod tests {
     fn a_timed_event_dropped_on_the_all_day_row_is_written_all_day_in_utc() {
         let mut draft = Draft::open(&weekly(), &weekly().event.rules, Lisbon);
         draft.land(utc_midnight(24), utc_midnight(25), true);
-        assert_eq!(draft.date_zone(), Tz::UTC);
+        assert_eq!(draft.rows_zone(), Tz::UTC);
         assert_eq!(
-            draft.end_date(),
+            draft.end_day(),
             NaiveDate::from_ymd_opt(2026, 9, 24).unwrap()
         );
         let event = draft.to_event("new", "meet");
@@ -1646,6 +1851,157 @@ mod tests {
             (event.start, event.zone.as_str()),
             (at(24, 9, 0), "Europe/Lisbon")
         );
+    }
+
+    fn clock(h: u32, m: u32) -> NaiveTime {
+        NaiveTime::from_hms_opt(h, m, 0).unwrap()
+    }
+
+    /// A new event on the 24th from 10:00 to 11:00 on a calendar in `zone`.
+    fn draft_in(zone: Tz) -> Draft {
+        let calendar = Calendar {
+            zone: zone.name().into(),
+            ..personal()
+        };
+        let local = |h| {
+            zone.from_local_datetime(&day(24).and_hms_opt(h, 0, 0).unwrap())
+                .single()
+                .unwrap()
+                .timestamp_millis()
+        };
+        Draft::new(1, &calendar, local(10), local(11), zone)
+    }
+
+    const ZONES: [Tz; 4] = [
+        chrono_tz::America::New_York,
+        chrono_tz::Europe::Berlin,
+        Lisbon,
+        chrono_tz::Asia::Tokyo,
+    ];
+
+    #[test]
+    fn an_all_day_event_shows_its_first_and_last_day_in_every_zone() {
+        for zone in ZONES {
+            let mut draft = draft_in(zone);
+            draft.set_all_day(true);
+            assert_eq!(
+                (draft.start_day(), draft.end_day()),
+                (day(24), day(24)),
+                "{zone}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_end_day_picked_for_an_all_day_event_is_its_last_day() {
+        for zone in ZONES {
+            let mut draft = draft_in(zone);
+            draft.set_all_day(true);
+            draft.pick_end_day(day(26));
+            assert_eq!(
+                (draft.start, draft.end),
+                (utc_midnight(24), utc_midnight(27)),
+                "{zone}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_all_day_end_before_the_start_still_covers_one_day() {
+        let mut draft = draft_in(Lisbon);
+        draft.set_all_day(true);
+        draft.pick_end_day(day(20));
+        assert_eq!(
+            (draft.start, draft.end),
+            (utc_midnight(24), utc_midnight(25))
+        );
+    }
+
+    #[test]
+    fn a_start_day_picked_for_an_all_day_event_keeps_the_day_across_a_clock_change() {
+        // January's winter clock must not leak into a July date.
+        let berlin = chrono_tz::Europe::Berlin;
+        let january = berlin
+            .with_ymd_and_hms(2026, 1, 15, 10, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let mut draft = Draft::new(1, &personal(), january, january + HOUR, berlin);
+        draft.set_all_day(true);
+        draft.pick_start_day(NaiveDate::from_ymd_opt(2026, 7, 14).unwrap());
+        let july = NaiveDate::from_ymd_opt(2026, 7, 14)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        assert_eq!((draft.start, draft.end), (july, july + DAY));
+    }
+
+    #[test]
+    fn changing_the_zone_keeps_the_clock_times_and_moves_the_event() {
+        let new_york = chrono_tz::America::New_York;
+        let mut draft = fresh();
+        draft.set_zone(new_york);
+        assert_eq!(
+            (draft.start_clock(), draft.end_clock()),
+            (clock(15, 0), clock(16, 0))
+        );
+        let there = new_york
+            .with_ymd_and_hms(2026, 9, 23, 15, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let event = draft.to_event("new", "meet");
+        assert_eq!(
+            (event.start, event.end, event.zone.as_str()),
+            (there, there + HOUR, "America/New_York")
+        );
+    }
+
+    #[test]
+    fn opening_an_occurrence_someone_moved_does_not_change_its_rule() {
+        // The second Tuesday of each month, one of them moved to a Thursday.
+        let mut o = weekly();
+        let mut event = (*o.event).clone();
+        event.rules = vec!["RRULE:FREQ=MONTHLY;BYDAY=2TU".into()];
+        o.event = Arc::new(event);
+        (o.start, o.end) = (at(24, 15, 0), at(24, 16, 0));
+        let rules = ["RRULE:FREQ=MONTHLY;BYDAY=2TU".to_string()];
+        let mut draft = Draft::open(&o, &rules, Lisbon);
+        draft.repeat_choices(false);
+        assert!(!draft.rule_changed());
+        draft.repeat_choices(true);
+        assert!(
+            draft.rule_changed(),
+            "picking a start date does carry the choice"
+        );
+    }
+
+    #[test]
+    fn the_editor_reads_the_computers_zone_from_the_domains_own_lookup() {
+        // GLib names a Windows zone as the registry does, and the calendar
+        // would read it as UTC.
+        mailrs_domain::calendar::local::pinned(chrono_tz::America::New_York, || {
+            assert_eq!(local_zone(), chrono_tz::America::New_York);
+        });
+    }
+
+    #[test]
+    fn an_end_time_before_the_start_means_the_next_day() {
+        let mut draft = fresh();
+        draft.pick_start_clock(clock(22, 0));
+        draft.pick_end_clock(clock(2, 0));
+        assert_eq!((draft.end_day(), draft.end_clock()), (day(24), clock(2, 0)));
+        draft.pick_end_day(day(24));
+        assert_eq!((draft.start, draft.end), (at(23, 22, 0), at(24, 2, 0)));
+    }
+
+    #[test]
+    fn an_end_day_before_the_start_never_saves_an_event_that_ends_first() {
+        let mut draft = fresh();
+        draft.pick_end_day(day(20));
+        assert!(draft.end >= draft.start);
     }
 
     #[test]
@@ -1774,9 +2130,33 @@ mod tests {
     }
 
     #[test]
+    fn a_new_event_carries_nothing_until_the_person_puts_something_in() {
+        let mut draft = fresh();
+        assert!(!draft.carries_anything());
+        // A slot, a whole day and a type are only where it starts.
+        draft.land(utc_midnight(24), utc_midnight(25), true);
+        draft.set_type(TypeChoice::OutOfOffice);
+        assert_eq!(draft.title, type_title(TypeChoice::OutOfOffice));
+        assert!(!draft.carries_anything());
+        let puts: [fn(&mut Draft); 6] = [
+            |d| d.title = "Lunch".into(),
+            |d| d.place = "Room 2".into(),
+            |d| d.notes = "Agenda".into(),
+            |d| assert!(d.add_guests("ann@example.com").is_empty()),
+            |d| d.repeat = Repeat::EveryDay,
+            |d| d.pick_meeting(Meeting::Own(OwnCalls::Meet)),
+        ];
+        for put in puts {
+            let mut draft = fresh();
+            put(&mut draft);
+            assert!(draft.carries_anything(), "{draft:?}");
+        }
+    }
+
+    #[test]
     fn meet_is_asked_for_only_when_the_event_has_no_link() {
         let mut draft = fresh();
-        draft.meeting = Meeting::Own;
+        draft.meeting = Meeting::Own(OwnCalls::Meet);
         assert_eq!(
             draft.to_event("pmnew", "pmmeet").meet_request.as_deref(),
             Some("pmmeet")
@@ -1785,8 +2165,95 @@ mod tests {
         Arc::make_mut(&mut linked.event).conference =
             Some("https://meet.google.com/abc-defg-hij".into());
         let mut draft = Draft::open(&linked, &linked.event.rules, Lisbon);
-        draft.meeting = Meeting::Own;
+        draft.meeting = Meeting::Own(OwnCalls::Meet);
         assert_eq!(draft.to_event("pmnew", "pmmeet").meet_request, None);
+        draft.meeting = Meeting::Own(OwnCalls::Teams);
+        assert!(!draft.to_event("pmnew", "pmmeet").teams_request);
+    }
+
+    /// Google takes a Meet request and Outlook a Teams one, never both.
+    #[test]
+    fn a_call_is_asked_for_the_way_its_service_takes_it() {
+        let mut draft = fresh();
+        for (own, asked) in [
+            (OwnCalls::Meet, (Some("pmmeet"), false)),
+            (OwnCalls::Teams, (None, true)),
+        ] {
+            draft.pick_meeting(Meeting::Own(own));
+            let event = draft.to_event("pmnew", "pmmeet");
+            assert_eq!((event.meet_request.as_deref(), event.teams_request), asked);
+        }
+    }
+
+    /// Outlook's calendar on Microsoft 365, which makes Teams meetings.
+    fn microsoft_365() -> Calendar {
+        Calendar {
+            id: "cal-1".into(),
+            supports_teams: true,
+            ..personal()
+        }
+    }
+
+    #[test]
+    fn a_new_invitation_has_a_teams_meeting_until_the_person_picks() {
+        let teams = OwnCalls::of(&microsoft_365());
+        assert_eq!(teams, Some(OwnCalls::Teams));
+        let settled = |draft: &mut Draft, default| {
+            draft.settle_meeting(teams, default);
+            draft.meeting.clone()
+        };
+        let mut draft = Draft::new(1, &microsoft_365(), at(23, 15, 0), at(23, 16, 0), Lisbon);
+        assert_eq!(settled(&mut draft, true), Meeting::None, "nobody to meet");
+        draft.add_guests("ann@example.com");
+        assert_eq!(settled(&mut draft, false), Meeting::None, "turned off");
+        assert_eq!(
+            settled(&mut draft, true),
+            Meeting::Own(OwnCalls::Teams),
+            "an invitation"
+        );
+        assert!(draft.to_event("pmnew", "pmmeet").teams_request);
+        draft.guests.clear();
+        assert_eq!(settled(&mut draft, true), Meeting::None);
+        // What the person picks stays, whoever comes or goes.
+        draft.pick_meeting(Meeting::Own(OwnCalls::Teams));
+        assert_eq!(settled(&mut draft, true), Meeting::Own(OwnCalls::Teams));
+        draft.add_guests("ann@example.com");
+        draft.pick_meeting(Meeting::None);
+        assert_eq!(settled(&mut draft, true), Meeting::None);
+        assert!(!draft.to_event("pmnew", "pmmeet").teams_request);
+    }
+
+    #[test]
+    fn an_invitation_with_a_call_of_its_own_gets_no_second_one() {
+        let teams = OwnCalls::of(&microsoft_365());
+        let mut draft = Draft::new(1, &microsoft_365(), at(23, 15, 0), at(23, 16, 0), Lisbon);
+        draft.add_guests("ann@example.com");
+        draft.place = "https://zoom.us/j/1".into();
+        draft.settle_meeting(teams, true);
+        assert_eq!(draft.meeting, Meeting::None);
+        // A copy of a Teams meeting holds the first one's join block.
+        draft.place.clear();
+        draft.notes = "Join: https://teams.microsoft.com/l/meetup-join/19%3a1".into();
+        draft.settle_meeting(teams, true);
+        assert_eq!(draft.meeting, Meeting::None);
+        draft.notes = "Agenda: https://example.com/a".into();
+        draft.settle_meeting(teams, true);
+        assert_eq!(draft.meeting, Meeting::Own(OwnCalls::Teams));
+    }
+
+    #[test]
+    fn an_own_call_follows_the_calendar_to_its_service() {
+        let mut draft = fresh();
+        draft.pick_meeting(Meeting::Own(OwnCalls::Meet));
+        draft.settle_meeting(Some(OwnCalls::Teams), false);
+        assert_eq!(draft.meeting, Meeting::Own(OwnCalls::Teams));
+        draft.settle_meeting(None, false);
+        assert_eq!(draft.meeting, Meeting::None);
+        // A provider's link belongs to no calendar.
+        let link = Meeting::Link("https://zoom.us/j/1".into());
+        draft.pick_meeting(link.clone());
+        draft.settle_meeting(None, true);
+        assert_eq!(draft.meeting, link);
     }
 
     /// A new event still waiting to go out, whose create asks for a call.
@@ -1804,7 +2271,10 @@ mod tests {
     fn a_waiting_call_shows_as_picked_and_goes_only_when_the_pick_changes() {
         let lunch = waiting_with_a_call();
         let mut draft = Draft::open(&lunch, &[], Lisbon);
-        assert_eq!(draft.meeting, Meeting::Own);
+        assert_eq!(draft.meeting, Meeting::Own(OwnCalls::Meet));
+        // Its calendar may not have been read since an update added what
+        // calls it offers, and the event has asked already.
+        assert_eq!(draft.own_calls(Some(&personal())), Some(OwnCalls::Meet));
         // A new title or a drag keeps the call it asked for, under its
         // own request, so the provider makes one call.
         draft.title = "Lunch with Ana".into();
@@ -1819,6 +2289,31 @@ mod tests {
         assert_eq!(event.place, "https://zoom.us/j/1");
         draft.meeting = Meeting::None;
         assert_eq!(draft.to_event("pmnew", "pmmeet").meet_request, None);
+    }
+
+    #[test]
+    fn a_waiting_teams_call_stays_through_a_drag_and_goes_with_the_pick() {
+        let mut lunch = waiting_with_a_call();
+        let event = Arc::make_mut(&mut lunch.event);
+        event.meet_request = None;
+        event.teams_request = true;
+        let mut draft = Draft::open(&lunch, &[], Lisbon);
+        draft.land(at(24, 12, 0), at(24, 13, 0), false);
+        assert!(draft.to_event("pmnew", "pmmeet").teams_request);
+        draft.pick_meeting(Meeting::None);
+        assert!(!draft.to_event("pmnew", "pmmeet").teams_request);
+    }
+
+    /// A create an older Mailbox queued for Outlook asks under
+    /// `meet_request`; opened and saved, it still asks once, for Teams.
+    #[test]
+    fn an_older_waiting_call_on_outlook_is_a_teams_one() {
+        let lunch = waiting_with_a_call();
+        let draft = Draft::open(&lunch, &[], Lisbon).with_provider(Some(Provider::Microsoft));
+        assert_eq!(draft.meeting, Meeting::Own(OwnCalls::Teams));
+        assert_eq!(draft.before().unwrap().meeting, draft.meeting);
+        let event = draft.to_event("pmnew", "pmmeet");
+        assert_eq!((event.meet_request, event.teams_request), (None, true));
     }
 
     #[test]
@@ -1880,7 +2375,7 @@ mod tests {
         assert_eq!(event.description, notes);
         assert_eq!(event.place, "Room 2 · https://zoom.us/j/1");
         assert_eq!(
-            crate::meeting::join(&event).map(|join| join.url),
+            mailrs_client::meeting::join(&event).map(|join| join.url),
             Some("https://zoom.us/j/1".into())
         );
         // Notes the person edited take the line, as on a new event.
@@ -2360,7 +2855,7 @@ mod tests {
         let mut draft = fresh();
         draft.add_guests("ann@example.com");
         draft.place = "Lisbon".into();
-        draft.meeting = Meeting::Own;
+        draft.meeting = Meeting::Own(OwnCalls::Meet);
         draft.set_type(TypeChoice::OutOfOffice);
         let event = draft.to_event("pm0new", "req1");
         assert!(matches!(
@@ -2454,6 +2949,15 @@ mod tests {
             order,
             ["Personal", "Birthdays", "Family", "Work", "Design team"]
         );
+    }
+
+    #[test]
+    fn an_unknown_zone_shows_as_the_one_its_times_are_read_in() {
+        let mut draft = Draft::new(1, &personal(), at(23, 9, 0), at(23, 10, 0), Lisbon);
+        draft.zone = "America/New_York".into();
+        assert_eq!(draft.shown_zone().name(), "America/New_York");
+        draft.zone = "Pacific Standard Time".into();
+        assert_eq!(draft.shown_zone(), Lisbon);
     }
 
     #[test]
@@ -2648,7 +3152,10 @@ mod tests {
         let tentative = draft.to_event("id1", "req1");
         assert!(tentative.busy);
         assert_eq!(tentative.status, Status::Tentative);
-        assert_eq!(Availability::from_event(&tentative), Availability::Tentative);
+        assert_eq!(
+            Availability::from_event(&tentative),
+            Availability::Tentative
+        );
 
         draft.set_availability(Availability::OutOfOffice);
         assert_eq!(draft.availability(), Availability::OutOfOffice);

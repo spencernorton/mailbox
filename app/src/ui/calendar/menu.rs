@@ -18,7 +18,8 @@ use mailrs_domain::translate::{fill, gettext};
 use mailrs_domain::{AccountId, EpochMillis, Provider};
 
 use super::draft::{self, Availability, Editing, TypeChoice};
-use super::words;
+use crate::ui::safe_popover::safe_popup;
+use mailrs_client::calendar_words as words;
 
 /// The eleven Google event color names, in [`EVENT_COLORS`] order.
 pub(super) fn event_color_names() -> Vec<String> {
@@ -259,7 +260,7 @@ where
             &[("place", event.place.trim())],
         ));
     }
-    if let Some(join) = crate::meeting::join(event)
+    if let Some(join) = mailrs_client::meeting::join(event)
         && !event.place.contains(&join.url)
     {
         lines.push(fill(&gettext("Meeting link: {url}"), &[("url", &join.url)]));
@@ -441,7 +442,7 @@ impl EventMenu {
         let model = build_event_menu(&plan);
         self.popover.set_menu_model(Some(&model));
         point_popover(&self.popover, anchor, point);
-        self.popover.popup();
+        let _ = safe_popup(&self.popover);
     }
 
     fn install_actions(self: &Rc<Self>, plan: &EventMenuPlan) {
@@ -798,7 +799,7 @@ impl SlotMenu {
         let model = build_slot_menu(&plan);
         self.popover.set_menu_model(Some(&model));
         point_popover(&self.popover, anchor, Some((x, y)));
-        self.popover.popup();
+        let _ = safe_popup(&self.popover);
     }
 
     fn install_actions(self: &Rc<Self>) {

@@ -11,7 +11,7 @@ use mailrs_store::calendar as store;
 use super::{Connected, Harness, harness, imap_harness};
 use crate::calendar_copy::event_change::{Changed, Choice, EventChange, Undo};
 use crate::calendar_copy::{
-    CalendarCopy, LIST_EVERY, READ_EVERY_OPEN, READ_EVERY_TRAY, new_event_id,
+    CalendarCopy, LIST_EVERY, MOST_FAULTS, READ_EVERY_OPEN, READ_EVERY_TRAY, new_event_id,
 };
 use crate::settings::Permitted;
 
@@ -34,6 +34,7 @@ fn calendar(id: &str, primary: bool) -> Calendar {
         hidden: false,
         reminders: Vec::new(),
         all_day_reminders: None,
+        ..Default::default()
     }
 }
 
@@ -169,13 +170,19 @@ async fn without_any_calendar_permission_the_refresh_says_so() {
 #[tokio::test]
 async fn a_failed_refresh_waits_for_the_cadence() {
     let h = harness().await;
-    h.fake.fail_call("calendar.calendarList.list", 0, mailrs_gmail::GmailError::NeedsReauth);
+    h.fake.fail_call(
+        "calendar.calendarList.list",
+        0,
+        mailrs_gmail::GmailError::NeedsReauth,
+    );
     let copy = copy(&h);
     let accounts = [h.account_id];
     let lists = || h.fake.usage().calls_to("calendar.calendarList.list");
     copy.refresh_due(&accounts, NOW, true).await.unwrap();
     assert_eq!(lists(), 1);
-    copy.refresh_due(&accounts, NOW + 15_000, true).await.unwrap();
+    copy.refresh_due(&accounts, NOW + 15_000, true)
+        .await
+        .unwrap();
     assert_eq!(lists(), 1, "the next tick leaves the account alone");
     copy.refresh_due(&accounts, NOW + READ_EVERY_OPEN, true)
         .await
@@ -536,6 +543,47 @@ async fn a_network_failure_keeps_the_rest_of_the_queue_in_order() {
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+/// A server that answers one change with a 500 every time would hold every
+/// later change for good. The change is refused in the end and the person
+/// hears of it; being offline or asked to slow down never counts.
+#[tokio::test]
+async fn a_change_the_server_fails_on_every_time_lets_the_next_one_go() {
+    let h = harness().await;
+    h.fake
+        .with(|s| s.calendars = vec![calendar("primary", true)]);
+    let copy = copy(&h);
+    copy.refresh(h.account_id, NOW).await.unwrap();
+    for id in ["one", "two"] {
+        copy.save(h.account_id, event("primary", id)).await.unwrap();
+    }
+    let fail = |err| h.fake.fail_call("calendar.events.insert", 0, err);
+    let fault = || mailrs_gmail::GmailError::Http {
+        status: 500,
+        body: "backend error".into(),
+    };
+    for _ in 1..MOST_FAULTS {
+        fail(fault());
+        assert!(copy.send(h.account_id).await.is_err());
+    }
+    fail(mailrs_gmail::GmailError::Network("gone".into()));
+    assert!(copy.send(h.account_id).await.is_err());
+    fail(mailrs_gmail::GmailError::RateLimited { retry_after: None });
+    assert!(copy.send(h.account_id).await.is_err());
+    assert_eq!(queue(&h).await.len(), 2, "both still wait");
+
+    fail(fault());
+    let turned_down = copy.send(h.account_id).await.unwrap();
+
+    assert_eq!(turned_down.len(), 1);
+    assert_eq!(turned_down[0].event, "one");
+    assert!(turned_down[0].reason.is_some());
+    assert!(queue(&h).await.is_empty());
+    assert!(
+        h.fake
+            .with(|s| s.calendar_events.iter().any(|e| e.id == "two"))
     );
 }
 

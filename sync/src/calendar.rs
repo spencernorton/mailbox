@@ -87,8 +87,9 @@ pub struct Added {
     /// Where each event sits, in the order the file listed them, for
     /// Show in Calendar.
     pub spots: Vec<Spot>,
-    /// Events the file lists that could not go: no UID to match on, or no
-    /// start time.
+    /// The UID of each event in `spots`, in the same order.
+    pub uids: Vec<String>,
+    /// Events the file lists that could not go: no start time.
     pub skipped: usize,
 }
 
@@ -202,18 +203,79 @@ impl<A: Accounts> Calendar<A> {
         calendar: Option<&str>,
         events: &[Invitation],
     ) -> Result<Permitted<Added>, SyncError> {
+        self.import_where(account_id, calendar, events, false).await
+    }
+
+    /// As [`Self::import`] for an event the person did not ask to keep:
+    /// one the server already holds under its UID is left as it is.
+    pub async fn add_new(
+        &self,
+        account_id: AccountId,
+        calendar: Option<&str>,
+        events: &[Invitation],
+    ) -> Result<Permitted<Added>, SyncError> {
+        self.import_where(account_id, calendar, events, true).await
+    }
+
+    async fn import_where(
+        &self,
+        account_id: AccountId,
+        calendar: Option<&str>,
+        events: &[Invitation],
+        only_new: bool,
+    ) -> Result<Permitted<Added>, SyncError> {
         let service = self.calendar(account_id)?;
         if let Permitted::NeedsPermission = self.ready(account_id).await? {
             return Ok(Permitted::NeedsPermission);
         }
         let target = self.target(account_id, calendar).await?;
-        let mut saved = Vec::new();
+        let mut saved: Vec<model::Event> = Vec::new();
         let mut skipped = 0;
+        let mut seen = std::collections::HashSet::new();
+        let mut made = Vec::new();
         for invitation in events {
-            let Some(event) = invitation.to_event(&target.id, &target.zone) else {
-                skipped += 1;
+            match invitation.to_event(&target.id, &target.zone) {
+                Some(event) => made.push(event),
+                None => skipped += 1,
+            }
+        }
+        // A series goes on first, and then each date of it the file
+        // changed, whichever the file lists first.
+        made.sort_by_key(|event| event.original_start.is_some());
+        for event in made {
+            // Identical events share an id and would be one event on the calendar.
+            if !seen.insert((event.uid.clone(), event.original_start)) {
                 continue;
-            };
+            }
+            // A changed date is saved against the series this file put on.
+            if let Some(original) = event.original_start
+                && let Some(series) = saved
+                    .iter()
+                    .find(|s| s.uid == event.uid && s.original_start.is_none())
+            {
+                let one = model::Event {
+                    id: model::occurrence_id(series, original),
+                    series: Some(series.id.clone()),
+                    ..event
+                };
+                match service
+                    .put_event(&one, None, false, model::Notify::Nobody)
+                    .await
+                {
+                    Ok(made) => saved.push(made),
+                    Err(BackendError::NeedsPermission) => return Ok(Permitted::NeedsPermission),
+                    Err(err) => return Err(err.into()),
+                }
+                continue;
+            }
+            if only_new {
+                match service.holds_uid(&event.calendar, &event.uid).await {
+                    Ok(false) => {}
+                    Ok(true) => continue,
+                    Err(BackendError::NeedsPermission) => return Ok(Permitted::NeedsPermission),
+                    Err(err) => return Err(err.into()),
+                }
+            }
             match service.import_event(&event).await {
                 Ok(made) => saved.push(made),
                 Err(BackendError::NeedsPermission) => return Ok(Permitted::NeedsPermission),
@@ -233,9 +295,11 @@ impl<A: Accounts> Calendar<A> {
                 start: event.start,
             })
             .collect();
+        let uids = saved.iter().map(|event| event.uid.clone()).collect();
         Ok(Permitted::Done(Added {
             calendar: target.name,
             spots,
+            uids,
             skipped,
         }))
     }

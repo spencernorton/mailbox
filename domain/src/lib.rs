@@ -8,14 +8,18 @@ use serde::{Deserialize, Serialize};
 use crate::mailbox::keyword;
 use crate::translate::gettext;
 
+pub mod booking;
 pub mod brand;
 pub mod calendar;
 pub mod category;
+pub mod contact;
 mod folder;
 pub mod invitation;
 mod location;
 pub mod mailbox;
+pub mod net;
 pub mod query;
+pub mod security;
 pub mod sign_in_page;
 pub mod smart;
 pub mod subject;
@@ -67,10 +71,13 @@ pub enum AccountState {
     /// A Gmail account on the IMAP route that downloaded as much as Gmail
     /// allows in a day. It tries again later.
     DownloadLimit,
+    /// A server showed a certificate the system does not trust. The
+    /// account waits for the person to review it.
+    NeedsCertificate,
 }
 
 impl AccountState {
-    pub const ALL: [AccountState; 8] = [
+    pub const ALL: [AccountState; 9] = [
         AccountState::Ok,
         AccountState::Bootstrapping,
         AccountState::NeedsReauth,
@@ -79,6 +86,7 @@ impl AccountState {
         AccountState::Stopped,
         AccountState::WaitingForKeyring,
         AccountState::DownloadLimit,
+        AccountState::NeedsCertificate,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -91,6 +99,7 @@ impl AccountState {
             AccountState::Stopped => "stopped",
             AccountState::WaitingForKeyring => "waiting_for_keyring",
             AccountState::DownloadLimit => "download_limit",
+            AccountState::NeedsCertificate => "needs_certificate",
         }
     }
 }
@@ -120,9 +129,20 @@ pub struct Account {
     /// comes from its provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_name: Option<String>,
+    /// A Google account added for its calendar and contacts beside a mail
+    /// account at the same address. It never reads or sends mail, so every
+    /// mail path leaves it out and a lookup by address finds the other one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mail_off: bool,
 }
 
 impl Account {
+    /// Whether the account reads and sends mail: its provider carries mail
+    /// and the person did not add it for its calendar alone.
+    pub fn serves_mail(&self) -> bool {
+        self.provider.serves_mail() && !self.mail_off
+    }
+
     /// Who serves the account's mail, in the words the window and the
     /// assistant use: "Gmail", or the provider an IMAP account was added
     /// under. A brand, so it is not translated.
@@ -140,7 +160,18 @@ impl Account {
 pub fn mail_accounts(accounts: &[Account]) -> Vec<Account> {
     accounts
         .iter()
-        .filter(|account| account.provider.serves_mail())
+        .filter(|account| account.serves_mail())
+        .cloned()
+        .collect()
+}
+
+/// The accounts the person signed in to: every one but the holder of the
+/// calendars subscribed to by link ([`Provider::Feeds`]). Preferences, the
+/// account pickers and the assistant list these.
+pub fn signed_in_accounts(accounts: &[Account]) -> Vec<Account> {
+    accounts
+        .iter()
+        .filter(|account| account.provider.is_account())
         .cloned()
         .collect()
 }
@@ -536,6 +567,21 @@ pub struct ThreadSummary {
     /// metadata does not say whether a message has a calendar part.
     #[serde(default)]
     pub invitation: bool,
+    /// The newest booking of the thread, as a list row shows it. Boxed, so
+    /// a row with none pays one pointer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub booking: Option<Box<booking::Brief>>,
+    /// The wrapper the thread's newest message arrived in,
+    /// as the store learned it when that message's body was first read. A
+    /// message nobody has opened has none yet, since the list's metadata
+    /// does not say how a message is wrapped. The wrapper is not checked.
+    #[serde(default)]
+    pub protection: Option<Protection>,
+    /// What the receiving server's headers said about that message's
+    /// transport and sender, as learned with the wrapper. Those are the
+    /// server's word; the message itself proves none of it.
+    #[serde(default)]
+    pub security: Option<security::Security>,
     /// A Send Later row: its preview says when it goes, so the row shows
     /// no date of its own.
     #[serde(default)]
@@ -569,6 +615,93 @@ impl ListFilter {
         (!self.unread || row.unread)
             && (!self.flagged || row.starred)
             && (!self.attachments || row.has_attachments)
+    }
+}
+
+/// What a mailbox list sorts on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SortBy {
+    /// The newest message, sent or received.
+    #[default]
+    Date,
+    /// The newest message received, so a reply of one's own leaves the
+    /// conversation where it was.
+    Received,
+    From,
+    Subject,
+}
+
+impl SortBy {
+    /// Whether the order is by a date rather than a text.
+    pub fn dated(self) -> bool {
+        matches!(self, SortBy::Date | SortBy::Received)
+    }
+}
+
+/// How a stored mailbox is ordered. `reversed` puts the other end first:
+/// oldest instead of newest, or Z to A instead of A to Z. Keeping the
+/// flag, not a direction, means changing the field keeps the choice
+/// "first option" or "second option" under Order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListSort {
+    pub by: SortBy,
+    pub reversed: bool,
+}
+
+impl ListSort {
+    /// Newest first, the order every list had before sorting existed.
+    pub fn is_default(self) -> bool {
+        self == ListSort::default()
+    }
+
+    /// Whether the first row has the largest key: newest first, or Z to A.
+    pub fn descending(self) -> bool {
+        self.by.dated() != self.reversed
+    }
+
+    /// Whether ties on the key go by ascending account and id. Reversing
+    /// the list reverses its ties too, so the store can read the date
+    /// index backwards and compare the text orders as one row value.
+    pub fn ids_ascending(self) -> bool {
+        !self.reversed
+    }
+
+    /// The row's sort key for the text orders: the text in lowercase,
+    /// compared as UTF-8 bytes. "Ana" and "ana" tie, but an accented
+    /// letter sorts after "z": "élia" comes after "zed".
+    pub fn text(self, row: &ThreadSummary) -> String {
+        match self.by {
+            SortBy::Date | SortBy::Received => String::new(),
+            SortBy::From => row.from.to_lowercase(),
+            SortBy::Subject => row.subject.to_lowercase(),
+        }
+    }
+
+    /// Where `a` sits against `b` in a list in this order, ties broken
+    /// as the store breaks them.
+    pub fn cmp(self, a: &ThreadSummary, b: &ThreadSummary) -> std::cmp::Ordering {
+        let id = |row: &ThreadSummary| row.message_id.clone().unwrap_or_else(|| row.id.clone());
+        let key = match self.by {
+            // The store dates a row by the message its order goes by.
+            SortBy::Date | SortBy::Received => a.last_message_at.cmp(&b.last_message_at),
+            _ => self.text(a).cmp(&self.text(b)),
+        };
+        let key = if self.descending() {
+            key.reverse()
+        } else {
+            key
+        };
+        let ids = a
+            .account_id
+            .cmp(&b.account_id)
+            .then_with(|| id(a).cmp(&id(b)));
+        key.then(if self.ids_ascending() {
+            ids
+        } else {
+            ids.reverse()
+        })
     }
 }
 
@@ -609,6 +742,41 @@ pub struct Provenance {
     /// message says nothing either way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encrypted: Option<bool>,
+    /// What the receiving provider's own `Authentication-Results` header
+    /// said. `None` means a cache from before this was read; `Some` with
+    /// nothing in it means the message had no such header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authentication: Option<Authentication>,
+    /// The newest `Received` lines, topmost first. Read when a body is
+    /// fetched and judged against the account's server then; not stored
+    /// with the body.
+    #[serde(skip)]
+    pub hops: Vec<Hop>,
+}
+
+/// One `Received` line: the server that wrote it and whether it says the
+/// hop used TLS. `None` when its protocol says nothing either way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hop {
+    pub by: String,
+    pub tls: Option<bool>,
+}
+
+/// The part of `Authentication-Results` that says who signed a message:
+/// the server that wrote the header and the domains whose DKIM passed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Authentication {
+    pub server: Option<String>,
+    pub dkim: Vec<String>,
+    /// A `dkim=fail` clause, and no pass, was in the header.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dkim_failed: bool,
+    /// What the header says of SPF and DMARC: `Some(true)` for a pass,
+    /// `Some(false)` for a fail or softfail, `None` for anything else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spf: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dmarc: Option<bool>,
 }
 
 impl Provenance {
@@ -622,6 +790,13 @@ impl Provenance {
         self.delivered_to.is_some() && self.reply_to.is_some()
     }
 
+    /// Takes those headers from `fresh`, which read them from the whole
+    /// message, and keeps the rest.
+    pub fn take_outer_headers(&mut self, fresh: &Provenance) {
+        self.delivered_to.clone_from(&fresh.delivered_to);
+        self.reply_to.clone_from(&fresh.reply_to);
+    }
+
     /// Whether there is no provenance or delivery-header cache state to store.
     pub fn is_empty(&self) -> bool {
         self.mailed_by.is_none()
@@ -629,6 +804,7 @@ impl Provenance {
             && self.encrypted.is_none()
             && self.delivered_to.is_none()
             && self.reply_to.is_none()
+            && self.authentication.is_none()
     }
 }
 
@@ -677,6 +853,30 @@ pub struct MessageBody {
     /// The receipt this message is, when it is one.
     #[serde(default)]
     pub read_report: Option<ReadReport>,
+}
+
+impl MessageBody {
+    /// The places in `attachments` of the files a forward or a reopened
+    /// draft sends on. A file inside an attached message (its part path
+    /// starts with that message's and a dot) travels in the message's own
+    /// file, so listing it again would send it twice.
+    pub fn files_to_carry(&self) -> Vec<usize> {
+        let messages: Vec<&str> = self
+            .attachments
+            .iter()
+            .filter(|a| a.mime_type == "message/rfc822")
+            .map(|a| a.part_id.as_str())
+            .collect();
+        (0..self.attachments.len())
+            .filter(|&i| {
+                let part = self.attachments[i].part_id.as_str();
+                !messages.iter().any(|m| {
+                    part.strip_prefix(m)
+                        .is_some_and(|rest| rest.starts_with('.'))
+                })
+            })
+            .collect()
+    }
 }
 
 /// What a message arrived wrapped in: a signature beside the message, or
@@ -761,11 +961,19 @@ pub struct Filter {
     /// again from the Rules dialog turns it back on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub off: bool,
+    /// Rules after this one leave a message it matched alone. Only
+    /// Outlook's "stop processing more rules" says so; no other kind of
+    /// rule stops the ones after it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_processing: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FilterCriteria {
+    /// A sender's domain, matched on its label boundary rather than as text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_domain: Option<SenderDomain>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -791,6 +999,46 @@ pub struct FilterCriteria {
     /// as Gmail sends it, since the app only carries it over on an edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_comparison: Option<String>,
+}
+
+/// A sender domain and whether its child domains also match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SenderDomain {
+    pub domain: String,
+    pub include_subdomains: bool,
+}
+
+impl SenderDomain {
+    pub fn parse(domain: &str, include_subdomains: bool) -> Option<Self> {
+        let domain = domain.trim().to_ascii_lowercase();
+        let valid = !domain.is_empty()
+            && domain.len() <= 253
+            && domain.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            });
+        valid.then_some(Self {
+            domain,
+            include_subdomains,
+        })
+    }
+
+    pub fn matches(&self, email: &str) -> bool {
+        let Some(wanted) = Self::parse(&self.domain, self.include_subdomains) else {
+            return false;
+        };
+        let Some((_, domain)) = email.rsplit_once('@') else {
+            return false;
+        };
+        let domain = domain.to_ascii_lowercase();
+        domain == wanted.domain
+            || (wanted.include_subdomains && domain.ends_with(&format!(".{}", wanted.domain)))
+    }
 }
 
 /// What a rule does to the mail it matches, in mail sets: the sets it
@@ -823,6 +1071,7 @@ impl Filter {
             },
             read_only: false,
             off: false,
+            stop_processing: false,
         }
     }
 }
@@ -989,6 +1238,7 @@ pub(crate) mod tests {
     #[test]
     fn an_account_names_who_serves_it() {
         let gmail = crate::Account {
+            mail_off: false,
             id: 1,
             email: "me@gmail.com".into(),
             state: crate::AccountState::Ok,
@@ -1012,6 +1262,7 @@ pub(crate) mod tests {
     #[test]
     fn mail_accounts_leave_out_a_calendar_account_and_keep_the_order() {
         let account = |id, provider| crate::Account {
+            mail_off: false,
             id,
             email: format!("{id}@example.org"),
             state: crate::AccountState::Ok,

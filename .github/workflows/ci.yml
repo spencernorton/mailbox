@@ -54,7 +54,7 @@ jobs:
       - name: Clippy
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo clippy -p mailrs --all-targets --locked --features packaging-norvi -- -D warnings
+          cargo clippy -p mailrs -p mailrs-client --all-targets --locked --features mailrs/packaging-norvi -- -D warnings
           cargo clippy -p mailrs-cli --all-targets --locked --features packaging-norvi -- -D warnings
       - name: Translations, release list and metadata
         run: |

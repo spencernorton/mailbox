@@ -61,11 +61,11 @@ pub fn save_calendars(conn: &Connection, account_id: AccountId, list: &[Calendar
     }
     for calendar in list {
         conn.execute(
-            "INSERT INTO calendars (account_id, id, name, color, access, zone, is_primary, shown, reminders) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+            "INSERT INTO calendars (account_id, id, name, color, access, zone, is_primary, shown, reminders, supports_teams, supports_meet) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
              ON CONFLICT (account_id, id) DO UPDATE SET name = excluded.name, color = excluded.color, \
              access = excluded.access, zone = excluded.zone, is_primary = excluded.is_primary, \
-             reminders = excluded.reminders",
+             reminders = excluded.reminders, supports_teams = excluded.supports_teams, supports_meet = excluded.supports_meet",
             params![
                 account_id,
                 calendar.id,
@@ -76,6 +76,8 @@ pub fn save_calendars(conn: &Connection, account_id: AccountId, list: &[Calendar
                 calendar.primary,
                 calendar.shown,
                 reminders_text(calendar),
+                calendar.supports_teams,
+                calendar.supports_meet,
             ],
         )?;
     }
@@ -85,7 +87,7 @@ pub fn save_calendars(conn: &Connection, account_id: AccountId, list: &[Calendar
 pub fn calendars(conn: &Connection, account_id: AccountId) -> Result<Vec<Calendar>> {
     let mut stmt = conn.prepare(
         "SELECT id, name, COALESCE(own_color, color), access, zone, is_primary, shown, reminders, \
-         COALESCE(provider_hidden, 0) \
+         COALESCE(provider_hidden, 0), supports_teams, supports_meet \
          FROM calendars WHERE account_id = ?1 ORDER BY is_primary DESC, name",
     )?;
     let rows = stmt.query_map(params![account_id], |row| {
@@ -101,6 +103,8 @@ pub fn calendars(conn: &Connection, account_id: AccountId) -> Result<Vec<Calenda
             reminders,
             all_day_reminders,
             hidden: row.get(8)?,
+            supports_teams: row.get(9)?,
+            supports_meet: row.get(10)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -287,6 +291,18 @@ pub fn save_events(
 ) -> Result<()> {
     for event in events {
         let attachments = kept_attachments(conn, account_id, event)?;
+        // Outlook names an event made from a file by a UID of its own in
+        // every answer but a lookup by UID; the row keeps the file's.
+        let kept_uid: Option<String> = conn
+            .prepare_cached(
+                "SELECT uid FROM events WHERE account_id = ?1 AND calendar = ?2 AND id = ?3",
+            )?
+            .query_row(params![account_id, event.calendar, event.id], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .filter(|uid: &String| !uid.is_empty());
+        let uid = kept_uid.as_deref().unwrap_or(&event.uid);
         conn.prepare_cached(
             "INSERT OR REPLACE INTO events (account_id, calendar, id, uid, etag, starts_at, ends_at, zone, \
              all_day, title, place, description, color, busy, status, private, organizer, my_answer, \
@@ -299,7 +315,7 @@ pub fn save_events(
             account_id,
             event.calendar,
             event.id,
-            event.uid,
+            uid,
             event.etag,
             event.start,
             event.end,
@@ -456,6 +472,18 @@ pub fn sweep(
         "DELETE FROM events WHERE account_id = ?1 AND calendar = ?2 AND pending = 0 AND seen_at < ?3",
         params![account_id, calendar, before],
     )?;
+    // A changed occurrence stored under an id made here, which the provider
+    // answered with an id of its own: the provider's row is its twin, so a
+    // waiting row that no queued change names is a leftover.
+    conn.execute(
+        "DELETE FROM events WHERE account_id = ?1 AND calendar = ?2 AND pending = 1 \
+         AND series IS NOT NULL AND original_start IS NOT NULL \
+         AND id NOT IN (SELECT event FROM calendar_changes WHERE account_id = ?1 AND calendar = ?2) \
+         AND EXISTS (SELECT 1 FROM events t WHERE t.account_id = events.account_id \
+            AND t.calendar = events.calendar AND t.series = events.series \
+            AND t.original_start = events.original_start AND t.pending = 0 AND t.id <> events.id)",
+        params![account_id, calendar],
+    )?;
     Ok(())
 }
 
@@ -463,9 +491,14 @@ const COLUMNS: &str = "e.account_id, e.calendar, e.id, e.uid, e.etag, e.starts_a
     e.all_day, e.title, e.place, e.description, e.color, e.busy, e.status, e.private, e.organizer, \
     e.my_answer, e.reminders, e.conference, e.rules, e.series, e.original_start, e.pending, e.sequence, e.kind, \
     e.attachments, \
-    CASE WHEN e.pending THEN (SELECT q.body ->> '$.meet_request' FROM calendar_changes q \
-        WHERE q.account_id = e.account_id AND q.calendar = e.calendar AND q.event = e.id \
-        AND q.kind IN ('create', 'save')) END";
+    CASE WHEN e.pending THEN (SELECT body FROM ( \
+        SELECT 0 AS turn, s.value -> '$.Save' AS body FROM calendar_holds h, json_each(h.steps) s \
+            WHERE h.account_id = e.account_id AND s.value ->> '$.Save.calendar' = e.calendar \
+            AND s.value ->> '$.Save.id' = e.id \
+        UNION ALL SELECT 1, q.body FROM calendar_changes q \
+            WHERE q.account_id = e.account_id AND q.calendar = e.calendar AND q.event = e.id \
+            AND q.kind IN ('create', 'save')) \
+        ORDER BY turn LIMIT 1) END";
 
 pub fn event(
     conn: &Connection,
@@ -533,18 +566,46 @@ fn kept_attachments(
     Ok(Some(fresh))
 }
 
-/// Writes `list` as the event's attachments in queued change `seq`'s body
-/// and in the copy's row: the queue's uploads and shares, recorded before
-/// the write goes out, so a write that fails after them does not repeat
-/// them.
+/// The attachments queued change `seq` holds now, as the person last left
+/// them. `None` when the change is gone or carries no list.
+pub fn queued_attachments(conn: &Connection, seq: i64) -> Result<Option<Vec<model::Attachment>>> {
+    let body: Option<Option<String>> = conn
+        .query_row(
+            "SELECT body FROM calendar_changes WHERE seq = ?1",
+            params![seq],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(body
+        .flatten()
+        .and_then(|body| parse::<Event>(&body).attachments))
+}
+
+/// Puts each of `uploaded`, a file the queue handled keyed by the path it
+/// waited at, in the place of the entry that still waits at that path, in
+/// queued change `seq`'s body and in the copy's row. The queue's uploads
+/// and shares are recorded before the write goes out, so a write that
+/// fails after them does not repeat them. An entry the person added or
+/// took off meanwhile is left as it stands.
 pub fn replace_attachments(
     conn: &Connection,
     account_id: AccountId,
     seq: i64,
     calendar: &str,
     id: &str,
-    list: &[model::Attachment],
+    uploaded: &[(String, model::Attachment)],
 ) -> Result<()> {
+    let follow = |list: &mut [model::Attachment]| {
+        for file in list {
+            let done = file
+                .waiting
+                .as_deref()
+                .and_then(|path| uploaded.iter().find(|(from, _)| from == path));
+            if let Some((_, done)) = done {
+                *file = done.clone();
+            }
+        }
+    };
     let body: Option<Option<String>> = conn
         .query_row(
             "SELECT body FROM calendar_changes WHERE seq = ?1",
@@ -554,19 +615,30 @@ pub fn replace_attachments(
         .optional()?;
     if let Some(body) = body.flatten() {
         let mut event: Event = parse(&body);
-        if event.attachments.is_some() {
-            event.attachments = Some(list.to_vec());
+        if let Some(list) = &mut event.attachments {
+            follow(list);
             conn.execute(
                 "UPDATE calendar_changes SET body = ?2 WHERE seq = ?1",
                 params![seq, json(&event)],
             )?;
         }
     }
-    conn.execute(
-        "UPDATE events SET attachments = ?4 WHERE account_id = ?1 AND calendar = ?2 AND id = ?3 \
-         AND attachments IS NOT NULL",
-        params![account_id, calendar, id, json(list)],
-    )?;
+    let row: Option<String> = conn
+        .query_row(
+            "SELECT attachments FROM events WHERE account_id = ?1 AND calendar = ?2 AND id = ?3 \
+             AND attachments IS NOT NULL",
+            params![account_id, calendar, id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(row) = row {
+        let mut list: Vec<model::Attachment> = parse(&row);
+        follow(&mut list);
+        conn.execute(
+            "UPDATE events SET attachments = ?4 WHERE account_id = ?1 AND calendar = ?2 AND id = ?3",
+            params![account_id, calendar, id, json(&list)],
+        )?;
+    }
     Ok(())
 }
 
@@ -729,6 +801,29 @@ pub fn occurrences(
     to: EpochMillis,
     reach: CalendarScope,
 ) -> Result<Vec<Occurrence>> {
+    read_occurrences(conn, accounts, from, to, reach, false)
+}
+
+/// [`occurrences`], with the cancelled ones in place, for the view that
+/// shows them struck out beside the rest.
+pub fn occurrences_with_cancelled(
+    conn: &Connection,
+    accounts: &[AccountId],
+    from: EpochMillis,
+    to: EpochMillis,
+    reach: CalendarScope,
+) -> Result<Vec<Occurrence>> {
+    read_occurrences(conn, accounts, from, to, reach, true)
+}
+
+fn read_occurrences(
+    conn: &Connection,
+    accounts: &[AccountId],
+    from: EpochMillis,
+    to: EpochMillis,
+    reach: CalendarScope,
+    cancelled: bool,
+) -> Result<Vec<Occurrence>> {
     let to = if to - from > MAX_RANGE {
         from + MAX_RANGE
     } else {
@@ -763,7 +858,7 @@ pub fn occurrences(
         let events: Vec<Event> = stmt
             .query_map(params![account_id, from, to, longest], read_event)?
             .collect::<rusqlite::Result<_>>()?;
-        found.extend(expand_rows(conn, account_id, events, from, to)?);
+        found.extend(expand_rows(conn, account_id, events, from, to, cancelled)?);
     }
     found.sort_by(|a, b| (a.start, &a.event.title).cmp(&(b.start, &b.event.title)));
     found.truncate(MOST_EVENTS);
@@ -772,13 +867,15 @@ pub fn occurrences(
 
 /// Turns one account's rows into their occurrences between `from` and
 /// `to`: a series gives one per repeat, a changed or cancelled occurrence
-/// takes the place of the one it names, and a cancelled row gives nothing.
+/// takes the place of the one it names, and a cancelled row gives nothing
+/// unless `cancelled` keeps it.
 fn expand_rows(
     conn: &Connection,
     account_id: AccountId,
     events: Vec<Event>,
     from: EpochMillis,
     to: EpochMillis,
+    cancelled: bool,
 ) -> Result<Vec<Occurrence>> {
     // What each changed occurrence replaces: (calendar, series, original start).
     let replaced: HashSet<(String, String, EpochMillis)> = events
@@ -787,7 +884,7 @@ fn expand_rows(
         .collect();
     let mut events: Vec<Event> = events
         .into_iter()
-        .filter(|e| e.status != Status::Cancelled)
+        .filter(|e| cancelled || e.status != Status::Cancelled)
         .collect();
     read_guests(conn, account_id, &mut events)?;
     let mut found = Vec::new();
@@ -827,7 +924,7 @@ pub fn with_uid(
     let events: Vec<Event> = stmt
         .query_map(params![account_id, uid], read_event)?
         .collect::<rusqlite::Result<_>>()?;
-    let mut found = expand_rows(conn, account_id, events, from, to)?;
+    let mut found = expand_rows(conn, account_id, events, from, to, false)?;
     found.sort_by(|a, b| (a.start, &a.event.title).cmp(&(b.start, &b.event.title)));
     Ok(found)
 }
@@ -1127,6 +1224,7 @@ fn read_guests<'e>(
 }
 
 fn read_event(row: &Row) -> rusqlite::Result<Event> {
+    let asked: Option<Event> = row.get::<_, Option<String>>(27)?.map(|body| parse(&body));
     Ok(Event {
         calendar: row.get(1)?,
         id: row.get(2)?,
@@ -1161,16 +1259,19 @@ fn read_event(row: &Row) -> rusqlite::Result<Event> {
         pending: row.get(23)?,
         sequence: row.get(24)?,
         guests: Vec::new(),
-        // A call request lives only in a queued create or save; the copy
-        // of an event still waiting carries it, so an edit keeps or drops
-        // the call on purpose.
-        meet_request: row.get(27)?,
+        // A call request lives only in a change that has not gone out: one
+        // under its Undo toast, or else a queued create or save. The copy
+        // of the event carries it, so an edit keeps or drops the call on
+        // purpose.
+        meet_request: asked.as_ref().and_then(|e| e.meet_request.clone()),
+        teams_request: asked.is_some_and(|e| e.teams_request),
         kind: row
             .get::<_, Option<String>>(25)?
             .map(|k| parse(&k))
             .unwrap_or_default(),
         attachments: row.get::<_, Option<String>>(26)?.map(|a| parse(&a)),
         kept_theirs: Vec::new(),
+        teams_refused: false,
         series_etag: String::new(),
     })
 }
@@ -2169,6 +2270,22 @@ mod tests {
         (conn, id)
     }
 
+    #[test]
+    fn a_later_save_of_an_event_keeps_the_uid_it_was_made_with() {
+        let (conn, id) = store();
+        let mut made = event("primary", "e1", MONDAY, 1);
+        made.uid = "file@x".into();
+        save_events(&conn, id, &[made.clone()], 1).unwrap();
+        made.uid = "outlooks-own".into();
+        made.title = "Renamed".into();
+        save_events(&conn, id, &[made], 2).unwrap();
+        let held = super::event(&conn, id, "primary", "e1").unwrap().unwrap();
+        assert_eq!(
+            (held.uid.as_str(), held.title.as_str()),
+            ("file@x", "Renamed")
+        );
+    }
+
     fn calendar(id: &str, primary: bool) -> Calendar {
         Calendar {
             id: id.into(),
@@ -2181,6 +2298,7 @@ mod tests {
             hidden: false,
             reminders: Vec::new(),
             all_day_reminders: None,
+            ..Default::default()
         }
     }
 
@@ -2197,6 +2315,23 @@ mod tests {
             busy: true,
             ..Event::default()
         }
+    }
+
+    #[test]
+    fn conference_support_follows_the_calendar_list() {
+        let (conn, id) = store();
+        let mut primary = calendar("primary", true);
+        primary.supports_meet = true;
+        primary.supports_teams = true;
+        save_calendars(&conn, id, std::slice::from_ref(&primary)).unwrap();
+        assert!(calendars(&conn, id).unwrap()[0].supports_teams);
+        assert!(calendars(&conn, id).unwrap()[0].supports_meet);
+
+        primary.supports_teams = false;
+        primary.supports_meet = false;
+        crate::calendar_list::refresh_calendar(&conn, id, &primary).unwrap();
+        assert!(!calendars(&conn, id).unwrap()[0].supports_teams);
+        assert!(!calendars(&conn, id).unwrap()[0].supports_meet);
     }
 
     #[test]
@@ -2473,7 +2608,8 @@ mod tests {
         enqueue(&conn, account, ChangeKind::Create, &with).unwrap();
         let seq = queued(&conn, account).unwrap()[0].seq;
         let list = vec![uploaded("1abc", true)];
-        replace_attachments(&conn, account, seq, "primary", "a", &list).unwrap();
+        let done = [("/home/me/Notes.txt".to_string(), uploaded("1abc", true))];
+        replace_attachments(&conn, account, seq, "primary", "a", &done).unwrap();
         assert_eq!(
             queued(&conn, account).unwrap()[0]
                 .body
@@ -2488,6 +2624,38 @@ mod tests {
                 .unwrap()
                 .attachments,
             Some(list)
+        );
+    }
+
+    #[test]
+    fn an_upload_leaves_alone_a_file_the_person_took_off_meanwhile() {
+        let (conn, account) = store();
+        let with = Event {
+            pending: true,
+            attachments: Some(vec![waiting_file(None)]),
+            ..event("primary", "a", 0, 1)
+        };
+        save_events(&conn, account, std::slice::from_ref(&with), 0).unwrap();
+        enqueue(&conn, account, ChangeKind::Create, &with).unwrap();
+        let seq = queued(&conn, account).unwrap()[0].seq;
+        // The person removes the file and saves while it uploads.
+        let without = Event {
+            attachments: Some(Vec::new()),
+            ..with.clone()
+        };
+        save_events(&conn, account, std::slice::from_ref(&without), 1).unwrap();
+        enqueue(&conn, account, ChangeKind::Save, &without).unwrap();
+        assert_eq!(queued_attachments(&conn, seq).unwrap(), Some(Vec::new()));
+
+        let done = [("/home/me/Notes.txt".to_string(), uploaded("1abc", true))];
+        replace_attachments(&conn, account, seq, "primary", "a", &done).unwrap();
+        assert_eq!(queued_attachments(&conn, seq).unwrap(), Some(Vec::new()));
+        assert_eq!(
+            super::event(&conn, account, "primary", "a")
+                .unwrap()
+                .unwrap()
+                .attachments,
+            Some(Vec::new())
         );
     }
 
@@ -2851,6 +3019,34 @@ mod tests {
         let found =
             occurrences(&conn, &[id], MONDAY, MONDAY + 3 * DAY, CalendarScope::Shown).unwrap();
         assert_eq!(found.len(), 2);
+    }
+
+    #[test]
+    fn a_cancelled_occurrence_shows_when_the_read_asks_for_it() {
+        let (conn, id) = store();
+        let mut standup = event("primary", "standup", MONDAY + 9 * HOUR, 1);
+        standup.rules = vec!["RRULE:FREQ=DAILY;COUNT=3".into()];
+        let mut cancelled = event("primary", "standup_tue", MONDAY + DAY + 9 * HOUR, 1);
+        cancelled.series = Some("standup".into());
+        cancelled.original_start = Some(MONDAY + DAY + 9 * HOUR);
+        cancelled.status = Status::Cancelled;
+        save_events(&conn, id, &[standup, cancelled], 0).unwrap();
+        let found = occurrences_with_cancelled(
+            &conn,
+            &[id],
+            MONDAY,
+            MONDAY + 3 * DAY,
+            CalendarScope::Shown,
+        )
+        .unwrap();
+        assert_eq!(found.len(), 3);
+        assert_eq!(
+            found
+                .iter()
+                .filter(|o| o.event.status == Status::Cancelled)
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -3345,6 +3541,68 @@ mod tests {
         assert_eq!(read.meet_request, None);
     }
 
+    /// A change under its Undo toast is not in the queue yet. What it asks
+    /// for counts all the same, before what the queued create asks for.
+    #[test]
+    fn a_change_under_its_undo_toast_says_which_call_the_event_asks_for() {
+        let (conn, id) = store();
+        let lunch = waiting_with_a_call(&conn, id);
+        let asked = |held: &Event| {
+            save_holding(&conn, id, &[Step::Save(held.clone())], &[], Notify::Guests).unwrap();
+            let read = super::event(&conn, id, "primary", "lunch").unwrap();
+            let read = read.unwrap();
+            (read.meet_request, read.teams_request)
+        };
+        let teams = Event {
+            meet_request: None,
+            teams_request: true,
+            ..lunch.clone()
+        };
+        assert_eq!(asked(&teams), (None, true));
+        let none = Event {
+            teams_request: false,
+            ..teams
+        };
+        assert_eq!(asked(&none), (None, false));
+        let other = Event {
+            id: "dinner".into(),
+            ..none
+        };
+        assert_eq!(asked(&other), (Some("r1".into()), false));
+    }
+
+    #[test]
+    fn an_edit_before_the_create_syncs_keeps_its_meeting_request() {
+        let (conn, id) = store();
+        let lunch = Event {
+            etag: String::new(),
+            pending: true,
+            teams_request: true,
+            meet_request: Some("meet-1".into()),
+            ..event("primary", "lunch", MONDAY, 1)
+        };
+        save_events(&conn, id, std::slice::from_ref(&lunch), 0).unwrap();
+        enqueue(&conn, id, ChangeKind::Create, &lunch).unwrap();
+        let read = super::event(&conn, id, "primary", "lunch").unwrap();
+        let edited = Event {
+            title: "Late lunch".into(),
+            ..read.unwrap()
+        };
+        enqueue(&conn, id, ChangeKind::Save, &edited).unwrap();
+        let rows = queued(&conn, id).unwrap();
+        let body = rows[0].body.as_ref().unwrap();
+        assert_eq!(body.title, "Late lunch");
+        assert!(body.teams_request);
+        assert_eq!(body.meet_request.as_deref(), Some("meet-1"));
+        let without = Event {
+            teams_request: false,
+            ..edited
+        };
+        enqueue(&conn, id, ChangeKind::Save, &without).unwrap();
+        let rows = queued(&conn, id).unwrap();
+        assert!(!rows[0].body.as_ref().unwrap().teams_request);
+    }
+
     /// Removing an event this computer made
     /// and never sent takes the create off the queue instead of asking
     /// the provider to delete something it never heard of.
@@ -3514,6 +3772,32 @@ mod tests {
         );
     }
 
+    /// An occurrence changed here and stored again under the provider's own
+    /// id left its first row waiting for good; a whole read drops it.
+    #[test]
+    fn sweep_drops_a_waiting_occurrence_the_provider_has_a_twin_for() {
+        let (conn, id) = store();
+        let occurrence = |row: &str, pending: bool| Event {
+            series: Some("m1".into()),
+            original_start: Some(MONDAY),
+            pending,
+            ..event("primary", row, MONDAY, 1)
+        };
+        save_events(&conn, id, &[occurrence("m1_20261019T000000Z", true)], 1).unwrap();
+        save_events(&conn, id, &[occurrence("graph-id", false)], 3).unwrap();
+        sweep(&conn, id, "primary", 2).unwrap();
+        assert!(
+            super::event(&conn, id, "primary", "m1_20261019T000000Z")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            super::event(&conn, id, "primary", "graph-id")
+                .unwrap()
+                .is_some()
+        );
+    }
+
     /// How far back a calendar's copy reaches is kept per calendar, and a
     /// refresh of the list leaves it alone.
     #[test]
@@ -3581,8 +3865,7 @@ mod tests {
         enqueue(&conn, id, ChangeKind::Create, &lunch).unwrap();
         let seq = queued(&conn, id).unwrap()[0].seq;
         let mut body: serde_json::Value = serde_json::from_str(&json(&lunch)).unwrap();
-        let fields = body.as_object_mut().unwrap();
-        assert!(fields.remove("meet_request").is_some(), "a field to lack");
+        body.as_object_mut().unwrap().remove("teams_request");
         conn.execute(
             "UPDATE calendar_changes SET body = ?2 WHERE seq = ?1",
             params![seq, body.to_string()],

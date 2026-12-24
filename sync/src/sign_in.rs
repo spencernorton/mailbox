@@ -29,7 +29,7 @@ use mailrs_domain::{
 use mailrs_gmail::OAuthClient;
 use mailrs_imap::{CheckError, ImapError};
 use mailrs_pop3::{Pop3Api, Pop3Client, Pop3Error};
-use mailrs_store::jmap::{JmapSaved, SessionOwner};
+use mailrs_store::jmap::{JmapAuth, JmapSaved, SessionOwner};
 use mailrs_store::servers::{self, Pop3Servers, Servers};
 use mailrs_store::services::{self, ServiceKind};
 use mailrs_store::{Db, StoreError, accounts};
@@ -246,24 +246,53 @@ pub async fn google_signed_in_as(
         asked,
     } = token;
     let address = email.to_string();
+    // What holds the address: a Google account to sign in again, a mail
+    // account of another provider (and its name), or nothing.
+    enum Held {
+        Google(AccountId, GmailSignIn),
+        Mail(String),
+        Free,
+    }
     let held = db
-        .read(move |c| match accounts::account_by_email(c, &address)? {
-            Some(held) if held.provider != Provider::Gmail => {
-                Ok(Err(held.provider_name().to_string()))
-            }
-            Some(held) => Ok(Ok(Some((held.id, accounts::gmail_sign_in(c, held.id)?)))),
-            None => Ok(Ok(None)),
+        .read(move |c| {
+            // A Google account added for its calendar beside a mail
+            // account of the address takes the sign-in; the mail account
+            // is not a Google account to sign in again.
+            let held = accounts::accounts_at(c, &address)?;
+            Ok(match held.iter().find(|a| a.provider == Provider::Gmail) {
+                Some(held) => Held::Google(held.id, accounts::gmail_sign_in(c, held.id)?),
+                None => match held.first() {
+                    Some(other) => Held::Mail(other.provider_name().to_string()),
+                    None => Held::Free,
+                },
+            })
         })
-        .await?
-        .map_err(|provider| SignInError::Taken {
-            address: email.to_string(),
-            provider,
-        })?;
+        .await?;
     let (whose, to) = match held {
-        Some((id, from)) => (Whose::Held(id), to(&from)),
-        None => {
+        Held::Google(id, from) => (Whose::Held(id), to(&from)),
+        Held::Free => {
             let email = email.to_string();
             (Whose::New { email, now }, to(&GmailSignIn::BuiltInApi))
+        }
+        // The built-in client asks for the calendar, contacts and Drive and
+        // never for mail, so beside a mail account it is a calendar account.
+        // An own project asks for mail too, and two mailboxes cannot share
+        // an address. Its mail route is IMAP in name only: `mail_off` keeps
+        // any mail code away, and Grant Access can still find the account.
+        Held::Mail(_) if own.is_none() => {
+            let email = email.to_string();
+            (
+                Whose::NewMailOff { email, now },
+                GmailSignIn::AppPassword {
+                    google: SignInClient::BuiltIn,
+                },
+            )
+        }
+        Held::Mail(provider) => {
+            return Err(SignInError::Taken {
+                address: email.to_string(),
+                provider,
+            });
         }
     };
     let change = Change {
@@ -412,7 +441,7 @@ pub async fn imap_signed_in<P: PasswordStore + 'static>(
     } = new;
     let email = address.clone();
     let before = db
-        .read(move |c| accounts::account_by_email(c, &email))
+        .read(move |c| accounts::mail_account_by_email(c, &email))
         .await?;
     let id = match &before {
         Some(held) if held.provider != Provider::Imap => {
@@ -439,7 +468,7 @@ pub async fn imap_signed_in<P: PasswordStore + 'static>(
                     let Some(id) = accounts::insert_imap_account(c, &email, &name, now)? else {
                         // Another provider's account took the address
                         // between the read and this write.
-                        let held = accounts::account_by_email(c, &email)?;
+                        let held = accounts::mail_account_by_email(c, &email)?;
                         return Ok(Err(held.map(|a| a.provider_name().to_string())));
                     };
                     servers::save(c, id, &kept)?;
@@ -474,7 +503,7 @@ pub async fn imap_signed_in<P: PasswordStore + 'static>(
         })
         .await?;
     }
-    db.read(move |c| accounts::account_by_email(c, &address))
+    db.read(move |c| accounts::mail_account_by_email(c, &address))
         .await?
         .ok_or(ImapSignInError::Store(StoreError::Sqlite(
             rusqlite::Error::QueryReturnedNoRows,
@@ -902,7 +931,7 @@ pub async fn pop3_signed_in<P: PasswordStore + 'static>(
     } = new;
     let email = address.clone();
     let before = db
-        .read(move |c| accounts::account_by_email(c, &email))
+        .read(move |c| accounts::mail_account_by_email(c, &email))
         .await?;
     let id = match &before {
         Some(held) if held.provider != Provider::Pop3 => {
@@ -924,7 +953,7 @@ pub async fn pop3_signed_in<P: PasswordStore + 'static>(
                     else {
                         // Another provider's account took the address
                         // between the read and this write.
-                        let held = accounts::account_by_email(c, &email)?;
+                        let held = accounts::mail_account_by_email(c, &email)?;
                         return Ok(Err(held.map(|a| a.provider_name().to_string())));
                     };
                     servers::save_pop3(c, id, &kept)?;
@@ -959,7 +988,100 @@ pub async fn pop3_signed_in<P: PasswordStore + 'static>(
         })
         .await?;
     }
-    db.read(move |c| accounts::account_by_email(c, &address))
+    db.read(move |c| accounts::mail_account_by_email(c, &address))
+        .await?
+        .ok_or(ImapSignInError::Store(StoreError::Sqlite(
+            rusqlite::Error::QueryReturnedNoRows,
+        )))
+}
+
+pub use mailrs_ews::{Endpoint as EwsEndpoint, EwsError};
+
+/// An Exchange account a person just signed in to. No `Debug`: the password
+/// must not reach a log line.
+pub struct NewEws {
+    pub address: String,
+    pub saved: mailrs_store::ews::EwsSaved,
+    pub password: String,
+}
+
+/// Signs in to the server once, as the account will: the address as the
+/// person typed it becomes the EWS URL, and the inbox's id comes back if the
+/// server takes the user name and password. On success it gives the URL the
+/// account keeps.
+pub async fn check_ews(
+    url: &str,
+    user_name: &str,
+    password: &str,
+) -> Result<String, mailrs_ews::EwsError> {
+    let endpoint = mailrs_ews::Endpoint::from_input(url)?;
+    let client = mailrs_ews::EwsClient::new(
+        endpoint.clone(),
+        mailrs_ews::Credentials {
+            user_name: user_name.to_string(),
+            password: password.to_string(),
+        },
+    );
+    client.distinguished("inbox").await?;
+    Ok(endpoint.url)
+}
+
+/// Keeps an Exchange account whose login worked, as [`imap_signed_in`] keeps
+/// an IMAP one: adds it, or finds the one already here for the address, with
+/// its address, its user name and its password. Signing in again keeps the
+/// mail and ends Needs Sign-In.
+pub async fn ews_signed_in<P: PasswordStore + 'static>(
+    db: &Db,
+    passwords: Arc<P>,
+    new: NewEws,
+    now: EpochMillis,
+) -> Result<Account, ImapSignInError> {
+    let NewEws {
+        address,
+        saved,
+        password,
+    } = new;
+    let email = address.clone();
+    let before = db
+        .read(move |c| accounts::mail_account_by_email(c, &email))
+        .await?;
+    if let Some(held) = &before {
+        if held.provider != Provider::Ews {
+            return Err(ImapSignInError::Taken {
+                address,
+                provider: held.provider_name().to_string(),
+            });
+        }
+        save_passwords(Arc::clone(&passwords), held.id, password.clone(), None).await?;
+    }
+    let email = address.clone();
+    let again = before.as_ref().map(|held| held.state);
+    let added = db
+        .write(move |c| {
+            let Some(id) = accounts::insert_ews_account(c, &email, now)? else {
+                // Another provider's account took the address between the
+                // read and this write.
+                let held = accounts::mail_account_by_email(c, &email)?;
+                return Ok(Err(held.map(|a| a.provider_name().to_string())));
+            };
+            mailrs_store::ews::save(c, id, &saved)?;
+            if again == Some(AccountState::NeedsReauth) {
+                accounts::set_state(c, id, AccountState::Ok)?;
+            }
+            Ok(Ok(id))
+        })
+        .await?;
+    let id = added.map_err(|provider| ImapSignInError::Taken {
+        address: address.clone(),
+        provider: provider.unwrap_or_default(),
+    })?;
+    if before.is_none()
+        && let Err(err) = save_passwords(passwords, id, password, None).await
+    {
+        db.write(move |c| accounts::delete_account(c, id)).await?;
+        return Err(err.into());
+    }
+    db.read(move |c| accounts::mail_account_by_email(c, &address))
         .await?
         .ok_or(ImapSignInError::Store(StoreError::Sqlite(
             rusqlite::Error::QueryReturnedNoRows,
@@ -1090,12 +1212,14 @@ pub enum JmapSignInError {
 /// and a new row goes again when it refuses. A new row may take the id of
 /// an account removed before it, so any password still kept under that id
 /// goes first: part 3 would send it to this account's CalDAV server.
+/// Answers the grant of a browser sign-in this one replaced, when its
+/// token is not the new one: the caller revokes it.
 pub async fn jmap_signed_in(
     db: &Db,
     secrets: &Secrets,
     new: NewJmap,
     now: EpochMillis,
-) -> Result<Account, JmapSignInError> {
+) -> Result<(Account, Option<crate::JmapGrant>), JmapSignInError> {
     let NewJmap {
         address,
         provider_name,
@@ -1108,7 +1232,7 @@ pub async fn jmap_signed_in(
     let email = address.clone();
     let (before, held_row) = db
         .read(move |c| {
-            let held = accounts::account_by_email(c, &email)?;
+            let held = accounts::mail_account_by_email(c, &email)?;
             let row = match &held {
                 Some(held) if held.provider == Provider::Jmap => {
                     mailrs_store::jmap::load(c, held.id)?
@@ -1130,15 +1254,29 @@ pub async fn jmap_signed_in(
         return Err(JmapSignInError::DifferentAccount { address });
     }
     saved.owner = Some(signed_as.owner);
+    let secret_kept = secret.clone();
+    let old_client = held_row
+        .filter(|row| row.auth == JmapAuth::OAuth)
+        .and_then(|row| Some((row.session_url, row.oauth?.client_id)));
+    let mut old_token = None;
     if let Some(held) = &before {
         // The old session keeps running, and saving, until the new token
         // is in the keyring. Retiring it then waits for any save it had
         // under way and stops later ones. A save that finished between the
         // write and the retire is undone by writing the token once more.
+        let jmap = Arc::clone(&secrets.jmap);
+        let id = held.id;
+        let kept = match tokio::task::spawn_blocking(move || jmap.load(id)).await {
+            Ok(Ok(token)) => token,
+            _ => None,
+        };
         keep_secret(Arc::clone(&secrets.jmap), held.id, secret.clone()).await?;
-        if secrets.jmap_sessions.forget(held.id).await.is_some() {
+        let running = secrets.jmap_sessions.forget(held.id).await;
+        if running.is_some() {
             keep_secret(Arc::clone(&secrets.jmap), held.id, secret.clone()).await?;
         }
+        // The session's token is the newest one the server gave the old grant.
+        old_token = running.filter(|token| !token.is_empty()).or(kept);
         if let Some(password) = dav_password.clone() {
             keep_secret(Arc::clone(&secrets.passwords), held.id, password).await?;
         }
@@ -1149,7 +1287,7 @@ pub async fn jmap_signed_in(
             let Some(id) = accounts::insert_jmap_account(c, &email, &provider_name, now)? else {
                 // Another provider's account took the address between the
                 // read and this write.
-                let held = accounts::account_by_email(c, &email)?;
+                let held = accounts::mail_account_by_email(c, &email)?;
                 return Ok(Err(held.map(|a| a.provider_name().to_string())));
             };
             mailrs_store::jmap::save(c, id, &saved)?;
@@ -1169,11 +1307,25 @@ pub async fn jmap_signed_in(
         db.write(move |c| accounts::delete_account(c, id)).await?;
         return Err(err);
     }
-    db.read(move |c| accounts::account_by_email(c, &address))
+    // The grant the new sign-in replaced would stay valid on the server
+    // with nothing here to use it.
+    let old_grant = old_token
+        .zip(old_client)
+        .filter(|(token, _)| *token != secret_kept)
+        .map(
+            |(refresh_token, (session_url, client_id))| crate::JmapGrant {
+                session_url,
+                client_id,
+                refresh_token,
+            },
+        );
+    let account = db
+        .read(move |c| accounts::mail_account_by_email(c, &address))
         .await?
         .ok_or(JmapSignInError::Store(StoreError::Sqlite(
             rusqlite::Error::QueryReturnedNoRows,
-        )))
+        )))?;
+    Ok((account, old_grant))
 }
 
 /// Deletes the passwords a removed account may have left under `id`, then
@@ -1245,6 +1397,7 @@ pub fn in_imap_words(err: Pop3Error) -> ImapError {
     match err {
         Pop3Error::Network(detail) => ImapError::Network(detail),
         Pop3Error::Tls { host, detail } => ImapError::Tls { host, detail },
+        Pop3Error::Certificate(issue) => ImapError::Certificate(issue),
         Pop3Error::Auth { text } => ImapError::Auth { text },
         Pop3Error::InUse(text) => ImapError::TooManyConnections { text },
         Pop3Error::Refused(text) => ImapError::Refused(text),
@@ -1515,7 +1668,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_google_sign_in_for_an_address_an_imap_account_holds_is_refused() {
+    async fn a_built_in_google_sign_in_beside_an_imap_account_joins_as_a_calendar_account() {
+        let (_dir, db) = store();
+        db.write(|c| accounts::insert_imap_account(c, "dana@fastmail.com", "Fastmail", 0))
+            .await
+            .unwrap();
+        let secrets = Secrets::memory();
+        let twin = google_signed_in(
+            &db,
+            &secrets,
+            "dana@fastmail.com",
+            "refresh",
+            0,
+            None,
+            "",
+            None,
+        )
+        .await
+        .expect("the built-in client asks for no mail");
+        assert!(twin.mail_off && !twin.serves_mail());
+        assert_eq!(twin.provider, mailrs_domain::Provider::Gmail);
+        assert_eq!(
+            secrets.google.load("dana@fastmail.com").unwrap().as_deref(),
+            Some("refresh")
+        );
+        let kept = db
+            .read(|c| accounts::account_by_email(c, "dana@fastmail.com"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            kept.provider,
+            mailrs_domain::Provider::Imap,
+            "still the mailbox"
+        );
+        // Signing in again is the same account, not a third.
+        let again = google_signed_in(
+            &db,
+            &secrets,
+            "dana@fastmail.com",
+            "refresh-2",
+            1,
+            None,
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(again.id, twin.id);
+    }
+
+    #[tokio::test]
+    async fn a_google_sign_in_with_an_own_project_for_an_address_an_imap_account_holds_is_refused()
+    {
         let (_dir, db) = store();
         db.write(|c| accounts::insert_imap_account(c, "dana@fastmail.com", "Fastmail", 0))
             .await
@@ -1529,20 +1734,17 @@ mod tests {
             0,
             None,
             "",
-            None,
+            Some(&own_client()),
         )
         .await
-        .expect_err("an IMAP account holds the address");
+        .expect_err("an IMAP account holds the address and an own project asks for mail");
         assert_eq!(
             refused.to_string(),
             "dana@fastmail.com is already in Penguin Mail as a Fastmail account. To sign in another way, remove this account and add it again."
         );
-        let kept = db
-            .read(|c| accounts::account_by_email(c, "dana@fastmail.com"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(kept.provider, mailrs_domain::Provider::Imap);
+        let all = db.read(accounts::list_accounts).await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].provider, mailrs_domain::Provider::Imap);
     }
 
     /// The bug this pins: a refused Google sign-in had already put its

@@ -4,7 +4,8 @@
 //! [`crate::bridge`].
 
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -160,7 +161,7 @@ fn modified(path: &PathBuf) -> std::time::SystemTime {
 fn config_dir() -> Option<PathBuf> {
     match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()) {
         Some(dir) => Some(PathBuf::from(dir)),
-        None => std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")),
+        None => std::env::home_dir().map(|home| home.join(".claude")),
     }
 }
 
@@ -174,21 +175,12 @@ fn title_case(word: &str) -> String {
 
 /// The directory Claude Code runs in. It stays the same across turns, since
 /// Claude Code files sessions by working directory and `--resume` looks there.
-fn default_work_dir() -> PathBuf {
+pub(super) fn default_work_dir() -> PathBuf {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
         .unwrap_or_else(std::env::temp_dir);
     base.join("penguin-mail")
-}
-
-/// The program Claude Code starts as the MCP server: this app, unless
-/// `PENGUIN_MAIL_BRIDGE_COMMAND` names another.
-fn default_bridge_command() -> std::io::Result<PathBuf> {
-    match std::env::var_os("PENGUIN_MAIL_BRIDGE_COMMAND") {
-        Some(command) if !command.is_empty() => Ok(PathBuf::from(command)),
-        _ => std::env::current_exe(),
-    }
 }
 
 pub(crate) struct ClaudeCodeChat {
@@ -201,6 +193,11 @@ pub(crate) struct ClaudeCodeChat {
     bridge_command: Option<PathBuf>,
     /// Let Claude Code search the web with its own tool.
     pub(crate) web: bool,
+    /// The JSON schema the answer must follow, passed as `--json-schema`.
+    pub(crate) format: Option<serde_json::Value>,
+    /// Let Claude Code think as its own settings say. Off turns thinking
+    /// off and asks for low effort.
+    pub(crate) think: bool,
 }
 
 /// Claude Code's built-in web tools, as `--tools` names them. WebSearch
@@ -226,17 +223,19 @@ impl ClaudeCodeChat {
             work_dir: default_work_dir(),
             bridge_command: None,
             web: false,
+            format: None,
+            think: false,
         }
     }
 
     /// Replaces the working directory and bridge command. Tests use this.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_paths(mut self, work_dir: PathBuf, bridge_command: PathBuf) -> Self {
         self.set_test_paths(work_dir, bridge_command);
         self
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_test_paths(&mut self, work_dir: PathBuf, bridge_command: PathBuf) {
         self.work_dir = work_dir;
         self.bridge_command = Some(bridge_command);
@@ -249,14 +248,16 @@ impl ClaudeCodeChat {
         events: &async_channel::Sender<AgentEvent>,
     ) -> Result<String, AiError> {
         let io = |what: &str, e: std::io::Error| AiError::Other(format!("{what}: {e}"));
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder
             .create(&self.work_dir)
             .map_err(|e| io("could not create Claude Code's working directory", e))?;
         let bridge_command = match &self.bridge_command {
             Some(command) => command.clone(),
-            None => default_bridge_command()
+            None => bridge::bridge_command()
                 .map_err(|e| io("could not find the app binary for the tool bridge", e))?,
         };
         let bridge = bridge::serve(&self.work_dir, host)
@@ -265,14 +266,42 @@ impl ClaudeCodeChat {
         let config = mcp_config(&bridge_command, &bridge.socket);
 
         tracing::debug!(command = %self.command.display(), resume = self.session_id.is_some(), "starting Claude Code");
-        let mut command = Command::new(&self.command);
+        // `cmd.exe` mangles quotes, newlines and percent signs in arguments,
+        // so a batch shim reads both from files instead.
+        let (mcp_arg, prompt_flag, prompt_arg) = if is_batch(&self.command) {
+            let io_file = |name: &str, text: &str| {
+                let path = self.work_dir.join(name);
+                std::fs::write(&path, text)
+                    .map(|()| path.into_os_string())
+                    .map_err(|e| io("could not write Claude Code's settings", e))
+            };
+            (
+                io_file("mcp.json", &config)?,
+                "--system-prompt-file",
+                io_file("system-prompt.txt", &self.system_prompt)?,
+            )
+        } else {
+            (
+                OsString::from(&config),
+                "--system-prompt",
+                OsString::from(&self.system_prompt),
+            )
+        };
+        let mut command = cli_command(&self.command);
         command
-            .args(self.args(&config))
+            .args(self.args(&mcp_arg, prompt_flag, &prompt_arg))
             .current_dir(&self.work_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if !self.think {
+            // Environment variables, not flags: an older CLI ignores a name
+            // it does not know but stops on an unknown flag.
+            command
+                .env("MAX_THINKING_TOKENS", "0")
+                .env("CLAUDE_CODE_EFFORT_LEVEL", "low");
+        }
         let mut child = spawn_when_free(&mut command)
             .await
             .map_err(|e| io(&format!("could not run {}", self.command.display()), e))?;
@@ -357,7 +386,7 @@ impl ClaudeCodeChat {
         }
     }
 
-    fn args(&self, mcp_config: &str) -> Vec<OsString> {
+    fn args(&self, mcp_config: &OsStr, prompt_flag: &str, prompt: &OsStr) -> Vec<OsString> {
         let mut args: Vec<OsString> = [
             "-p",
             "--output-format",
@@ -365,29 +394,36 @@ impl ClaudeCodeChat {
             "--verbose",
             "--strict-mcp-config",
             "--mcp-config",
-            mcp_config,
-            // No shell, no file access and no page fetch. Search joins the
-            // mail tools when web search is on.
-            "--tools",
-            if self.web { WEB_TOOLS } else { "" },
-            "--allowedTools",
-            &match self.web {
-                true => format!("mcp__{SERVER_NAME},{WEB_TOOLS}"),
-                false => format!("mcp__{SERVER_NAME}"),
-            },
-            // Anything not allowed above is refused without a prompt. The
-            // bridge's tools are all allowed here, and the app asks the
-            // person itself before a call that needs it.
-            "--permission-mode",
-            "dontAsk",
-            "--system-prompt",
-            &self.system_prompt,
         ]
-        .iter()
         .map(OsString::from)
-        .collect();
+        .into();
+        args.push(mcp_config.to_os_string());
+        args.extend(
+            [
+                // No shell, no file access and no page fetch. Search joins the
+                // mail tools when web search is on.
+                "--tools",
+                if self.web { WEB_TOOLS } else { "" },
+                "--allowedTools",
+                &match self.web {
+                    true => format!("mcp__{SERVER_NAME},{WEB_TOOLS}"),
+                    false => format!("mcp__{SERVER_NAME}"),
+                },
+                // Anything not allowed above is refused without a prompt. The
+                // bridge's tools are all allowed here, and the app asks the
+                // person itself before a call that needs it.
+                "--permission-mode",
+                "dontAsk",
+                prompt_flag,
+            ]
+            .map(OsString::from),
+        );
+        args.push(prompt.to_os_string());
         if let Some(model) = &self.model {
             args.extend(["--model", model].map(OsString::from));
+        }
+        if let Some(schema) = &self.format {
+            args.extend(["--json-schema".into(), schema.to_string().into()]);
         }
         if let Some(session) = &self.session_id {
             args.extend(["--resume", session].map(OsString::from));
@@ -552,8 +588,8 @@ fn final_result(message: &Value) -> Result<String, String> {
 
 /// The installed CLI's version, such as `2.1.278`, or an error saying why it
 /// did not answer. The CLI prints "2.1.278 (Claude Code)".
-async fn version_output(command: &Path) -> Result<String, AiError> {
-    let mut run = Command::new(command);
+pub(super) async fn version_output(command: &Path) -> Result<String, AiError> {
+    let mut run = cli_command(command);
     run.arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -596,8 +632,8 @@ async fn cli_version(command: &Path) -> Option<String> {
 /// Checks that the CLI runs and that the user has signed in once.
 pub(crate) async fn test(command: &Path) -> Result<String, AiError> {
     let version = version_output(command).await?;
-    let signed_in = std::env::var_os("HOME")
-        .map(|home| Path::new(&home).join(".claude").is_dir())
+    let signed_in = std::env::home_dir()
+        .map(|home| home.join(".claude").is_dir())
         .unwrap_or(false);
     if !signed_in {
         return Err(AiError::Other(
@@ -608,11 +644,31 @@ pub(crate) async fn test(command: &Path) -> Result<String, AiError> {
     Ok(format!("Claude Code {version}"))
 }
 
+/// A `Command` that runs a coding CLI. A Windows batch shim (`.cmd`,
+/// `.bat`) is started by its own path: std then runs it through `cmd.exe`
+/// with every argument escaped for it, or refuses one it cannot escape.
+/// Starting `cmd /c` by hand skips that, and a quote and an `&` in an
+/// argument would run as a command.
+pub(super) fn cli_command(path: &Path) -> Command {
+    #[allow(unused_mut)] // only Windows adds a creation flag
+    let mut command = Command::new(path);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    command
+}
+
+/// Whether `path` is a Windows batch shim, as npm installs Claude Code.
+fn is_batch(path: &Path) -> bool {
+    cfg!(windows) && path.extension().is_some_and(|e| e == "cmd" || e == "bat")
+}
+
 /// Starts `command`, trying again a few times while the file is still open
 /// for writing somewhere ("Text file busy"). A process forked elsewhere in
 /// the app keeps such a handle until it starts its own program, so a CLI
 /// that was just installed or updated can refuse to start for a moment.
-async fn spawn_when_free(command: &mut Command) -> std::io::Result<tokio::process::Child> {
+pub(super) async fn spawn_when_free(
+    command: &mut Command,
+) -> std::io::Result<tokio::process::Child> {
     const TEXT_FILE_BUSY: i32 = 26;
     let mut tries = 0;
     loop {
@@ -623,5 +679,29 @@ async fn spawn_when_free(command: &mut Command) -> std::io::Result<tokio::proces
             }
             other => return other,
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod batch_tests {
+    use super::*;
+
+    /// npm installs these CLIs as `.cmd` files, which pass `%*` on.
+    #[tokio::test]
+    async fn an_argument_to_a_batch_file_never_runs_as_a_command() {
+        let dir = std::env::temp_dir().join(format!("penguin-mail-batch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shim = dir.join("tool.cmd");
+        std::fs::write(&shim, "@echo off\r\necho %* > args.txt\r\n").unwrap();
+        let ran = cli_command(&shim)
+            .arg("x\" & echo hit > pwned.txt & \"")
+            .current_dir(&dir)
+            .status()
+            .await;
+        let pwned = dir.join("pwned.txt").exists();
+        let started = dir.join("args.txt").exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!pwned, "the argument ran as a command");
+        assert!(ran.is_ok() && started, "the batch file still runs: {ran:?}");
     }
 }

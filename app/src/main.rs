@@ -1,77 +1,39 @@
 //! Penguin Mail: mail and calendar for Linux.
 
+// A release build owns no console: without this the Start Menu and
+// Explorer open one behind the window. Debug builds keep theirs for
+// the logs.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 #[cfg(test)]
 mod accent_contrast;
-mod add_account;
 mod app;
-#[cfg(any(feature = "packaging-appimage", test))]
-mod appimage;
-mod assistant;
-mod attachcheck;
 mod autostart;
+mod booking_reader;
 #[cfg(target_os = "macos")]
 mod bundle;
+mod certificate;
 mod clock_format;
-mod compose;
-mod contacts;
-mod core;
-mod demo;
-mod diff;
 #[cfg(all(target_os = "macos", debug_assertions))]
 mod drive;
-mod embed_model;
-mod event_reminders;
-mod exe;
-mod format;
-mod gmail_password;
 mod goa;
-mod goa_notice;
 mod icon_theme;
-mod images;
+mod key_file;
 mod keyring_plug;
 mod language;
-mod language_names;
-mod link_safety;
-mod locale_time;
 mod logging;
-mod mail_colors;
-mod meeting;
-mod notify;
-mod offered;
+mod logos;
 mod old_id;
-mod open_thread;
-mod own_project;
-mod packaging;
-mod permission;
-mod pgp;
 mod photos;
-mod plugins;
-mod protection;
-mod quoted;
 mod recent;
-mod render;
-mod richtext;
-mod route_choice;
-mod rules;
-mod sanitize;
-mod search;
 mod sender_logos;
-mod servers;
-mod settings;
-mod smime;
-mod starting;
-mod stray_markdown;
-mod templates;
 #[cfg(test)]
 mod text_contrast;
-mod translation;
+mod theme;
 mod tray;
 mod ui;
-mod unread;
-mod unsubscribe;
 mod unsubscribe_page;
 mod update;
-mod wanted;
 mod web;
 
 use std::cell::RefCell;
@@ -82,7 +44,7 @@ use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use mailrs_domain::translate::{fill, gettext};
 
-use settings::Settings;
+use mailrs_client::settings::Settings;
 
 /// The ID this copy registers on the bus and names its desktop file and
 /// icon by. Flathub asks for one ending in the repository's name, and
@@ -124,18 +86,146 @@ fn usage() -> String {
     )
 }
 
+/// A setenv the C runtime itself sees: Rust's env API writes only the
+/// Win32 environment block, while libraries reading plain getenv — pango
+/// for its backend choice, fontconfig for its config — snapshot the C
+/// runtime's own table before main runs. `_wputenv_s` updates that table;
+/// `set_var` still runs so children see the variable too.
+#[cfg(target_os = "windows")]
+pub(crate) fn putenv(name: &str, value: impl AsRef<std::ffi::OsStr>) {
+    use std::os::windows::ffi::OsStrExt;
+    unsafe { std::env::set_var(name, &value) };
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let value: Vec<u16> = value.as_ref().encode_wide().chain([0]).collect();
+    unsafe { libc::wputenv_s(name.as_ptr(), value.as_ptr()) };
+}
+
+/// Release builds link without a console, so a copy launched from the
+/// Start Menu or Explorer owns none. One launched from a terminal
+/// should still show `--version`, usage and the logs, so when a std
+/// handle came in null — the GUI case — it is pointed at the parent's
+/// console. Handles the launch did inherit (a shell's own, or the
+/// pipes an MCP server speaks on) are left as they are.
+#[cfg(target_os = "windows")]
+fn attach_parent_console() {
+    use windows::Win32::Foundation::GENERIC_ACCESS_RIGHTS;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE,
+        STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+    use windows::core::w;
+
+    const CONSOLE: &[STD_HANDLE] = &[STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+    unsafe {
+        if CONSOLE.iter().all(|&h| GetStdHandle(h).is_ok()) {
+            return;
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS).is_err() {
+            return;
+        }
+        let Ok(conout) = CreateFileW(
+            w!("CONOUT$"),
+            GENERIC_ACCESS_RIGHTS(0x8000_0000 | 0x4000_0000).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        ) else {
+            return;
+        };
+        for &handle in CONSOLE {
+            if GetStdHandle(handle).is_err() {
+                let _ = SetStdHandle(handle, conout);
+            }
+        }
+    }
+}
+
+/// What the log keeps without `RUST_LOG`. The guard's lines are the only
+/// record of what another AI app did through the tools, which run with no
+/// question, so they stay on.
+const DEFAULT_LOG_FILTER: &str = "warn,penguin_mail=info,mailrs_client=info,mailrs_sync=info,mailrs_ai::guard=info,zbus::proxy=error,html5ever=error";
+
 fn main() -> glib::ExitCode {
+    // glibc gives each thread that allocates its own arena and keeps what a
+    // burst of work freed in it. Two arenas hold about 35 MB less after a
+    // large first sync, at the same sync speed. It must run before any
+    // thread starts.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: mallopt only sets an allocator tunable, and no other thread
+    // exists yet.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
     // Before any word is translated, so every one of them carries the name.
     #[cfg(feature = "packaging-norvi")]
-    mailrs_domain::brand::set(packaging::NORVI_BRAND);
+    mailrs_domain::brand::set(mailrs_client::packaging::NORVI_BRAND);
+    // Automatic mode prints times in GNOME's own clock. Naming the
+    // reader comes first, so no time is printed without it; GIO is
+    // asked only when the first one is.
+    clock_format::follow_gnome();
+    #[cfg(target_os = "windows")]
+    attach_parent_console();
+    // GLib's cache folder on Windows is Internet Explorer's INetCache, which
+    // Disk Cleanup and "delete browsing data" empty, downloaded updates
+    // included. The app's caches live in its own folder instead.
+    #[cfg(target_os = "windows")]
+    if std::env::var_os("XDG_CACHE_HOME").is_none()
+        && let Some(local) = mailrs_client::exe::local_data()
+    {
+        putenv("XDG_CACHE_HOME", local.join("cache"));
+    }
+    // The installer's AppMutex names this; the handle lives until exit.
+    #[cfg(target_os = "windows")]
+    let _running = unsafe {
+        windows::Win32::System::Threading::CreateMutexW(
+            None,
+            false,
+            windows::core::w!("PenguinMailRunning"),
+        )
+    };
     #[cfg(feature = "packaging-appimage")]
-    appimage::prepare().expect("could not prepare the AppImage");
+    mailrs_client::appimage::prepare().expect("could not prepare the AppImage");
     #[cfg(target_os = "macos")]
     bundle::prepare().expect("could not prepare the application bundle");
     // On macOS this has to come before GTK starts; see `web`.
     web::prepare();
+    // The win32 fontmap cannot satisfy color font descriptions; fontconfig
+    // can. Pango reads the variable with plain getenv, which a Rust
+    // set_var never reaches — its snapshot was taken before main ran —
+    // so the C runtime's own _wputenv_s writes it.
+    #[cfg(target_os = "windows")]
+    if std::env::var_os("PANGOCAIRO_BACKEND").is_none() {
+        putenv("PANGOCAIRO_BACKEND", "fc");
+    }
+    // Packaged builds ship fontconfig's etc/fonts beside bin/; builds with
+    // a compiled-in config path look only there unless FONTCONFIG_PATH
+    // names this tree instead. Pointing at the packaged copy only when it
+    // exists keeps a dev build on its own config.
+    #[cfg(target_os = "windows")]
+    if std::env::var_os("FONTCONFIG_PATH").is_none()
+        && let Some(fonts) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|bin| bin.join("../etc/fonts")))
+            .filter(|dir| dir.join("fonts.conf").is_file())
+    {
+        putenv("FONTCONFIG_PATH", fonts.as_os_str());
+    }
     #[cfg(all(target_os = "macos", debug_assertions))]
     drive::from_env();
+    // The assistant and the contact photos keep their files where GLib
+    // says, which on Windows is not where the `dirs` crate says. GLib
+    // reads the cache folder once, so this comes after it is set above.
+    mailrs_client::folders::use_these(mailrs_client::folders::Folders {
+        cache: glib::user_cache_dir(),
+        config: glib::user_config_dir(),
+        data: glib::user_data_dir(),
+        home: glib::home_dir(),
+    });
     // async-imap logs passwords and mail at trace level; `quiet` drops
     // those lines whatever RUST_LOG says.
     tracing_subscriber::util::SubscriberInitExt::init(mailrs_imap::quiet(
@@ -150,10 +240,7 @@ fn main() -> glib::ExitCode {
                     // request that answers quickly; the call itself
                     // still succeeds. html5ever warns about markup that
                     // most mail has.
-                    tracing_subscriber::EnvFilter::new(
-                        "warn,penguin_mail=info,mailrs_sync=info,zbus::proxy=error,\
-                         html5ever=error",
-                    )
+                    tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER)
                 }),
             )
             .finish(),
@@ -185,18 +272,24 @@ fn main() -> glib::ExitCode {
         .collect();
     // Claude Code starts this binary as the assistant's MCP server. It only
     // relays tool calls to the running window, so it needs no GTK.
-    if args.get(1).map(String::as_str) == Some("--mcp-bridge") {
-        let Some(socket) = args.get(2) else {
-            eprintln!("--mcp-bridge needs a socket path");
+    // `--mcp` is the same relay for outside AI tools, which find the app's
+    // standing socket themselves.
+    let flag = args.get(1).map(String::as_str);
+    if matches!(flag, Some("--mcp-bridge" | "--mcp")) {
+        let socket = match (flag, args.get(2)) {
+            (Some("--mcp"), _) => mailrs_ai::bridge::mcp_socket(),
+            (_, Some(socket)) => Some(std::path::PathBuf::from(socket)),
+            _ => None,
+        };
+        let Some(socket) = socket else {
+            eprintln!("--mcp-bridge needs a socket path, and --mcp a runtime folder of your own");
             return glib::ExitCode::FAILURE;
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("a tokio runtime starts");
-        return match runtime.block_on(mailrs_ai::bridge::run_mcp_stdio(std::path::Path::new(
-            socket,
-        ))) {
+        return match runtime.block_on(mailrs_ai::bridge::run_mcp_stdio(&socket)) {
             Ok(()) => glib::ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("mcp bridge: {err}");
@@ -226,8 +319,14 @@ fn main() -> glib::ExitCode {
         println!("{COMMAND} {}", env!("CARGO_PKG_VERSION"));
         return glib::ExitCode::SUCCESS;
     }
+    // Windows starts the program with `-Embedding` to deliver a click on a
+    // toast, after the app has quit. The click itself arrives through the
+    // COM class `notifications` registers.
+    let embedded = cfg!(windows) && args.iter().any(|a| a == "-Embedding");
     if let Some(unknown) = args.iter().skip(1).find(|a| {
-        a.starts_with('-') && !matches!(a.as_str(), "--background" | "--demo" | "--compose")
+        a.starts_with('-')
+            && !(embedded && *a == "-Embedding")
+            && !matches!(a.as_str(), "--background" | "--demo" | "--compose")
     }) {
         let line = fill(
             &with_command(gettext("penguin-mail: unknown option {option}")),
@@ -236,20 +335,27 @@ fn main() -> glib::ExitCode {
         eprintln!("{line}\n\n{}", with_command(usage()));
         return glib::ExitCode::FAILURE;
     }
-    // `Some("")` opens a blank message; `Some(address)` addresses it.
+    // `Some("")` opens a blank message; `Some(rest)` is what follows `mailto:`.
     let compose = args
         .iter()
-        .find_map(|a| a.strip_prefix("mailto:").map(mailto_recipient))
+        .find_map(|a| a.strip_prefix("mailto:").map(str::to_string))
         .or_else(|| args.iter().any(|a| a == "--compose").then(String::new));
     let file = std::env::current_dir()
         .ok()
         .and_then(|here| named_file(&raw_args, &here));
     let demo = args.iter().any(|a| a == "--demo");
-    let background = args.iter().any(|a| a == "--background");
+    ui::seasonal::init(demo);
+    // A toast click opens its own window, so the start has none of its own.
+    let background = embedded || args.iter().any(|a| a == "--background");
+    if !demo {
+        // A demo keeps its own preferences; its window applies them.
+        booking_reader::apply(&early, false);
+    }
+
     // Wayland and X11 name the window after the program; matching the
     // desktop entry lets the dock show the right icon.
     glib::set_prgname(Some(if demo { DEMO_ID } else { APP_ID }));
-    #[cfg(target_os = "macos")]
+    // Notifications carry this name. Without it GLib sends the one above.
     glib::set_application_name(&gettext("Penguin Mail"));
     // GtkApplication carries the desktop's activation token to an existing
     // process, so presenting a window finishes the shell's launch sequence.
@@ -297,13 +403,22 @@ fn main() -> glib::ExitCode {
             glib::ControlFlow::Continue
         });
         #[cfg(feature = "packaging-appimage")]
-        if let sandbox @ (appimage::Sandbox::Missing | appimage::Sandbox::Blocked { .. }) =
-            appimage::sandbox()
+        if let sandbox @ (mailrs_client::appimage::Sandbox::Missing
+        | mailrs_client::appimage::Sandbox::Blocked { .. }) = mailrs_client::appimage::sandbox()
         {
             ui::sandbox_setup::present(gio_app, &sandbox);
             return;
         }
-        match core::Core::open(demo) {
+        // Composers and other separate windows have no Cmd+W of their own. The
+        // action closes the focused one through its close request, so a draft
+        // still saves. The main window's own chord takes the key first.
+        #[cfg(target_os = "macos")]
+        if let Some(app) = gio_app.downcast_ref::<gtk::Application>() {
+            app.set_accels_for_action("window.close", &["<Primary>w"]);
+            // The Mac text-editing keys, in every window's text fields.
+            app.connect_window_added(|_, window| ui::mac_text_keys_install(window));
+        }
+        match mailrs_client::core::Core::open(demo) {
             Ok(core) => {
                 *started.borrow_mut() = Some(app::App::new(
                     gio_app,
@@ -314,7 +429,9 @@ fn main() -> glib::ExitCode {
                 ))
             }
             Err(err) => {
-                let report = err.downcast_ref::<core::StoreNotUpdated>().is_some();
+                let report = err
+                    .downcast_ref::<mailrs_client::core::StoreNotUpdated>()
+                    .is_some();
                 show_fatal(gio_app, &format!("{err:#}"), report)
             }
         }
@@ -346,9 +463,9 @@ fn main() -> glib::ExitCode {
             // Only the copy that ran the app; one that handed its launch to
             // it leaves the files that copy runs from.
             #[cfg(feature = "packaging-appimage")]
-            appimage::leave();
+            mailrs_client::appimage::leave();
         }
-        None => assistant::sources::mcp::registry().stop_all(),
+        None => mailrs_client::assistant::sources::mcp::registry().stop_all(),
     }
     code
 }
@@ -428,29 +545,10 @@ fn path_from_variant(parameter: &glib::Variant) -> Option<std::path::PathBuf> {
     parameter.get::<std::path::PathBuf>()
 }
 
-/// The address part of a `mailto:` URI, percent-decoded.
-fn mailto_recipient(rest: &str) -> String {
-    let address = rest.split('?').next().unwrap_or(rest);
-    let bytes = address.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && let Some(hex) = address.get(i + 1..i + 3)
-            && let Ok(byte) = u8::from_str_radix(hex, 16)
-        {
-            out.push(byte);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Starts GTK and libadwaita and loads the app's icons and stylesheet.
 /// Safe to call more than once.
+// windows-gnu's clippy misses that the initializer is already const.
+#[cfg_attr(windows, allow(clippy::missing_const_for_thread_local))]
 pub fn ensure_gtk() {
     // GtkApplication may have started GTK before our resources were
     // registered, so GTK being initialized does not mean our style is.
@@ -464,17 +562,15 @@ pub fn ensure_gtk() {
     adw::init().expect("libadwaita starts");
     #[cfg(feature = "packaging-appimage")]
     if let Some(context) = webkit::WebContext::default() {
-        context.add_path_to_sandbox(appimage::root().expect("AppImage root is configured"), true);
+        context.add_path_to_sandbox(
+            mailrs_client::appimage::root().expect("AppImage root is configured"),
+            true,
+        );
     }
     if let Some(display) = gdk::Display::default() {
         let icons = gtk::IconTheme::for_display(&display);
         icons.add_resource_path("/io/github/c9dev/PenguinMail/icons");
-        let theme = icons.theme_name();
-        if icon_theme::needs_fallback(&theme, |name| icons.has_icon(name)) {
-            tracing::info!(%theme, "the icon theme lacks the app's icons; using Adwaita");
-            gtk::Settings::for_display(&display)
-                .set_gtk_icon_theme_name(Some(icon_theme::FALLBACK));
-        }
+        icon_theme::apply(&Settings::load(&Settings::default_path()).icon_style);
         let css = gtk::CssProvider::new();
         css.load_from_resource("/io/github/c9dev/PenguinMail/style.css");
         gtk::style_context_add_provider_for_display(
@@ -550,6 +646,7 @@ fn show_fatal(gio_app: &gio::Application, message: &str, report: bool) {
     toolbar.add_top_bar(&adw::HeaderBar::new());
     toolbar.set_content(Some(&page));
     let window = adw::Window::builder()
+        .title(gettext("Penguin Mail"))
         .default_width(560)
         .default_height(420)
         .content(&toolbar)
@@ -577,12 +674,66 @@ fn with_command(text: String) -> String {
     text.replace("penguin-mail", COMMAND)
 }
 
+/// `mailrs_client::packaging` reads the package kind from its own cargo
+/// features, which this crate's features of the same name turn on. One
+/// that stopped doing so would build a package that takes itself for a
+/// plain build, so that build fails here instead.
+const _: () = {
+    use mailrs_client::packaging::{BUILT_FOR, Packaging};
+    assert!(cfg!(feature = "packaging-appimage") == matches!(BUILT_FOR, Packaging::AppImage));
+    assert!(cfg!(feature = "packaging-arch") == matches!(BUILT_FOR, Packaging::Arch));
+    assert!(cfg!(feature = "packaging-debian") == matches!(BUILT_FOR, Packaging::Debian));
+    assert!(cfg!(feature = "packaging-flatpak") == matches!(BUILT_FOR, Packaging::Flatpak));
+    assert!(cfg!(feature = "packaging-nix") == matches!(BUILT_FOR, Packaging::Nix));
+    assert!(cfg!(feature = "packaging-norvi") == matches!(BUILT_FOR, Packaging::Norvi));
+    assert!(cfg!(feature = "packaging-rpm") == matches!(BUILT_FOR, Packaging::Rpm));
+    assert!(cfg!(feature = "packaging-snap") == matches!(BUILT_FOR, Packaging::Snap));
+};
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 
-    use super::{FileKind, NamedFile, file_kind, mailto_recipient, named_file, path_from_variant};
+    #[cfg(unix)]
+    use super::path_from_variant;
+    use super::{FileKind, NamedFile, file_kind, named_file};
+    use tracing_subscriber::Layer as _;
+
+    #[test]
+    fn the_default_log_filter_keeps_the_outside_tool_lines() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let lines = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct Count(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Count {
+            fn on_event(
+                &self,
+                _: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let subscriber = tracing_subscriber::registry().with(Count(lines.clone()).with_filter(
+            tracing_subscriber::EnvFilter::new(super::DEFAULT_LOG_FILTER),
+        ));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(target: "mailrs_ai::guard", "outside tool call");
+            tracing::info!(target: "mailrs_ai::other", "left out");
+        });
+        assert_eq!(lines.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// The C runtime's getenv, which libintl reads, hears `putenv`; the
+    /// language choice reaches gettext through it.
+    #[cfg(windows)]
+    #[test]
+    fn putenv_reaches_the_c_runtimes_getenv() {
+        super::putenv("PENGUIN_MAIL_TEST_PUTENV", "yes");
+        let found = unsafe { libc::getenv(c"PENGUIN_MAIL_TEST_PUTENV".as_ptr()) };
+        assert!(!found.is_null());
+        assert_eq!(unsafe { std::ffi::CStr::from_ptr(found) }, c"yes");
+    }
 
     fn args(list: &[&str]) -> Vec<OsString> {
         std::iter::once("penguin-mail")
@@ -659,6 +810,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_calendar_file_whose_name_is_not_utf8_reaches_the_running_copy_unchanged() {
         use std::os::unix::ffi::OsStrExt;
@@ -679,18 +831,5 @@ mod tests {
         assert_eq!(file(&["--background", "--demo"]), None);
         assert_eq!(file(&["mailto:ann@example.com"]), None);
         assert_eq!(file(&["--compose", "mailto:ann@example.com"]), None);
-    }
-
-    #[test]
-    fn mailto_uris_yield_their_address() {
-        assert_eq!(mailto_recipient("ann@example.com"), "ann@example.com");
-        assert_eq!(
-            mailto_recipient("ann%40example.com?subject=Hi"),
-            "ann@example.com"
-        );
-        assert_eq!(
-            mailto_recipient("Ann%20Lee%20%3Cann@example.com%3E"),
-            "Ann Lee <ann@example.com>"
-        );
     }
 }

@@ -1,7 +1,7 @@
 mod common;
 
 use common::{LabelChange, list_gmail_roles, meta, mixed_mail, store};
-use mailrs_domain::{AccountId, ThreadSummary};
+use mailrs_domain::{AccountId, ListSort, SortBy, ThreadSummary};
 use mailrs_gmail::labels::set_of as set;
 use mailrs_store::messages::Change;
 use mailrs_store::threads::{self, ThreadFilter};
@@ -429,4 +429,270 @@ fn a_cancelled_invitation_leaves_no_mark() {
             .iter()
             .all(|t| !t.invitation)
     );
+}
+
+#[test]
+fn a_row_carries_the_wrapper_its_message_arrived_in_even_after_the_body_is_evicted() {
+    use mailrs_domain::{MessageBody, Protection};
+    use mailrs_store::bodies;
+    let (conn, a, _) = two_accounts();
+    let inbox = ThreadFilter::account(a, set("INBOX"));
+    let marks = |conn: &Connection, filter: &ThreadFilter| -> Vec<(String, Option<Protection>)> {
+        threads::list_threads(conn, filter, 0, 10)
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.id, t.protection))
+            .collect()
+    };
+    assert_eq!(
+        marks(&conn, &inbox),
+        [("ta2".into(), None), ("ta1".into(), None)],
+        "an unopened message has no wrapper yet"
+    );
+    let sealed = MessageBody {
+        text: Some("hi".into()),
+        protection: Some(Protection::SmimeEnveloped),
+        ..Default::default()
+    };
+    bodies::put_body(&conn, a, "a2", &sealed, 1).unwrap();
+    assert_eq!(
+        marks(&conn, &inbox),
+        [
+            ("ta2".into(), Some(Protection::SmimeEnveloped)),
+            ("ta1".into(), None)
+        ]
+    );
+    bodies::evict_bodies(&conn, 0).unwrap();
+    assert_eq!(bodies::get_body(&conn, a, "a2", 2).unwrap(), None);
+    assert_eq!(marks(&conn, &inbox)[0].1, Some(Protection::SmimeEnveloped));
+    let single = ThreadFilter::account(a, set("INBOX"));
+    let rows = threads::list_messages(&conn, &single, 0, 10).unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.message_id.as_deref().unwrap(), r.protection))
+            .collect::<Vec<_>>(),
+        [("a2", Some(Protection::SmimeEnveloped)), ("a1", None)]
+    );
+}
+
+#[test]
+fn a_row_carries_the_checks_of_its_newest_message_after_the_body_is_evicted() {
+    use mailrs_domain::MessageBody;
+    use mailrs_domain::security::{Dkim, Security};
+    use mailrs_store::bodies;
+    let (conn, a, _) = two_accounts();
+    let inbox = ThreadFilter::account(a, set("INBOX"));
+    let checks = |conn: &Connection| -> Vec<(String, Option<Security>)> {
+        threads::list_threads(conn, &inbox, 0, 10)
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.id, t.security))
+            .collect()
+    };
+    assert_eq!(
+        checks(&conn),
+        [("ta2".into(), None), ("ta1".into(), None)],
+        "an unread message has no answer yet"
+    );
+    bodies::put_body(
+        &conn,
+        a,
+        "a2",
+        &MessageBody {
+            text: Some("hi".into()),
+            ..Default::default()
+        },
+        1,
+    )
+    .unwrap();
+    let read = Security {
+        tls: Some(true),
+        dkim: Some(Dkim::Aligned),
+        spf: Some(true),
+        dmarc: Some(true),
+    };
+    bodies::set_security(&conn, a, "a2", read).unwrap();
+    assert_eq!(checks(&conn)[0].1, Some(read));
+    let per_sender = bodies::thread_security(&conn, a, "ta2").unwrap();
+    assert_eq!(
+        per_sender.iter().map(|(_, s)| *s).collect::<Vec<_>>(),
+        [Some(read)],
+        "the thread's messages answer with their sender and checks"
+    );
+    bodies::evict_bodies(&conn, 0).unwrap();
+    assert_eq!(bodies::get_body(&conn, a, "a2", 2).unwrap(), None);
+    assert_eq!(checks(&conn)[0].1, Some(read), "eviction keeps the level");
+    // A later reading from a cached body has no `Received` lines: it does
+    // not take back what the first one learned.
+    let again = Security {
+        tls: None,
+        spf: Some(false),
+        ..read
+    };
+    bodies::set_security(&conn, a, "a2", again).unwrap();
+    let kept = checks(&conn)[0].1.unwrap();
+    assert_eq!((kept.tls, kept.spf), (Some(true), Some(false)));
+    let rows = threads::list_messages(&conn, &inbox, 0, 10).unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r.message_id.as_deref() == Some("a2") && r.security == Some(kept))
+    );
+}
+
+#[test]
+fn sent_sorts_and_dates_a_conversation_by_the_newest_message_sent() {
+    let (conn, a) = common::db();
+    store(
+        &conn,
+        &[
+            meta(a, "mine1", "t1", 100, &["SENT"]),
+            // Someone replied to t1 long after, and t2 holds only sent mail.
+            meta(a, "reply1", "t1", 900, &["INBOX"]),
+            meta(a, "mine2", "t2", 500, &["SENT"]),
+            meta(a, "mine3", "t3", 300, &["SENT"]),
+            meta(a, "reply3", "t3", 400, &["INBOX"]),
+        ],
+    );
+    let sent = ThreadFilter::account(a, set("SENT"));
+    let rows = threads::list_threads(&conn, &sent, 0, 10).unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.id.as_str(), r.last_message_at))
+            .collect::<Vec<_>>(),
+        [("t2", 500), ("t3", 300), ("t1", 100)]
+    );
+    // The row stands for the sent message, and paging by it keeps the order.
+    assert_eq!(rows[2].preview_message_id.as_deref(), Some("mine1"));
+    // The snippet and sender come from the sent message too, not the reply.
+    assert_eq!(rows[2].snippet, "snippet mine1");
+    assert_eq!(rows[2].from_email, "mine1@example.com");
+    // A Sent folder opened by its mailbox id reads the same way.
+    let by_id = ThreadFilter::account(a, mailrs_domain::MailSet::Mailbox("SENT".into()));
+    let again = threads::list_threads(&conn, &by_id, 0, 10).unwrap();
+    assert_eq!(ids(again.clone()), ["t2", "t3", "t1"]);
+    assert_eq!(again[2].last_message_at, 100);
+    let first = threads::list_threads_after(&conn, &sent, None, 2).unwrap();
+    let next = threads::list_threads_after(&conn, &sent, first.last(), 2).unwrap();
+    assert_eq!(ids(next), ["t1"]);
+    // Other folders still go by the newest message overall.
+    let inbox = ThreadFilter::account(a, set("INBOX"));
+    let rows = threads::list_threads(&conn, &inbox, 0, 10).unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.id.as_str(), r.last_message_at))
+            .collect::<Vec<_>>(),
+        [("t1", 900), ("t3", 400)]
+    );
+}
+
+#[test]
+fn sent_date_follows_a_message_leaving_the_folder() {
+    let (conn, a) = common::db();
+    store(
+        &conn,
+        &[
+            meta(a, "m1", "t1", 100, &["SENT"]),
+            meta(a, "m2", "t1", 200, &["SENT"]),
+            meta(a, "m3", "t2", 150, &["SENT"]),
+        ],
+    );
+    let sent = ThreadFilter::account(a, set("SENT"));
+    assert_eq!(
+        ids(threads::list_threads(&conn, &sent, 0, 10).unwrap()),
+        ["t1", "t2"]
+    );
+    messages::apply(&conn, a, &[Change::label("m2", "SENT", false)]).unwrap();
+    let rows = threads::list_threads(&conn, &sent, 0, 10).unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.id.as_str(), r.last_message_at))
+            .collect::<Vec<_>>(),
+        [("t2", 150), ("t1", 100)]
+    );
+}
+
+/// Saving a reply again and again while it is written leaves its
+/// conversation where it was in the inbox, reading as it did.
+#[test]
+fn a_draft_does_not_move_its_conversation_or_take_over_its_row() {
+    let (conn, a) = common::db();
+    store(
+        &conn,
+        &[
+            meta(a, "old", "t1", 100, &["INBOX"]),
+            meta(a, "new", "t2", 500, &["INBOX"]),
+        ],
+    );
+    let inbox = ThreadFilter::account(a, set("INBOX"));
+    let before = threads::list_threads(&conn, &inbox, 0, 10).unwrap();
+    assert_eq!(ids(before.clone()), ["t2", "t1"]);
+    for date in [900, 950] {
+        store(&conn, &[meta(a, "draft", "t1", date, &["DRAFT"])]);
+        let rows = threads::list_threads(&conn, &inbox, 0, 10).unwrap();
+        assert_eq!(ids(rows.clone()), ["t2", "t1"]);
+        assert_eq!(rows[1].last_message_at, 100);
+        assert_eq!(rows[1].snippet, before[1].snippet);
+        assert_eq!(rows[1].from, before[1].from);
+        assert_eq!(rows[1].preview_message_id.as_deref(), Some("old"));
+    }
+    // Drafts still goes by the draft, and shows it.
+    store(&conn, &[meta(a, "alone", "t3", 700, &["DRAFT"])]);
+    let drafts = ThreadFilter::account(a, set("DRAFT"));
+    let rows = threads::list_threads(&conn, &drafts, 0, 10).unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.id.as_str(), r.last_message_at, r.snippet.as_str()))
+            .collect::<Vec<_>>(),
+        [("t1", 950, "snippet draft"), ("t3", 700, "snippet alone")]
+    );
+    // Sent, the reply is mail like any other and moves the conversation up.
+    store(&conn, &[meta(a, "draft", "t1", 960, &["SENT"])]);
+    assert_eq!(
+        ids(threads::list_threads(&conn, &inbox, 0, 10).unwrap()),
+        ["t1", "t2"]
+    );
+}
+
+#[test]
+fn last_received_leaves_a_conversation_where_it_was_when_you_reply() {
+    let (conn, a) = common::db();
+    let mut aside = meta(a, "aside", "t2", 800, &["Label_1"]);
+    aside.from.as_mut().unwrap().email = "Me@example.com".into();
+    store(
+        &conn,
+        &[
+            meta(a, "in1", "t1", 100, &["INBOX"]),
+            meta(a, "in2", "t2", 500, &["INBOX"]),
+            meta(a, "in3", "t3", 300, &["INBOX"]),
+            meta(a, "mine", "t1", 900, &["SENT"]),
+            meta(a, "draft", "t3", 950, &["DRAFT"]),
+            // A reply of one's own filed outside Sent.
+            aside,
+            // A note to oneself is in both places, and came in.
+            meta(a, "note", "t4", 400, &["INBOX", "SENT"]),
+        ],
+    );
+    let sorted = |label: &str, by: SortBy| {
+        let filter = ThreadFilter::account(a, set(label)).with_sort(ListSort {
+            by,
+            reversed: false,
+        });
+        threads::list_threads(&conn, &filter, 0, 10).unwrap()
+    };
+    let rows = sorted("INBOX", SortBy::Received);
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.id.as_str(), r.last_message_at, r.snippet.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("t2", 500, "snippet in2"),
+            ("t4", 400, "snippet note"),
+            ("t3", 300, "snippet in3"),
+            ("t1", 100, "snippet in1"),
+        ]
+    );
+    assert_eq!(ids(sorted("INBOX", SortBy::Date)), ["t1", "t2", "t4", "t3"]);
+    // Sent and Drafts keep to their own messages in either order.
+    assert_eq!(ids(sorted("SENT", SortBy::Received)), ["t1", "t4"]);
+    assert_eq!(sorted("DRAFT", SortBy::Received)[0].last_message_at, 950);
 }

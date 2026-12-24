@@ -4,16 +4,24 @@
 use gtk::gio;
 use serde::{Deserialize, Serialize};
 
-use crate::event_reminders::notice as reminder;
-use crate::notify;
+use mailrs_client::event_reminders::notice as reminder;
+use mailrs_client::notify;
 
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 use macos::Desktop;
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(windows, test))]
+mod toast_text;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::Desktop;
+#[cfg(windows)]
+pub(crate) use windows::post_action_notice;
+#[cfg(not(any(target_os = "macos", windows)))]
 mod linux;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 use linux::Desktop;
 
 pub(super) struct Notifications(Desktop);
@@ -31,9 +39,11 @@ impl Notifications {
             &notice.body,
             Actions {
                 open: notice.target.as_ref().map(|_| Action::OpenMail),
+                shows: notice.target.as_ref().map(notify::thread_shown_for),
                 target: id.to_string(),
                 buttons: notify::Button::ALL
                     .into_iter()
+                    .chain([notify::Button::CopyCode])
                     .filter(|button| notice.buttons.contains(button))
                     .map(Action::Mail)
                     .collect(),
@@ -41,25 +51,52 @@ impl Notifications {
         );
     }
 
-    pub fn reminder(&self, notice: &reminder::Notice) {
-        self.0.post(
-            &notice.id,
-            &notice.title,
-            "",
-            &notice.body,
-            Actions {
-                open: Some(Action::OpenEvent),
-                target: notice.target.clone(),
-                buttons: notice
-                    .buttons
-                    .iter()
-                    .map(|button| match button {
-                        reminder::Button::Join => Action::Join,
-                        reminder::Button::Snooze => Action::Snooze,
-                    })
-                    .collect(),
-            },
-        );
+    /// Posts a reminder and says whether the desktop accepted it.
+    pub async fn reminder(&self, notice: &reminder::Notice) -> bool {
+        let actions = Actions {
+            open: Some(Action::OpenEvent),
+            shows: None,
+            target: notice.target.clone(),
+            buttons: notice
+                .buttons
+                .iter()
+                .map(|button| match button {
+                    reminder::Button::Join => Action::Join,
+                    reminder::Button::Snooze => Action::Snooze,
+                })
+                .collect(),
+        };
+        #[cfg(not(any(target_os = "macos", windows)))]
+        return self
+            .0
+            .post_checked(&notice.id, &notice.title, "", &notice.body, actions)
+            .await;
+        // These two report nothing back.
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            self.0
+                .post(&notice.id, &notice.title, "", &notice.body, actions);
+            true
+        }
+    }
+
+    /// Posts a task's reminder, with Mark Done and Snooze, and says whether
+    /// the desktop accepted it. A click opens the task.
+    pub async fn task_reminder(&self, id: i64, title: &str, body: &str) -> bool {
+        let actions = Actions {
+            open: Some(Action::OpenTask),
+            shows: None,
+            target: id.to_string(),
+            buttons: vec![Action::TaskDone, Action::TaskSnooze],
+        };
+        let key = format!("task-{id}");
+        #[cfg(not(any(target_os = "macos", windows)))]
+        return self.0.post_checked(&key, title, "", body, actions).await;
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            self.0.post(&key, title, "", body, actions);
+            true
+        }
     }
 
     pub fn withdraw(&self, id: &str) {
@@ -74,6 +111,9 @@ enum Action {
     OpenEvent,
     Join,
     Snooze,
+    OpenTask,
+    TaskDone,
+    TaskSnooze,
 }
 
 impl Action {
@@ -81,8 +121,11 @@ impl Action {
         match self {
             Self::Mail(button) => button.label(),
             Self::Join => reminder::Button::Join.label(),
-            Self::Snooze => reminder::Button::Snooze.label(),
-            Self::OpenMail | Self::OpenEvent => unreachable!("opening is not a button"),
+            Self::Snooze | Self::TaskSnooze => reminder::Button::Snooze.label(),
+            Self::TaskDone => mailrs_domain::translate::gettext("Mark Done"),
+            Self::OpenMail | Self::OpenEvent | Self::OpenTask => {
+                unreachable!("opening is not a button")
+            }
         }
     }
 
@@ -93,6 +136,9 @@ impl Action {
             Self::OpenEvent => (reminder::SHOW_EVENT, target.to_string()),
             Self::Join => (reminder::Button::Join.action(), target.to_string()),
             Self::Snooze => (reminder::Button::Snooze.action(), target.to_string()),
+            Self::OpenTask => ("show-task", target.to_string()),
+            Self::TaskDone => ("done-task", target.to_string()),
+            Self::TaskSnooze => ("snooze-task", target.to_string()),
         }
     }
 }
@@ -100,6 +146,11 @@ impl Action {
 #[derive(Debug, Serialize, Deserialize)]
 struct Actions {
     open: Option<Action>,
+    /// The thread the mail notice is about, as `show-thread` takes it. A
+    /// Windows toast opens it straight from this, so a click after the
+    /// app restarted still opens that mail.
+    #[serde(default)]
+    shows: Option<String>,
     target: String,
     buttons: Vec<Action>,
 }

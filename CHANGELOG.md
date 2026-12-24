@@ -4,6 +4,80 @@ Each release of Mailbox, newest first, and before it the releases of
 Penguin Mail it carries on from. GitHub shows the same text on the
 [releases page](https://github.com/spencernorton/mailbox/releases).
 
+## Unreleased
+
+What you write is kept, Exchange accounts, contacts and tasks sit beside your mail, and bookings show as cards. Mailbox now carries Penguin Mail's releases 1.1.0 to 1.1.3, whose [own notes](https://github.com/c9dev/penguin-mail/blob/v1.1.3/CHANGELOG.md) list every fix.
+
+### New
+
+- An open message saves itself to Drafts while you write. Preferences, under Writing, can turn that off.
+- A message is stored the moment you press Send. It is no longer lost when Mailbox quits, you log out or the power fails within the Undo delay or while it uploads: quitting sends what waits, for up to 15 seconds, and anything still on its way goes at the next start.
+- Mailbox asks before it closes on an open message or an unsaved contact.
+- Add an Exchange Server account, for mail on a server your company runs itself. It has folders, search, drafts and sending; it has no calendar, contacts or rules, and it has been tried only against a test server, so please report what you find.
+- Contacts is a space beside Mail and Calendar: one row per person across your accounts, with groups, birthdays, notes and photos, people found only in mail, and duplicates you can merge or link, with Undo.
+- Tasks is a space of its own too. Type a day, a time or a #list into the entry, repeat tasks, add steps and notes, and make a task from a message; it ticks itself when you reply. Tasks with a day show in the calendar, and all of them stay on this computer.
+- Mail about a stay, a flight, an order, a ticket, a bill or a one-time code shows what matters in the list and as a card, with buttons to add it to a calendar, open a map, track a parcel or copy the code. Mailbox reads this on your computer. Read Bookings With the Assistant, which sends such mail to the AI model you chose, stays off until you turn it on.
+- A sender's own logo, from the BIMI record their domain publishes, shows in the list and in the conversation for mail that passed your server's checks. A company logo or initials show where there is none. Show Sender Logos in Preferences turns it off.
+- Subscribe to a public calendar by its link, from Add Calendar in the calendar's sidebar.
+- On Microsoft 365 calendars that support Teams, a new event with guests starts with a Teams meeting. The Meeting row takes it off for one event, and each account's preferences for all.
+- Mail from one provider and a calendar from another can share an address, and Calendar for Invitations saves the events you accept to the calendar you pick.
+- Drag mail onto another account's folder, label or Inbox to carry it there, with its marks and its date. Undo brings it back.
+- When a server shows a certificate your computer does not trust, Mailbox shows its facts and fingerprint, and you can accept that one certificate for that server.
+- Point at a message in the list to flag it or move it to the Trash with one click.
+- Sort the message list by date, last received, sender or subject, either way round. A Compact density shows each message on one line, and Full Window Width opens a conversation over the list.
+- Choose your own keyboard shortcuts on the Keyboard page in Preferences.
+- Pick a color theme for light mode and one for dark mode, change them, or import one from an editor or a terminal, and pick an icon style. Icons follow your desktop's until you do.
+- Choose a font, size and color, underline and highlight words, and align lines while you write. Send as Plain Text leaves the HTML version out, and a Signature Separator switch leaves out the "-- " line.
+- Write, improve, correct and translate drafts with AI, and review the text before it replaces yours.
+- The assistant and the other AI features also work with Grok, GitHub Copilot, OpenCode and API keys of ten providers, and can read pictures and original attachments where you allow it.
+- Let Other AI Apps Use Mailbox, on the AI page, lets Claude Desktop and other apps you run work with your mail, calendar, contacts and tasks. It is off until you turn it on, and then nothing asks first.
+- Hand a message to a program of your own with message actions, in Preferences, under Reading.
+- Make a rule from a message, match a sender's whole domain, and run your rules on mail you already have. Undo takes the whole run back.
+- Right-click a link in a message to copy it, also without its tracking codes. Mailbox strips those codes from a link you click, which Remove Trackers From Links turns off.
+- Each message in a conversation has a More Actions button, and Show Security Marks puts a lock, a seal or a shield beside mail that was encrypted, signed or checked.
+- Mute one account's Inbox or one calendar's reminders, mark a whole folder as read, fold away subfolders, search in the label and folder picker, and see your contacts' birthdays in the calendar.
+
+### Improved
+
+- Notices such as a missing permission or a nearly full mailbox sit behind a bell beside Search, with a count.
+- A message's To line says which of your addresses it went to.
+- Sent sorts and dates conversations by the message you sent and names who it went to, and writing a reply no longer moves a conversation to the top.
+- Mail written as Markdown shows with its formatting, and simple messages follow the dark theme.
+- A collapsed message shows a paperclip when it has attachments, and an open one lists them above its text.
+- Send waits for a file that is still being read, or a masked address that is still being made.
+- The first download of an IMAP account is about eight times faster, and Mailbox gives memory back after heavy work.
+- Accounts reconnect within seconds after the computer wakes or changes network.
+- The window opens at the size you left it, and folders listed by a server show the mail already on this computer at once.
+
+### Fixed
+
+- A message to a server that takes minutes to accept it goes out once, and one that was on its way when the power failed is looked for in Sent before it goes again.
+- A message no longer goes out without a file you attached, and Forward waits until the message and its files have loaded.
+- Removing an account says how many messages have not been sent and saves each to Drafts first.
+- Opening a Send Later message to change it no longer lets it go out half edited at its hour, and one that would not open still goes.
+- A message that waits in the Outbox opens from Drafts with the words that would go. Saved as a draft, it no longer goes out by itself.
+- Send Later takes a message that is already in Drafts. It used to answer that the server held the message.
+- Canceling one scheduled reply leaves the others of that conversation alone, and a scheduled message you send from another account no longer goes out from the first one too.
+- When the connection breaks before an SMTP server confirms a message, Mailbox no longer sends it again and again. It waits in the Outbox and says that it may have gone out. Edit and Delete there look in Sent first.
+- Quitting while the copy of a sent message goes to Sent no longer sends the message again.
+- Save Draft stops a Send that was still waiting, and closing a message waits for files that are still being read, which you can take off again.
+- A draft opens with the sender you wrote it from and with Sign as you left it, and a large message from another address of an Outlook account leaves from that address.
+- Edit Draft brings an open message forward instead of opening a second window on it.
+- Where the server itself holds Send Later mail, as Fastmail does, a message no longer goes out twice, or in spite of Cancel Send, when a slow upload meets its hour.
+- Quitting asks before it throws away an event you are still editing, and Ctrl+Z after running a rule takes that run back, not something you did before it.
+- Undo after deleting contacts brings every one back with its photo, labels and details.
+- A repeating Outlook event keeps the days you deleted and moved when you change its title or reminder, and one day you changed shows once.
+- Dragging a repeating event past a clock change, and splitting one with This and Following, keep every meeting at its hour.
+- An all-day event shows the last day it covers in the editor, and changing an event's time zone keeps the times on screen.
+- An invitation from someone who is not the organizer can no longer hide a real update.
+- iCloud calendars that stayed empty fill in, and large iCloud and CardDAV address books load.
+- IMAP accounts on servers without change tracking, with folders that will not open or with quotation marks in folder names keep syncing.
+- Messages in Arabic, Hebrew and Persian arrive reading from right to left, and Enter, Backspace and Escape belong to an input method while it composes a word.
+- A sender's name made to look like another address can no longer add a second recipient.
+- A letter key no longer acts on the mail behind a dialog or an open menu.
+- A settings file with one value Mailbox cannot read keeps all the others.
+- An update of the mail store that fails, on a full disk or beside another program that has the store open, loses nothing and tells you why. `mailbox-cli` asks you to restart a Mailbox still running from before an update.
+
 ## 1.1.2 — 2026-12-23
 
 Sent mail and calendar changes hold up when a server or the connection fails, a message can set off less by itself, and Mailbox uses less memory and reads less from the disk.

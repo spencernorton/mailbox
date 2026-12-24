@@ -7,13 +7,15 @@ use mailrs_store::unsubscribes::How;
 use mailrs_sync::{History, Leave, MailAction, Permitted, TriageAction};
 
 use super::MainWindow;
-use crate::permission::{Occasion, Permission};
 use crate::ui::confirm::{Tone, confirm};
 use crate::ui::conversation::ConversationView;
-use crate::ui::unsubscribe::{self, ListLine, Way, summary};
-use crate::unsubscribe::{RequestSent, Unsubscribe, choose_with_body};
-use crate::unsubscribe_page::{Adviser, Outcome, PageBrowser, finish, model_adviser, prepare};
+use crate::ui::unsubscribe;
+use crate::unsubscribe_page::PageBrowser;
+use mailrs_client::permission::{Occasion, Permission};
+use mailrs_client::unsubscribe::{ListLine, RequestSent, Way, summary};
+use mailrs_client::unsubscribe_page::{Adviser, Outcome, finish, model_adviser, prepare};
 use mailrs_domain::translate::{fill, gettext};
+use mailrs_sync::unsubscribe::{Unsubscribe, choose_with_body};
 
 /// How leaving a list without a page ended in the window.
 pub(super) enum Left {
@@ -71,7 +73,7 @@ impl MainWindow {
         // request mail goes from.
         let senders = self.settings_with(|s| s.senders(&account));
         let mine: Vec<String> = senders.into_iter().map(|a| a.email).collect();
-        let address = unsubscribe::sent_to(&sent_to, &mine, &account);
+        let address = mailrs_client::unsubscribe::sent_to(&sent_to, &mine, &account);
         let (way, page) = match &method {
             Unsubscribe::OneClick(_) => (Way::OneClick, None),
             Unsubscribe::Email { to, subject, body } => (
@@ -107,7 +109,7 @@ impl MainWindow {
         let this = Rc::clone(self);
         glib::spawn_future_local(async move {
             if let Some(url) = &page {
-                if !unsubscribe::confirm_pages(&this.window, vec![url.clone()]).await {
+                if !unsubscribe::confirm_pages(&this.parent_of(&view), vec![url.clone()]).await {
                     return;
                 }
                 if !view.is_showing(&asked_on) {
@@ -134,7 +136,8 @@ impl MainWindow {
                 _ => drop(tell),
             }
 
-            let Some(ticked) = unsubscribe::confirm(&this.window, lines, hear).await else {
+            let Some(ticked) = unsubscribe::confirm(&this.parent_of(&view), lines, hear).await
+            else {
                 return;
             };
             let Some((_, way)) = ticked.into_iter().next() else {
@@ -208,7 +211,12 @@ impl MainWindow {
     /// Keeps that the person left the list `sender` writes from, so its
     /// conversations stop offering Unsubscribe. The list let go either
     /// way, so a store that would not take the note goes to the log.
-    pub(super) async fn keep_left(&self, account_id: mailrs_domain::AccountId, sender: String, how: How) {
+    pub(super) async fn keep_left(
+        &self,
+        account_id: mailrs_domain::AccountId,
+        sender: String,
+        how: How,
+    ) {
         if sender.is_empty() {
             return;
         }
@@ -302,7 +310,7 @@ impl MainWindow {
         );
         let this = Rc::clone(self);
         glib::spawn_future_local(async move {
-            if !question.ask(&this.window).await {
+            if !question.ask(&this.parent_of(&view)).await {
                 return;
             }
             if this.core.account(account_id).is_none() {

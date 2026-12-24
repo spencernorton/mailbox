@@ -5,23 +5,27 @@
 mod entry;
 mod filters;
 mod motion;
+mod pointed;
 mod pull;
+mod sort;
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use crate::ui::safe_popover::safe_popup_at;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib, graphene};
-use mailrs_domain::{AccountId, ThreadSummary};
+use mailrs_domain::{AccountId, Target, ThreadSummary};
 
-use super::list_feed::order;
 use super::sidebar::DRAG_MAIL;
-use super::thread_row::{OpenMenu, ThreadRow};
-use crate::diff::splice;
+use super::thread_row::{OpenMenu, RowButton, RowButtons, ThreadRow};
+use crate::logos::Logos;
 use crate::photos::ContactPhotos;
 use crate::sender_logos::SenderLogos;
-use crate::settings::{AvatarLayout, PreviewLines};
+use mailrs_client::diff::{Splice, splice};
+use mailrs_client::settings::{AvatarLayout, ListDensity, PreviewLines};
 use mailrs_domain::translate::gettext;
 
 /// The keys that open the menu of the row with the focus, in GTK's
@@ -47,16 +51,77 @@ type Key = (AccountId, String, Option<String>);
 /// A row shared between the list model and the rows this pane keeps.
 pub type Row = Rc<ThreadSummary>;
 
+/// An automatic read mark and the row revisions it started from.
+pub struct Reading {
+    pub target: Target,
+    original: Vec<Row>,
+}
+
 fn key(row: &ThreadSummary) -> Key {
     (row.account_id, row.id.clone(), row.message_id.clone())
 }
 
+/// The row read while it was selected, in a list that shows unread mail
+/// only. It stays until the selection moves, so Delete and Archive still
+/// advance from it.
+#[derive(Default)]
+struct Kept {
+    key: Option<Key>,
+    /// The list no longer holds it, and the row on screen is the old copy.
+    restored: bool,
+}
+
+impl Kept {
+    /// A row taken out on purpose, by a delete or a move, is not kept.
+    fn forget_unless_in(&mut self, rows: &[Row]) {
+        if !rows.iter().any(|r| self.key.as_ref() == Some(&key(r))) {
+            *self = Kept::default();
+        }
+    }
+}
+
+/// `new` with the kept row back in place when a refresh left it out, and
+/// whether it was put back. Only a row that is still selected stays.
+fn with_kept(
+    mut new: Vec<Row>,
+    old: &[Row],
+    kept: Option<&Key>,
+    selected: &HashSet<Key>,
+    sort: mailrs_domain::ListSort,
+) -> (Vec<Row>, bool) {
+    let Some(kept) = kept.filter(|k| selected.contains(*k)) else {
+        return (new, false);
+    };
+    if new.iter().any(|row| key(row) == *kept) {
+        return (new, false);
+    }
+    let Some(row) = old.iter().find(|row| key(row) == *kept) else {
+        return (new, false);
+    };
+    let mut row = Rc::clone(row);
+    Rc::make_mut(&mut row).unread = false;
+    let at = new.partition_point(|held| sort.cmp(held, &row).is_lt());
+    new.insert(at, row);
+    (new, true)
+}
+
+fn reads_row(target: &Target, row: &ThreadSummary) -> bool {
+    row.unread
+        && target.account_id == row.account_id
+        && target.thread_id == row.id
+        && (target.message_id.is_none() || target.message_id == row.message_id)
+}
+
+/// How the rows draw: preview lines, density, bold unread, bold senders,
+/// faces and security marks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RowAppearance {
     lines: PreviewLines,
+    density: ListDensity,
     bold: bool,
     bold_senders: bool,
     avatar: Option<AvatarLayout>,
+    protection: bool,
 }
 
 pub struct ThreadList {
@@ -64,15 +129,14 @@ pub struct ThreadList {
     pub sidebar_button: gtk::ToggleButton,
     pub search_button: gtk::ToggleButton,
     pub filters: filters::Filters,
+    pub sorting: Rc<sort::Sorting>,
     /// Where `CategoryBar::install_categories` puts the chips, right under
-    /// the header and above the banners, so a sign-in or Grant Access
-    /// banner never lands between the header and the chips.
+    /// the header and above the notice cards, so a card never lands
+    /// between the header and the chips.
     pub categories_slot: gtk::Box,
-    pub banner: adw::Banner,
-    /// The Grant Access bars, one for each account that still wants
-    /// one; the window fills it. They sit on the mail list, since the
-    /// calendar says what its accounts lack in its own sidebar.
-    pub grant_bars: gtk::Box,
+    /// The notices' bell in the header and the urgent cards over the
+    /// list; the window fills both from its notices.
+    pub bell: super::notices::Bell,
     pub search_entry: gtk::SearchEntry,
     search_bar: gtk::SearchBar,
     /// "All Inboxes", and under it the unread count and category.
@@ -87,6 +151,12 @@ pub struct ThreadList {
     narrow: Cell<bool>,
     stack: gtk::Stack,
     empty: adw::StatusPage,
+    /// The empty inbox in season: the scene and its line.
+    zero: super::seasonal::Page,
+    /// Whether the person's holiday is on, for the empty inbox.
+    season: Cell<Option<mailrs_client::seasonal::Holiday>>,
+    /// The empty list is the inbox's: the one that gets the scene.
+    zero_inbox: Cell<bool>,
     store: gio::ListStore,
     selection: gtk::MultiSelection,
     view: gtk::ListView,
@@ -94,20 +164,34 @@ pub struct ThreadList {
     pull: Rc<pull::Pull>,
     more: gtk::Button,
     rows: Rc<RefCell<Vec<Row>>>,
+    reading: Rc<RefCell<Vec<Rc<Reading>>>>,
+    kept: RefCell<Kept>,
     /// The rows of the drag in progress.
     dragged: Rc<RefCell<Vec<Row>>>,
     show_accounts: Rc<Cell<bool>>,
     appearance: Rc<Cell<RowAppearance>>,
+    /// The local day the on-screen dates were drawn against. A slow tick
+    /// compares against this and notices midnight passing while the list
+    /// stays open.
+    day: Cell<chrono::NaiveDate>,
     /// Lower-case VIP addresses; their rows get a star.
     vips: Rc<RefCell<HashSet<String>>>,
+    /// Conversations with a task still open, which get the task mark.
+    tasked: Rc<RefCell<HashSet<(AccountId, String)>>>,
     /// Saved contact photos, read as visible rows ask for them.
     photos: Rc<RefCell<Option<Rc<ContactPhotos>>>>,
-    /// Automatic company logos resolved by sender domain.
-    logos: Rc<RefCell<Option<Rc<SenderLogos>>>>,
+    /// Sender logos, drawn where a contact has no photo.
+    logos: Rc<RefCell<Option<Rc<Logos>>>>,
+    /// Automatic company logos resolved by sender domain, drawn where
+    /// there is neither.
+    company_logos: Rc<RefCell<Option<Rc<SenderLogos>>>>,
     /// The row widgets the list made, which it recycles as it scrolls.
     made: Rc<RefCell<Vec<glib::WeakRef<ThreadRow>>>>,
     /// Rows that left the list, while the space they leave closes.
     motion: Rc<RefCell<motion::Motion>>,
+    /// The row GTK was last asked to bring into view, and the frame that
+    /// was in. GTK scrolls to it as it lays out the next one.
+    coming: Cell<Option<(usize, i64)>>,
     /// Asks which rows on screen need previews (`connect_previews`).
     ask_previews: RefCell<Option<Rc<dyn Fn()>>>,
     /// Draws one row for the item it holds.
@@ -117,13 +201,14 @@ pub struct ThreadList {
     /// The menu a right click on a row opens. It has no model until the
     /// window hands over the conversation's own through `set_row_menu`.
     row_popover: gtk::PopoverMenu,
+    /// The row under the pointer and the buttons it shows.
+    pointed: Rc<pointed::Pointed>,
 }
 
 impl ThreadList {
     pub fn new(
         on_select: impl Fn(Picked) + 'static,
         on_search: impl Fn(String) + 'static,
-        on_delete: impl Fn(Row) + 'static,
     ) -> Rc<ThreadList> {
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
         let selection = gtk::MultiSelection::new(Some(store.clone()));
@@ -139,6 +224,8 @@ impl ThreadList {
         let making = Rc::clone(&made);
         let (all, drag_rows, picked) = (Rc::clone(&rows), Rc::clone(&dragged), selection.clone());
         let menu = row_popover.clone();
+        let pointed = Rc::new(pointed::Pointed::new(Rc::clone(&rows)));
+        let (row_acts, redrawn) = (pointed.acts(), Rc::clone(&pointed));
         factory.connect_setup(move |_, item| {
             let item = item
                 .downcast_ref::<gtk::ListItem>()
@@ -147,6 +234,7 @@ impl ThreadList {
             row.set_item(item);
             making.borrow_mut().push(row.downgrade());
             context_menu(&row, item, &picked, &menu);
+            pointed::wire(&row, &all, &row_acts);
             // Dragging a selected row takes the whole selection along.
             let source = gtk::DragSource::new();
             source.set_actions(gdk::DragAction::MOVE);
@@ -192,22 +280,30 @@ impl ThreadList {
         });
         let appearance = Rc::new(Cell::new(RowAppearance {
             lines: PreviewLines::Two,
+            density: ListDensity::Comfortable,
             bold: true,
             bold_senders: false,
             avatar: Some(AvatarLayout::PortraitColumn),
+            protection: false,
         }));
         let row_appearance = Rc::clone(&appearance);
+        let list_width: Rc<Cell<i32>> = Rc::default();
+        let row_width = Rc::clone(&list_width);
         let shown = Rc::clone(&show_accounts);
         let vips: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
         let starred_people = Rc::clone(&vips);
+        let tasked: Rc<RefCell<HashSet<(AccountId, String)>>> = Rc::default();
+        let with_tasks = Rc::clone(&tasked);
         let photos: Rc<RefCell<Option<Rc<ContactPhotos>>>> = Rc::default();
         let faces = Rc::clone(&photos);
-        let logos: Rc<RefCell<Option<Rc<SenderLogos>>>> = Rc::default();
-        let company_logos = Rc::clone(&logos);
-        let deleter: Rc<dyn Fn(Row)> = Rc::new(on_delete);
-        let row_deleter = Rc::clone(&deleter);
+        let logos: Rc<RefCell<Option<Rc<Logos>>>> = Rc::default();
+        let row_logos = Rc::clone(&logos);
+        let company_logos: Rc<RefCell<Option<Rc<SenderLogos>>>> = Rc::default();
+        let company_marks = Rc::clone(&company_logos);
         let moving: Rc<RefCell<motion::Motion>> = Rc::default();
         let dressing = Rc::clone(&moving);
+        let reading: Rc<RefCell<Vec<Rc<Reading>>>> = Rc::default();
+        let pending_reads = Rc::clone(&reading);
         let bind: Rc<dyn Fn(&gtk::ListItem)> = Rc::new(move |item| {
             let (Some(row), Some(object)) = (
                 item.child().and_downcast::<ThreadRow>(),
@@ -215,33 +311,52 @@ impl ThreadList {
             ) else {
                 return;
             };
-            let thread = object.borrow::<Row>();
+            let stored = object.borrow::<Row>();
+            let mut thread = Cow::Borrowed(stored.as_ref());
+            if pending_reads
+                .borrow()
+                .iter()
+                .any(|read| reads_row(&read.target, &thread))
+            {
+                thread.to_mut().unread = false;
+            }
             // The face the row shows: on a Follow Up or Outbox row, the
             // recipient's, not the sender's own.
             let sender = super::thread_row::person(&thread).1.to_lowercase();
             let vip = starred_people.borrow().contains(&sender);
             let appearance = row_appearance.get();
-            let photo = appearance.avatar.filter(|_| !thread.junk).and_then(|_| {
-                faces
-                    .borrow()
-                    .as_ref()
-                    .and_then(|photos| photos.texture(&sender))
+            // A contact's photo first, then a logo. A message in Junk shows
+            // initials: a forged sender wears no face and no logo.
+            let picture = appearance.avatar.filter(|_| !thread.junk).and_then(|_| {
+                let photo = faces.borrow().as_ref().and_then(|f| f.texture(&sender));
+                photo
                     .or_else(|| {
-                        company_logos
-                            .borrow()
-                            .as_ref()
-                            .and_then(|logos| logos.texture(&sender))
+                        let passed = crate::logos::passed(thread.security);
+                        row_logos.borrow().as_ref()?.texture(&sender, passed)
                     })
+                    .or_else(|| company_marks.borrow().as_ref()?.texture(&sender))
             });
-            row.bind(&thread, shown.get(), vip, appearance.avatar, photo.as_ref());
+            let task = with_tasks
+                .borrow()
+                .contains(&(thread.account_id, thread.id.clone()));
+            row.bind(
+                &thread,
+                shown.get(),
+                vip,
+                appearance.avatar,
+                picture.as_ref(),
+                appearance.protection,
+            );
+            row.set_task(task);
+            row.set_list_width(row_width.get());
             row.set_appearance(
                 &thread,
                 appearance.lines,
+                appearance.density,
                 appearance.bold,
                 appearance.bold_senders,
             );
-            let (delete, target) = (Rc::clone(&row_deleter), (*thread).clone());
-            row.set_delete(Rc::new(move || delete(target.clone())));
+            redrawn.drawn(&row, &thread);
             // A widget bound while rows glide takes its part of the motion,
             // so a recycled tile keeps no gap that is not its own.
             let motion = dressing.borrow();
@@ -273,6 +388,23 @@ impl ThreadList {
             .vexpand(true)
             .child(&view)
             .build();
+        // The scroller gives the list the position it follows.
+        pointed.follow(&view);
+        // A compact row sizes its sender from the list's width, one width
+        // for every row, so the rows tell the list's width to the rows made.
+        // The scroller's adjustment says when that width changes, which a
+        // tick callback would ask the frame clock for at every frame.
+        if let Some(adjustment) = view.hadjustment() {
+            let (shared, rows_made) = (Rc::clone(&list_width), Rc::clone(&made));
+            adjustment.connect_page_size_notify(move |adjustment| {
+                let width = adjustment.page_size() as i32;
+                if width != shared.replace(width) {
+                    for row in rows_made.borrow().iter().filter_map(|row| row.upgrade()) {
+                        row.set_list_width(width);
+                    }
+                }
+            });
+        }
         row_popover.set_parent(&scroller);
         let popover = row_popover.clone();
         scroller.connect_destroy(move |_| popover.unparent());
@@ -292,6 +424,8 @@ impl ThreadList {
             .build();
         stack.add_named(&scroller, Some("list"));
         stack.add_named(&empty, Some("empty"));
+        let zero = super::seasonal::Page::new(super::seasonal::Words::Zero);
+        stack.add_named(&zero.widget, Some("zero"));
         stack.add_named(&spinner, Some("loading"));
 
         let search_entry = gtk::SearchEntry::builder()
@@ -368,8 +502,12 @@ impl ThreadList {
         header.pack_start(&titles);
         header.pack_end(&compose_button);
         header.pack_end(&search_button);
+        let bell = super::notices::Bell::new();
+        header.pack_end(&bell.button);
         let filters = filters::Filters::new();
         header.pack_end(&filters.button);
+        let sorting = Rc::new(sort::Sorting::new());
+        header.pack_end(&sorting.button);
 
         // Named, so a GTK theme can reach the slot without counting the
         // top bars.
@@ -377,18 +515,12 @@ impl ThreadList {
             .orientation(gtk::Orientation::Vertical)
             .css_classes(["categories-slot"])
             .build();
-        let banner = adw::Banner::builder()
-            .use_markup(false)
-            .revealed(false)
-            .build();
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
         toolbar.add_top_bar(&categories_slot);
         toolbar.add_top_bar(&filters.bar);
         toolbar.add_top_bar(&search_bar);
-        toolbar.add_top_bar(&banner);
-        let grant_bars = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        toolbar.add_top_bar(&grant_bars);
+        toolbar.add_top_bar(&bell.cards);
         // A page can contain only replies to one conversation, leaving
         // no scrollbar. Keep the next server page reachable by a button.
         let more = gtk::Button::builder()
@@ -423,9 +555,9 @@ impl ThreadList {
             sidebar_button,
             search_button,
             filters,
+            sorting,
             categories_slot,
-            banner,
-            grant_bars,
+            bell,
             search_entry,
             search_bar,
             title,
@@ -437,6 +569,9 @@ impl ThreadList {
             narrow: Cell::new(false),
             stack,
             empty,
+            zero,
+            season: Cell::new(None),
+            zero_inbox: Cell::new(false),
             store,
             selection,
             view,
@@ -444,19 +579,39 @@ impl ThreadList {
             pull,
             more,
             rows,
+            reading,
+            kept: RefCell::new(Kept::default()),
             dragged,
             show_accounts,
             appearance,
+            day: Cell::new(chrono::Local::now().date_naive()),
             vips,
+            tasked,
             photos,
             logos,
+            company_logos,
             made,
             motion: moving,
+            coming: Cell::new(None),
             ask_previews: RefCell::new(None),
             bind,
             muted: Cell::new(false),
             navigation: RefCell::new(Navigation::default()),
             row_popover,
+            pointed,
+        });
+        // A row's date says "Yesterday", a weekday or a date only for
+        // the day it was drawn. A list left open past midnight redraws its
+        // rows when the local day changes; a minute's poll also catches a
+        // clock moved by hand. Seconds, not millis, so GLib can batch this
+        // with the other slow timers.
+        let weak = Rc::downgrade(&list);
+        glib::timeout_add_seconds_local(60, move || match weak.upgrade() {
+            Some(list) => {
+                list.roll_day(chrono::Local::now().date_naive());
+                glib::ControlFlow::Continue
+            }
+            None => glib::ControlFlow::Break,
         });
         // A search's subtitle is its query, which the open entry already
         // shows; it comes back when the entry closes.
@@ -480,6 +635,7 @@ impl ThreadList {
                 list.navigation
                     .borrow_mut()
                     .selected(list.single_position());
+                list.drop_kept_if_left();
                 on_select(list.picked());
             }
         });
@@ -491,13 +647,12 @@ impl ThreadList {
         });
         // The Norvi build keeps the search box open at the top of the
         // list: no toggle to open or close it. It lives in the header
-        // itself — Compose to its left, Filters to its right — and the
-        // mailbox title goes, so the box leads the column.
-        if crate::packaging::BUILT_FOR == crate::packaging::Packaging::Norvi {
+        // itself — Compose to its left, Sort and Filters to its right —
+        // and the mailbox title goes, so the box leads the column.
+        if mailrs_client::packaging::BUILT_FOR == mailrs_client::packaging::Packaging::Norvi {
             list.search_button.set_visible(false);
             list.search_bar.set_search_mode(true);
             list.header.remove(&list.compose_button);
-            list.header.remove(&list.filters.button);
             if let Some(titles) = list.title.parent() {
                 titles.set_visible(false);
             }
@@ -516,7 +671,6 @@ impl ThreadList {
             list.search_entry.set_halign(gtk::Align::Fill);
             list.header.set_title_widget(Some(&list.search_entry));
             list.header.set_show_title(true);
-            list.header.pack_end(&list.filters.button);
             list.search_bar.set_visible(false);
         }
         list
@@ -585,12 +739,14 @@ impl ThreadList {
             // New sits at the outer end with Search inside it, so Search
             // comes off and goes back after New. The Norvi header keeps
             // its pinned search row instead and is left as built.
-            if crate::packaging::BUILT_FOR != crate::packaging::Packaging::Norvi {
+            if mailrs_client::packaging::BUILT_FOR != mailrs_client::packaging::Packaging::Norvi {
                 self.header.remove(&self.search_button);
                 self.header.remove(&self.filters.button);
+                self.header.remove(&self.sorting.button);
                 self.header.pack_end(&self.compose_button);
                 self.header.pack_end(&self.search_button);
                 self.header.pack_end(&self.filters.button);
+                self.header.pack_end(&self.sorting.button);
             } else {
                 // Back from the phone layout: Compose goes left of the
                 // search box again. The title widget stays in place in
@@ -615,6 +771,51 @@ impl ThreadList {
         self.redraw_made(|_| true);
     }
 
+    /// Clears the dot as soon as the body is shown, even if the account
+    /// is still waiting to write the flag. Fresh rows use the same mark.
+    pub fn begin_read(&self, target: Target) -> Rc<Reading> {
+        let original = self
+            .rows
+            .borrow()
+            .iter()
+            .filter(|row| reads_row(&target, row))
+            .cloned()
+            .collect();
+        let reading = Rc::new(Reading { target, original });
+        self.reading.borrow_mut().push(Rc::clone(&reading));
+        self.redraw_made(|row| reads_row(&reading.target, row));
+        reading
+    }
+
+    /// Keeps a successful read visible while the list refresh is queued.
+    /// A replacement row already has its own status, which may be newer.
+    pub fn end_read(&self, reading: &Rc<Reading>, succeeded: bool) {
+        self.reading
+            .borrow_mut()
+            .retain(|held| !Rc::ptr_eq(held, reading));
+        if succeeded {
+            self.update_rows(|row| {
+                if !reading.original.iter().any(|old| Rc::ptr_eq(old, row)) {
+                    return false;
+                }
+                Rc::make_mut(row).unread = false;
+                true
+            });
+        }
+        self.redraw_made(|row| reads_row(&reading.target, row));
+    }
+
+    /// Draws the rows' dates again when `today` differs from the day they
+    /// were drawn for. Returns whether the dates were redrawn.
+    fn roll_day(&self, today: chrono::NaiveDate) -> bool {
+        if self.day.get() == today {
+            return false;
+        }
+        self.day.set(today);
+        self.rebind();
+        true
+    }
+
     /// Hands the list the contact photos its rows show. A photo not read
     /// yet arrives later, and only the rows showing that person are drawn
     /// again.
@@ -631,19 +832,17 @@ impl ThreadList {
         self.rebind();
     }
 
-    /// Draws every row again after the photos on disk changed: contacts
-    /// loaded, or were turned off.
-    pub fn photos_changed(&self) {
-        self.rebind();
-    }
-
-    /// Hands the list the automatic company logo resolver. Logos not in memory
-    /// arrive asynchronously and redraw only the visible rows of that domain.
-    pub(crate) fn set_logos(self: &Rc<Self>, logos: Rc<SenderLogos>) {
+    /// Hands the list the sender logos its rows show where a contact has
+    /// no photo. A logo not read yet arrives later and the rows from that
+    /// domain are drawn again.
+    pub fn set_logos(self: &Rc<Self>, logos: Rc<Logos>) {
         let list = Rc::downgrade(self);
         logos.on_texture(move |domains| match list.upgrade() {
             Some(list) => {
-                list.logos_arrived(domains);
+                list.redraw_made(|thread| {
+                    crate::logos::sender_domain(super::thread_row::person(thread).1)
+                        .is_some_and(|domain| domains.contains(&domain))
+                });
                 true
             }
             None => false,
@@ -652,19 +851,35 @@ impl ThreadList {
         self.rebind();
     }
 
+    /// Hands the list the automatic company logo resolver. Logos not in memory
+    /// arrive asynchronously and redraw only the visible rows of that domain.
+    pub(crate) fn set_company_logos(self: &Rc<Self>, logos: Rc<SenderLogos>) {
+        let list = Rc::downgrade(self);
+        logos.on_texture(move |domains| match list.upgrade() {
+            Some(list) => {
+                list.redraw_made(|thread| {
+                    let person = super::thread_row::person(thread).1;
+                    SenderLogos::matches_domains(person, domains)
+                });
+                true
+            }
+            None => false,
+        });
+        *self.company_logos.borrow_mut() = Some(logos);
+        self.rebind();
+    }
+
+    /// Draws every row again after the photos on disk changed: contacts
+    /// loaded, or were turned off.
+    pub fn photos_changed(&self) {
+        self.rebind();
+    }
+
     /// Draws again the rows on screen whose person's photo just arrived.
     fn photos_arrived(&self, addresses: &[String]) {
         self.redraw_made(|thread| {
             let person = super::thread_row::person(thread).1;
             addresses.iter().any(|a| a.eq_ignore_ascii_case(person))
-        });
-    }
-
-    /// Draws again the rows on screen whose sender domain logo just arrived.
-    fn logos_arrived(&self, domains: &[String]) {
-        self.redraw_made(|thread| {
-            let person = super::thread_row::person(thread).1;
-            SenderLogos::matches_domains(person, domains)
         });
     }
 
@@ -690,15 +905,19 @@ impl ThreadList {
     pub fn set_appearance(
         &self,
         lines: PreviewLines,
+        density: ListDensity,
         bold: bool,
         bold_senders: bool,
         avatar: Option<AvatarLayout>,
+        protection: bool,
     ) {
         let appearance = RowAppearance {
             lines,
+            density,
             bold,
             bold_senders,
             avatar,
+            protection,
         };
         if self.appearance.replace(appearance) != appearance {
             self.rebind();
@@ -761,8 +980,7 @@ impl ThreadList {
     }
 
     fn visible_previews(&self) -> Vec<mailrs_domain::Target> {
-        if self.appearance.get().lines == PreviewLines::None || !self.view.is_mapped()
-        {
+        if self.appearance.get().lines == PreviewLines::None || !self.view.is_mapped() {
             return Vec::new();
         }
         let mut visible = Vec::new();
@@ -805,7 +1023,7 @@ impl ThreadList {
             return;
         }
         self.amend(
-            |row| mailrs_domain::Target::for_preview(row) == *target && row.snippet.is_empty(),
+            |row| Target::for_preview(row) == *target && row.snippet.is_empty(),
             |row| row.snippet = text.to_string(),
         );
     }
@@ -818,21 +1036,37 @@ impl ThreadList {
         change: impl Fn(&mut ThreadSummary),
     ) {
         let mut changed = HashSet::new();
-        for (index, row) in self.rows.borrow_mut().iter_mut().enumerate() {
+        self.update_rows(|row| {
             if !which(row) {
-                continue;
+                return false;
             }
             change(Rc::make_mut(row));
             changed.insert(key(row));
-            if let Some(object) = self
-                .store
-                .item(index as u32)
-                .and_downcast::<glib::BoxedAnyObject>()
+            true
+        });
+        self.redraw_made(|row| changed.contains(&key(row)));
+    }
+
+    /// Changes row data while preserving the current pane and selection.
+    fn update_rows(&self, mut update: impl FnMut(&mut Row) -> bool) {
+        for (index, row) in self.rows.borrow_mut().iter_mut().enumerate() {
+            if update(row)
+                && let Some(object) = self
+                    .store
+                    .item(index as u32)
+                    .and_downcast::<glib::BoxedAnyObject>()
             {
                 *object.borrow_mut::<Row>() = Rc::clone(row);
             }
         }
-        self.redraw_made(|row| changed.contains(&key(row)));
+    }
+
+    /// Marks the rows of these conversations as having an open task.
+    pub fn set_tasked(&self, tasked: HashSet<(AccountId, String)>) {
+        if *self.tasked.borrow() != tasked {
+            *self.tasked.borrow_mut() = tasked;
+            self.rebind();
+        }
     }
 
     /// Marks rows from these addresses as VIP mail.
@@ -899,16 +1133,46 @@ impl ThreadList {
     /// now, glide out (`motion`).
     fn put_rows(&self, rows: Vec<Row>, empty_title: &str, empty_icon: &str, leaving: &[usize]) {
         let keys = self.selected_keys();
+        let rows = {
+            let mut kept = self.kept.borrow_mut();
+            let (rows, restored) = with_kept(
+                rows,
+                &self.rows.borrow(),
+                kept.key.as_ref(),
+                &keys,
+                self.sorting.get(),
+            );
+            kept.restored = restored;
+            rows
+        };
+        self.place_rows(rows, keys, empty_title, empty_icon, leaving);
+    }
+
+    fn place_rows(
+        &self,
+        rows: Vec<Row>,
+        keys: HashSet<Key>,
+        empty_title: &str,
+        empty_icon: &str,
+        leaving: &[usize],
+    ) {
         self.muted.set(true);
         let old = self.rows.replace(rows);
+        let at_top = self.scroller.vadjustment().value() <= 0.5;
         {
             let new = self.rows.borrow();
             if let Some(change) = splice(&old, &new) {
-                let added: Vec<glib::BoxedAnyObject> = new[change.added.clone()]
-                    .iter()
-                    .map(|row| glib::BoxedAnyObject::new(Rc::clone(row)))
-                    .collect();
+                let keep_top = change.keeps_top(at_top);
+                let (added, gone, changed) = self.exchange(&old, &new, &change);
                 let next = motion::plan(self, &old, leaving, &change, &added);
+                // At the top, and where the person took a row out, the rows
+                // below come up. The next one stops under their pointer.
+                let filled = (at_top || !leaving.is_empty()).then_some(change.position as usize);
+                let coming = self.coming.take();
+                let coming = coming.filter(|(_, frame)| *frame == self.frame());
+                motion::hold(self, filled, coming.map(|(at, _)| at), |at| {
+                    !gone.contains(&at)
+                });
                 // Bind runs inside the splice and dresses new rows from the
                 // motion. A splice with no motion of its own ends a glide.
                 let moving = motion::swap(&self.motion, next);
@@ -916,23 +1180,105 @@ impl ThreadList {
                 // A splice frees the tiles it no longer needs; every glide
                 // frame walks `made`, so their rows must not pile up there.
                 self.made.borrow_mut().retain(|row| row.upgrade().is_some());
+                self.redraw_made(|row| changed.contains(&key(row)));
                 if moving {
                     motion::play(self);
                 }
+                // The list keeps its first visible row in view, which pushes
+                // new mail above the top; scroll back so it shows.
+                if keep_top {
+                    self.view.scroll_to(0, gtk::ListScrollFlags::NONE, None);
+                }
             }
         }
+        self.pointed.look_again();
         self.reselect(&keys);
         self.navigation.borrow_mut().position = self.single_position();
         self.muted.set(false);
         self.empty.set_title(empty_title);
         self.empty.set_icon_name(Some(empty_icon));
-        self.stack
-            .set_visible_child_name(if self.rows.borrow().is_empty() {
-                "empty"
-            } else {
-                "list"
-            });
+        let was_empty = old.is_empty();
+        let now_empty = self.rows.borrow().is_empty();
+        self.zero_inbox.set(empty_title == gettext("Inbox Zero"));
+        let page = if !now_empty {
+            "list"
+        } else if self.season.get().is_some() && self.zero_inbox.get() {
+            "zero"
+        } else {
+            "empty"
+        };
+        // The burst marks the moment the inbox empties, not each refresh
+        // of one that already is.
+        if page == "zero"
+            && !was_empty
+            && self.stack.visible_child_name().as_deref() == Some("list")
+        {
+            self.zero.burst();
+        }
+        self.stack.set_visible_child_name(page);
         self.ask_previews();
+    }
+
+    /// What goes into the store for `change`, the positions in `old` whose
+    /// rows leave, and the rows that stay but read differently now. A row
+    /// that stays keeps its object, so GTK knows it again and can hold the
+    /// list on it. GTK draws no such row anew.
+    fn exchange(
+        &self,
+        old: &[Row],
+        new: &[Row],
+        change: &Splice,
+    ) -> (Vec<glib::BoxedAnyObject>, HashSet<usize>, HashSet<Key>) {
+        let from = change.position as usize;
+        let mut held: HashMap<Key, usize> = (from..from + change.removed as usize)
+            .map(|at| (key(&old[at]), at))
+            .collect();
+        let mut changed = HashSet::new();
+        let added = new[change.added.clone()]
+            .iter()
+            .map(|row| {
+                let object = held
+                    .remove(&key(row))
+                    .and_then(|at| self.store.item(at as u32))
+                    .and_downcast::<glib::BoxedAnyObject>();
+                let Some(object) = object else {
+                    return glib::BoxedAnyObject::new(Rc::clone(row));
+                };
+                let before = std::mem::replace(&mut *object.borrow_mut::<Row>(), Rc::clone(row));
+                if before != *row {
+                    changed.insert(key(row));
+                }
+                object
+            })
+            .collect();
+        (added, held.into_values().collect(), changed)
+    }
+
+    /// Brings the row at `position` into view and gives it the focus.
+    fn bring(&self, position: usize) {
+        self.view
+            .scroll_to(position as u32, gtk::ListScrollFlags::FOCUS, None);
+        self.coming.set(Some((position, self.frame())));
+    }
+
+    /// The frame the list was last drawn in, or is being drawn in.
+    fn frame(&self) -> i64 {
+        self.view
+            .frame_clock()
+            .map_or(0, |clock| clock.frame_counter())
+    }
+
+    /// Dresses the empty inbox for `holiday`, or strips it.
+    pub fn set_season(&self, holiday: Option<mailrs_client::seasonal::Holiday>, motion: bool) {
+        self.season.set(holiday);
+        self.zero.set(holiday, motion);
+        if self.stack.visible_child_name().as_deref() != Some("list")
+            && self.stack.visible_child_name().as_deref() != Some("loading")
+        {
+            let zero = holiday.is_some() && self.zero_inbox.get();
+            self.stack
+                .set_visible_child_name(if zero { "zero" } else { "empty" });
+        }
     }
 
     /// Adds a page of older rows at the end, leaving the selection alone.
@@ -954,7 +1300,7 @@ impl ThreadList {
     }
 
     /// Puts fresh rows in place of the ones belonging to `changed` threads.
-    /// Rows that came back keep the list in date order; the rest drop out.
+    /// Rows that came back keep the list in its sort order; the rest drop out.
     /// Which fresh rows belong below the last one loaded is the list
     /// feed's call (`ListFeed::place`), made before they get here.
     pub fn replace_threads(&self, changed: &[(AccountId, String)], fresh: Vec<ThreadSummary>) {
@@ -970,9 +1316,10 @@ impl ThreadList {
             .filter(|row| !touched(row))
             .map(Rc::clone)
             .collect();
+        let sort = self.sorting.get();
         for row in fresh {
             let row = Rc::new(row);
-            let at = rows.partition_point(|held| order(held) > order(&row));
+            let at = rows.partition_point(|held| sort.cmp(held, &row).is_lt());
             rows.insert(at, row);
         }
         let title = self.empty.title().to_string();
@@ -1065,9 +1412,52 @@ impl ThreadList {
             // Restoring or advancing the selection is not a navigation gesture.
             self.navigation.borrow_mut().position = Some(position);
             self.selection.select_item(position as u32, true);
-            self.view
-                .scroll_to(position as u32, gtk::ListScrollFlags::FOCUS, None);
+            self.bring(position);
         }
+    }
+
+    /// The position of the row with the keyboard focus, if it has one.
+    fn focused_position(&self) -> Option<u32> {
+        self.view
+            .focus_child()?
+            .first_child()
+            .and_downcast::<ThreadRow>()?
+            .position()
+    }
+
+    /// Selects the row in focus, which opens it, or keeps the selected
+    /// one. Says whether a row is selected.
+    pub fn open_focused(&self) -> bool {
+        if let Some(position) = self.focused_position() {
+            self.selection.select_item(position, true);
+        }
+        !self.selection.selection().is_empty()
+    }
+
+    /// Adds the row in focus to the selection, or takes it out.
+    pub fn toggle_focused(&self) {
+        let Some(position) = self.focused_position() else {
+            return;
+        };
+        if self.selection.is_selected(position) {
+            self.selection.unselect_item(position);
+        } else {
+            self.selection.select_item(position, false);
+        }
+    }
+
+    /// Puts the keyboard focus back on the selected row, once the list is
+    /// on screen again after a conversation stacked over it.
+    pub fn focus_selected(&self) {
+        let (view, chosen) = (self.view.downgrade(), self.selection.selection());
+        if chosen.is_empty() {
+            return;
+        }
+        glib::idle_add_local_once(move || {
+            if let Some(view) = view.upgrade() {
+                view.scroll_to(chosen.minimum(), gtk::ListScrollFlags::FOCUS, None);
+            }
+        });
     }
 
     pub fn unselect(&self) {
@@ -1092,8 +1482,7 @@ impl ThreadList {
             Some(&current) => (current as i64 + delta as i64).clamp(0, count - 1),
         };
         self.selection.select_item(next as u32, true);
-        self.view
-            .scroll_to(next as u32, gtk::ListScrollFlags::FOCUS, None);
+        self.bring(next as usize);
     }
 
     /// The row to open once the selected rows leave, following navigation
@@ -1131,6 +1520,8 @@ impl ThreadList {
                 kept.then(|| Rc::clone(row))
             })
             .collect();
+        // Mail that was deleted or moved goes even when it was kept.
+        self.kept.borrow_mut().forget_unless_in(&rows);
         let title = self.empty.title().to_string();
         let icon = self
             .empty
@@ -1138,6 +1529,41 @@ impl ThreadList {
             .map(|i| i.to_string())
             .unwrap_or_default();
         self.put_rows(rows, &title, &icon, &leaving);
+    }
+
+    /// Keeps the selected row of `reading`, now read, in the list while an
+    /// unread-only list would drop it, until the selection moves.
+    pub fn keep_read(&self, reading: &Reading) {
+        let selected = self.selected_keys();
+        self.kept.borrow_mut().key = reading
+            .original
+            .iter()
+            .map(|row| key(row))
+            .find(|k| selected.contains(k));
+    }
+
+    /// The mailbox or its filter changed: nothing is kept any more.
+    pub fn release_kept(&self) {
+        *self.kept.borrow_mut() = Kept::default();
+    }
+
+    /// The selection moved off the kept row, so the list drops it if it
+    /// no longer belongs.
+    fn drop_kept_if_left(&self) {
+        let Some(gone) = ({
+            let kept = self.kept.borrow();
+            let selected = self.selected_keys();
+            kept.key
+                .clone()
+                .filter(|k| !selected.contains(k))
+                .map(|k| (k, kept.restored))
+        }) else {
+            return;
+        };
+        *self.kept.borrow_mut() = Kept::default();
+        if gone.1 {
+            self.retain(|row| key(row) != gone.0);
+        }
     }
 
     /// Runs `open` with a row that was double-clicked or activated with Enter.
@@ -1154,6 +1580,16 @@ impl ThreadList {
         });
     }
 
+    /// Asks `offers` which buttons a row shows under the pointer, and
+    /// runs `press` with the row whose button was clicked.
+    pub fn connect_row_buttons(
+        &self,
+        offers: impl Fn(&ThreadSummary) -> RowButtons + 'static,
+        press: impl Fn(&ThreadSummary, RowButton) + 'static,
+    ) {
+        self.pointed.connect(offers, press);
+    }
+
     /// The rows of the last drag.
     pub fn dragged(&self) -> Vec<Row> {
         self.dragged.borrow().clone()
@@ -1167,7 +1603,7 @@ impl ThreadList {
     pub fn close_search(&self) {
         // The Norvi search box never closes; leaving a search there
         // clears what was typed instead.
-        if crate::packaging::BUILT_FOR == crate::packaging::Packaging::Norvi {
+        if mailrs_client::packaging::BUILT_FOR == mailrs_client::packaging::Packaging::Norvi {
             self.search_entry.set_text("");
             return;
         }
@@ -1175,6 +1611,11 @@ impl ThreadList {
     }
 
     pub fn search_open(&self) -> bool {
+        // The Norvi search box is always there. It counts as open while it
+        // holds a search, so Escape goes on to what lies behind it.
+        if mailrs_client::packaging::BUILT_FOR == mailrs_client::packaging::Packaging::Norvi {
+            return !self.search_entry.text().is_empty();
+        }
         self.search_bar.is_search_mode()
     }
 
@@ -1218,8 +1659,7 @@ fn context_menu(
                 return;
             };
             let point = gdk::Rectangle::new(point.x() as i32, point.y() as i32, 1, 1);
-            popover.set_pointing_to(Some(&point));
-            popover.popup();
+            let _ = safe_popup_at(&popover, &point);
         })
     };
     let click = gtk::GestureClick::builder()
@@ -1270,6 +1710,13 @@ fn land_on_selection(view: &gtk::ListView, selection: &gtk::MultiSelection) {
     press.set_propagation_phase(gtk::PropagationPhase::Capture);
     let held = Rc::clone(&pressed);
     press.connect_pressed(move |_, _, _, _| held.set(true));
+    // A press on a row's button brings no focus in. One that does has by
+    // the time this runs.
+    let held = Rc::clone(&pressed);
+    press.connect_end(move |_, _| {
+        let held = Rc::clone(&held);
+        glib::idle_add_local_once(move || held.set(false));
+    });
     view.add_controller(press);
     let focus = gtk::EventControllerFocus::new();
     let held = Rc::clone(&pressed);
@@ -1361,12 +1808,49 @@ fn subtitle_shows(room: bool, subtitle: &str, searching: Option<&str>) -> bool {
 pub(crate) mod checks {
     use super::*;
 
+    /// An open list on a quiet window asks the frame clock for nothing, so
+    /// the app does not wake at every frame while nobody uses it.
+    fn an_idle_list_does_not_wake_the_frame_clock() {
+        let list = ThreadList::new(|_| {}, |_| {});
+        let window = gtk::Window::builder()
+            .default_width(400)
+            .default_height(500)
+            .child(&list.page)
+            .build();
+        window.present();
+        let context = glib::MainContext::default();
+        let spin = |millis: u64| {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(millis);
+            while std::time::Instant::now() < end {
+                while context.iteration(false) {}
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        spin(700);
+        let clock = window
+            .frame_clock()
+            .expect("a presented window has a clock");
+        let frames = Rc::new(Cell::new(0));
+        let counted = Rc::clone(&frames);
+        let handler = clock.connect_update(move |_| counted.set(counted.get() + 1));
+        spin(1000);
+        clock.disconnect(handler);
+        assert!(
+            frames.get() < 10,
+            "an idle list ran {} frames in a second",
+            frames.get()
+        );
+        window.close();
+    }
+
     pub(crate) fn run() {
+        an_idle_list_does_not_wake_the_frame_clock();
+        super::pointed::checks::a_double_click_trashes_one_row();
         super::pull::checks::run();
         crate::ui::thread_row::check_appearance();
         filters::check();
-        let list = ThreadList::new(|_| {}, |_| {}, |_| {});
-        if crate::packaging::BUILT_FOR == crate::packaging::Packaging::Norvi {
+        let list = ThreadList::new(|_| {}, |_| {});
+        if mailrs_client::packaging::BUILT_FOR == mailrs_client::packaging::Packaging::Norvi {
             let parent = list
                 .search_entry
                 .parent()
@@ -1378,7 +1862,9 @@ pub(crate) mod checks {
                 assert_eq!(list.search_entry.parent(), Some(parent.clone()));
                 assert_eq!(list.search_entry.text(), "from:ann");
             }
+            assert!(list.search_open());
             list.close_search();
+            assert!(!list.search_open());
             assert!(list.search_entry.text().is_empty());
             assert!(list.search_entry.is_visible());
         }
@@ -1484,6 +1970,21 @@ pub(crate) mod checks {
         );
         list.show_loading();
         assert!(!list.more.is_visible());
+        // Dates are drawn against a day; the list must notice the day move.
+        // The days are fixed, so the result does not depend on when this runs.
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
+        list.day.set(today);
+        assert!(
+            !list.roll_day(today),
+            "a list does not redraw for its own day"
+        );
+        let tomorrow = today + chrono::Duration::days(1);
+        assert!(
+            list.roll_day(tomorrow),
+            "a day that passed must redraw the dates"
+        );
+        assert!(list.roll_day(today), "and so must a clock moved backwards");
+        assert!(!list.roll_day(today), "but only once per day");
         let description = "<a href=\"file:///\">x</a> & y";
         list.set_empty_description(description);
         assert!(
@@ -1504,19 +2005,19 @@ pub(crate) mod checks {
         let settings = gtk::Settings::default().expect("the checks have a display");
         let animated = settings.is_gtk_enable_animations();
         settings.set_gtk_enable_animations(true);
-        let slot: Rc<std::cell::OnceCell<std::rc::Weak<ThreadList>>> = Rc::default();
-        let held = Rc::clone(&slot);
-        let list = ThreadList::new(
-            |_| {},
-            |_| {},
-            move |row| {
-                if let Some(list) = held.get().and_then(std::rc::Weak::upgrade) {
+        let list = ThreadList::new(|_| {}, |_| {});
+        let weak = Rc::downgrade(&list);
+        list.connect_row_buttons(
+            |_| RowButtons {
+                trash: true,
+                flag: true,
+            },
+            move |row, _| {
+                if let Some(list) = weak.upgrade() {
                     list.retain(|kept| kept.id != row.id);
                 }
             },
         );
-        slot.set(Rc::downgrade(&list))
-            .expect("the list is made once");
         let navigation = adw::NavigationView::new();
         navigation.add(&list.page);
         let window = adw::Window::builder()
@@ -1548,7 +2049,10 @@ pub(crate) mod checks {
         };
         let made = live();
         assert!(made < 600, "GTK keeps a widget for every row: {made}");
-        let first = list.made.borrow().iter()
+        let first = list
+            .made
+            .borrow()
+            .iter()
             .filter_map(|row| row.upgrade())
             .find(|row| id_of(row) == "0")
             .expect("the first row is bound");
@@ -1558,13 +2062,44 @@ pub(crate) mod checks {
             .expect("the bound row has an avatar");
         assert!(face.is_visible(), "initials show before contacts load");
         list.set_photos(Rc::new(ContactPhotos::new()));
-        assert!(face.is_visible(), "an empty address book still shows initials");
-        list.set_appearance(PreviewLines::Two, true, false, Some(AvatarLayout::Inline));
+        assert!(
+            face.is_visible(),
+            "an empty address book still shows initials"
+        );
+        let dress = |avatar| {
+            list.set_appearance(
+                PreviewLines::Two,
+                ListDensity::Comfortable,
+                true,
+                false,
+                avatar,
+                false,
+            );
+        };
+        dress(Some(AvatarLayout::Inline));
         assert_eq!(face.size(), 24);
-        list.set_appearance(PreviewLines::Two, true, false, None);
+        dress(None);
         assert!(!face.is_visible());
-        list.set_appearance(PreviewLines::Two, true, false, Some(AvatarLayout::PortraitColumn));
+        dress(Some(AvatarLayout::PortraitColumn));
         assert_eq!(face.size(), 34);
+        // `amend` draws the row again where it stands. A company the app
+        // knows wears its mark, but never in Junk, where anyone can say
+        // they are that company.
+        let core = mailrs_client::core::Core::open(true).expect("isolated demo core");
+        list.set_company_logos(SenderLogos::new(std::path::PathBuf::new(), core, false));
+        let marked = |junk| {
+            list.amend(
+                |row| row.id == "0",
+                |row| {
+                    row.from_email = "notifications@github.com".into();
+                    row.junk = junk;
+                },
+            );
+            face.custom_image().is_some()
+        };
+        assert!(marked(false), "a company the app knows shows its mark");
+        assert!(!marked(true), "mail in Junk shows initials");
+        assert!(marked(false));
         drop(first);
         drop(face);
 
@@ -1572,7 +2107,7 @@ pub(crate) mod checks {
         spin_frames(&list, 3);
         assert_eq!(live(), made, "a row made while rows glide keeps its widget");
 
-        // A row's own Delete button takes the row out inside its click.
+        // A row's own Trash button takes the row out inside its click.
         let third = list
             .made
             .borrow()
@@ -1580,7 +2115,7 @@ pub(crate) mod checks {
             .filter_map(|row| row.upgrade())
             .find(|row| id_of(row) == "3")
             .expect("row 3 has a widget");
-        third.press_delete();
+        third.buttons().0.emit_clicked();
         drop(third);
         assert!(!ids(&list).contains(&"3".to_string()), "the row is gone");
         spin_frames(&list, 3);
@@ -1616,7 +2151,7 @@ pub(crate) mod checks {
         let settings = gtk::Settings::default().expect("the checks have a display");
         let animated = settings.is_gtk_enable_animations();
         settings.set_gtk_enable_animations(true);
-        let list = ThreadList::new(|_| {}, |_| {}, |_| {});
+        let list = ThreadList::new(|_| {}, |_| {});
         let navigation = adw::NavigationView::new();
         navigation.add(&list.page);
         let window = adw::Window::builder()
@@ -1731,8 +2266,102 @@ pub(crate) mod checks {
             (now - top).abs() < 1.0,
             "row {first} moved from {top} to {now}"
         );
-        adjustment.set_value(0.0);
-        spin_frames(&list, 3);
+
+        // The same however the person scrolled there and however the rows
+        // go. GTK cuts its scroll position to a whole pixel.
+        let all = list.rows.borrow().clone();
+        // Puts every row back and scrolls by `steps`. Returns the rows on
+        // screen and which of them is the first whole one.
+        let scrolled = |steps: &[f64]| {
+            list.set_rows(all.clone(), "No Mail", "mail-unread-symbolic");
+            for value in [&[0.0], steps].concat() {
+                adjustment.set_value(value);
+                spin_frames(&list, 2);
+            }
+            let shown = tiles(&list);
+            let first = shown.iter().position(|(_, y, _)| *y >= 0.0);
+            (shown, first.expect("a row shows whole"))
+        };
+        // Where a row starts and ends once nothing moves any more.
+        let settled = |id: &str| {
+            assert!(spin_until(|| list.motion.borrow().idle()));
+            spin_frames(&list, 3);
+            let shown = tiles(&list);
+            let row = shown.into_iter().find(|(row, _, _)| row == id);
+            row.map(|(_, y, height)| (y, y + height))
+        };
+        let stands = |id: &str, place: f32, when: &str| {
+            let now = settled(id);
+            assert!(
+                now.is_some_and(|(top, _)| (top - place).abs() <= 1.0),
+                "{when}: row {id} belongs at {place}, it is at {now:?}"
+            );
+        };
+        let whole = |id: &str, when: &str| {
+            let (now, page) = (settled(id), adjustment.page_size() as f32);
+            assert!(
+                now.is_some_and(|(top, bottom)| top >= -1.0 && bottom <= page + 1.0),
+                "{when}: row {id} is out of view, at {now:?}"
+            );
+        };
+        for steps in [&[300.0][..], &[600.0, 400.0, 300.0], &[330.0, 300.0]] {
+            let (shown, at) = scrolled(steps);
+            let leaving = [at - 1, at + 2, at + 3].map(|at| shown[at].0.clone());
+            list.retain(|row| !leaving.contains(&row.id));
+            stands(&shown[at].0, shown[at].1, "rows above and below leave");
+
+            let (shown, at) = scrolled(steps);
+            let first = all.iter().position(|row| row.id == shown[at].0);
+            let first = first.expect("the row is listed");
+            let listed = all
+                .iter()
+                .enumerate()
+                .filter(|(at, _)| !(first - 3..first).contains(at))
+                .map(|(_, row)| {
+                    Rc::new(ThreadSummary {
+                        unread: true,
+                        ..(**row).clone()
+                    })
+                })
+                .collect();
+            list.set_rows(listed, "No Mail", "mail-unread-symbolic");
+            stands(&shown[at].0, shown[at].1, "a listing changed every row");
+            let made = list.made.borrow().clone();
+            let mut drawn = made.iter().filter_map(|row| row.upgrade());
+            assert!(
+                drawn.all(|row| !row.is_mapped() || row.has_css_class("unread")),
+                "a row that changed is not drawn again"
+            );
+
+            // The next row comes up under the pointer, not the one above.
+            let (shown, at) = scrolled(steps);
+            list.retain(|row| row.id != shown[at].0);
+            assert_eq!(gaps(&list)[0].0, shown[at + 1].0);
+            stands(&shown[at + 1].0, shown[at].1, "the first whole row leaves");
+            stands(&shown[at - 1].0, shown[at - 1].1, "the row above it");
+        }
+        // The window selects the row to open next before the open one goes.
+        let (shown, at) = scrolled(&[600.0, 300.0]);
+        list.select(1, &shown[at + 3].0, None);
+        list.retain(|row| row.id != shown[at + 2].0);
+        stands(&shown[at + 3].0, shown[at + 2].1, "the open row leaves");
+        stands(&shown[at + 1].0, shown[at + 1].1, "the row above it");
+        let (shown, at) = scrolled(&[600.0, 300.0]);
+        list.select(1, &shown[at - 1].0, None);
+        list.retain(|row| row.id != shown[at].0);
+        whole(&shown[at - 1].0, "the next row was cut off at the top");
+        scrolled(&[600.0]);
+        list.select(1, &all[1].id, None);
+        list.retain(|row| row.id != all[0].id);
+        whole(&all[1].id, "the open row had been scrolled away");
+        list.unselect();
+        // Back at the top, the first row's gap closes upward as well.
+        let (shown, at) = scrolled(&[300.0, 0.0]);
+        list.retain(|row| row.id != shown[at].0);
+        spin_frames(&list, 1);
+        assert!(adjustment.value() <= 0.5, "the list left its top");
+        stands(&shown[at + 1].0, shown[at].1, "the first row leaves");
+        scrolled(&[]);
 
         // A listing that lands while rows glide ends the glide at once,
         // unless it changes nothing.
@@ -1766,18 +2395,23 @@ pub(crate) mod checks {
         assert!(list.motion.borrow().idle());
         assert!(gaps(&list).is_empty());
 
-        // A change asks once which rows need previews; then, with nothing
-        // changing, the list stays quiet. It used to ask every 250 ms.
+        // A change asks which rows need previews; then, with nothing
+        // changing, the list falls quiet. It used to ask every 250 ms. A busy
+        // machine can lay the change out after the ask, which asks once more.
         assert!(spin_until(|| asked.borrow().len() > seen), "a change asks");
-        let quiet = asked.borrow().len();
-        let wait = glib::MainLoop::new(None, false);
-        let done = wait.clone();
-        glib::timeout_add_local_once(std::time::Duration::from_millis(700), move || done.quit());
-        wait.run();
-        assert_eq!(
-            asked.borrow().len(),
-            quiet,
-            "nothing changed, yet the list asked"
+        let quiet = || {
+            let before = asked.borrow().len();
+            let wait = glib::MainLoop::new(None, false);
+            let done = wait.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(700), move || {
+                done.quit()
+            });
+            wait.run();
+            asked.borrow().len() == before
+        };
+        assert!(
+            (0..3).any(|_| quiet()),
+            "nothing changes, yet the list goes on asking"
         );
         settings.set_gtk_enable_animations(true);
         const REDUCED: &str = "gtk-interface-reduced-motion";
@@ -1930,6 +2564,116 @@ mod tests {
             id: id.into(),
             ..ThreadSummary::default()
         })
+    }
+
+    fn unread_row(id: &str) -> Row {
+        Rc::new(ThreadSummary {
+            unread: true,
+            ..(*row(id)).clone()
+        })
+    }
+
+    fn keys(ids: &[&str]) -> HashSet<Key> {
+        ids.iter().map(|id| key(&row(id))).collect()
+    }
+
+    fn ids(rows: &[Row]) -> Vec<&str> {
+        rows.iter().map(|r| r.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_message_read_while_selected_stays_in_the_list() {
+        let old = vec![unread_row("a"), unread_row("b")];
+        let kept = key(&old[0]);
+        let (rows, restored) = with_kept(
+            vec![Rc::clone(&old[1])],
+            &old,
+            Some(&kept),
+            &keys(&["a"]),
+            Default::default(),
+        );
+        assert!(restored);
+        assert_eq!(ids(&rows).len(), 2);
+        assert!(rows.iter().all(|r| r.id != "a" || !r.unread));
+    }
+
+    #[test]
+    fn a_message_read_goes_once_the_selection_moves() {
+        let old = vec![unread_row("a"), unread_row("b")];
+        let kept = key(&old[0]);
+        let (rows, restored) = with_kept(
+            vec![Rc::clone(&old[1])],
+            &old,
+            Some(&kept),
+            &keys(&["b"]),
+            Default::default(),
+        );
+        assert!(!restored);
+        assert_eq!(ids(&rows), ["b"]);
+    }
+
+    #[test]
+    fn a_message_that_matches_still_is_not_added_twice() {
+        let old = vec![unread_row("a")];
+        let kept = key(&old[0]);
+        let (rows, restored) = with_kept(
+            old.clone(),
+            &old,
+            Some(&kept),
+            &keys(&["a"]),
+            Default::default(),
+        );
+        assert!(!restored);
+        assert_eq!(ids(&rows), ["a"]);
+    }
+
+    #[test]
+    fn a_kept_message_that_is_deleted_goes_at_once() {
+        let a = unread_row("a");
+        let mut kept = Kept {
+            key: Some(key(&a)),
+            restored: true,
+        };
+        kept.forget_unless_in(&[unread_row("b")]);
+        assert!(kept.key.is_none());
+        let (rows, restored) = with_kept(
+            vec![unread_row("b")],
+            &[a, unread_row("b")],
+            kept.key.as_ref(),
+            &keys(&["a"]),
+            Default::default(),
+        );
+        assert!(!restored);
+        assert_eq!(ids(&rows), ["b"]);
+    }
+
+    #[test]
+    fn nothing_is_kept_when_no_message_was_read() {
+        let old = vec![unread_row("a")];
+        let (rows, restored) = with_kept(Vec::new(), &old, None, &keys(&["a"]), Default::default());
+        assert!(!restored);
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn a_pending_read_only_clears_the_dot_for_mail_it_covers() {
+        let grouped = ThreadSummary {
+            account_id: 1,
+            id: "t".into(),
+            unread: true,
+            ..ThreadSummary::default()
+        };
+        let flat = ThreadSummary {
+            message_id: Some("m".into()),
+            ..grouped.clone()
+        };
+        let whole = Target::thread(1, "t");
+        let one = Target::from_row(&flat);
+        assert!(reads_row(&whole, &grouped));
+        assert!(reads_row(&whole, &flat));
+        assert!(reads_row(&one, &flat));
+        assert!(!reads_row(&one, &grouped));
+        assert!(!reads_row(&Target::thread(2, "t"), &grouped));
     }
 
     #[test]

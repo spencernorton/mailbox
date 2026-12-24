@@ -23,10 +23,10 @@ use futures::StreamExt;
 use futures::future::LocalBoxFuture;
 use mailrs_domain::{AccountId, MessageBody};
 
-use crate::core::{Core, Sync};
-use crate::open_thread::InlineImage;
-use crate::open_thread::run::InlinePictures as Found;
 use crate::recent::Weighed;
+use mailrs_client::core::{Core, Sync};
+use mailrs_client::inline::InlineImage;
+use mailrs_client::open_thread::run::InlinePictures as Found;
 
 /// Largest inline image a page shows.
 const INLINE_LIMIT: i64 = 5 * 1024 * 1024;
@@ -107,7 +107,7 @@ pub(super) fn inline_wanted(bodies: &[(String, Arc<MessageBody>)]) -> Vec<Pictur
 pub(super) fn thumbnails_wanted(bodies: &[(String, Arc<MessageBody>)]) -> Vec<Picture> {
     let mut wanted: Vec<Picture> = Vec::new();
     for (message_id, body) in bodies {
-        let shown = crate::render::shown_images(body);
+        let shown = mailrs_client::render::shown_images(body);
         for (index, attachment) in body.attachments.iter().enumerate() {
             let Some(attachment_id) = &attachment.attachment_id else {
                 continue;
