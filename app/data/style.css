@@ -2964,6 +2964,63 @@ button.tk-swatch:hover { background: var(--tk-c); }
 button.tk-swatch:focus-visible { outline: 2px solid var(--accent-color); outline-offset: 2px; }
 .tk-calendar { padding: 6px; }
 
+/* ---- Packages. The head, the headings, the hairlines and the empty page are
+   Tasks' own. Names start 60 px in, as the tasks' do, and the details line
+   up with them. ---- */
+.pk-list { padding: 0 18px 24px; }
+button.pk-line { min-height: 0; padding: 10px 8px; border-radius: 10px; background: none; box-shadow: none; font-weight: 400; transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1); }
+button.pk-line:hover { background: alpha(currentColor, 0.045); }
+button.pk-line:active { background: alpha(currentColor, 0.09); }
+button.pk-line:focus-visible { outline: 2px solid var(--accent-color); outline-offset: -2px; }
+.pk-inner { border-spacing: 14px; }
+.pk-sep { min-height: 1px; margin: 0 8px 0 58px; background: var(--line2-color); }
+.pk-tile { min-width: 36px; min-height: 36px; border-radius: 10px; background: alpha(currentColor, 0.07); color: alpha(currentColor, 0.72); }
+.pk-tile.today { background: color-mix(in srgb, var(--accent-bg-color) 14%, transparent); color: var(--accent-color); }
+.app-dark .pk-tile.today { background: color-mix(in srgb, var(--accent-bg-color) 24%, transparent); }
+.pk-tile.good { background: alpha(var(--success-color), 0.14); color: var(--success-color); }
+.app-dark .pk-tile.good { background: alpha(var(--success-color), 0.24); }
+.pk-tile.bad { background: alpha(#b3141d, 0.12); color: #b3141d; }
+.app-dark .pk-tile.bad { background: alpha(#ff9088, 0.2); color: #ff9088; }
+.pk-name { min-height: 20px; font-size: 0.99em; font-weight: 600; }
+.pk-from { min-height: 18px; margin-top: 2px; font-size: 0.85em; color: alpha(currentColor, 0.72); }
+.app-dark .pk-from { color: alpha(currentColor, 0.66); }
+.pk-track { min-width: 132px; transition: opacity 120ms cubic-bezier(0.2, 0, 0, 1); }
+.pk-item.open .pk-track { opacity: 0; }
+.pk-bar { min-height: 4px; border-radius: 2px; background: alpha(currentColor, 0.14); }
+.pk-bar.on { background: alpha(currentColor, 0.5); }
+.pk-track.today .pk-bar.on { background: var(--accent-fill); }
+.pk-track.good .pk-bar.on { background: var(--success-color); }
+.pk-track.bad .pk-bar.on { background: #b3141d; }
+.app-dark .pk-track.bad .pk-bar.on { background: #ff9088; }
+.pk-place { min-width: 190px; }
+.pk-status { font-size: 0.89em; font-weight: 700; font-feature-settings: "tnum"; }
+.pk-status.below { margin-top: 3px; font-size: 0.85em; font-weight: 600; }
+.pk-status.good { color: var(--success-color); }
+.pk-status.bad { color: #b3141d; }
+.app-dark .pk-status.bad { color: #ff9088; }
+.pk-detail { margin-top: 2px; font-size: 0.85em; color: alpha(currentColor, 0.72); font-feature-settings: "tnum"; }
+.app-dark .pk-detail { color: alpha(currentColor, 0.66); }
+
+/* What opens under a line */
+.pk-details { padding: 6px 8px 18px 58px; border-spacing: 14px; }
+.pk-dot { min-width: 7px; min-height: 7px; border-radius: 99px; border: 2px solid alpha(currentColor, 0.3); }
+.pk-dot.on { background: alpha(currentColor, 0.6); border-color: transparent; }
+.pk-way { min-height: 2px; background: alpha(currentColor, 0.14); }
+.pk-way.on { background: alpha(currentColor, 0.5); }
+.pk-stops.today .pk-dot.on, .pk-stops.today .pk-way.on { background: var(--accent-fill); }
+.pk-stops.good .pk-dot.on, .pk-stops.good .pk-way.on { background: var(--success-color); }
+.pk-stops.bad .pk-dot.on, .pk-stops.bad .pk-way.on { background: #b3141d; }
+.app-dark .pk-stops.bad .pk-dot.on, .app-dark .pk-stops.bad .pk-way.on { background: #ff9088; }
+.pk-stop { margin-top: 6px; padding-right: 8px; font-size: 0.85em; font-weight: 600; color: alpha(currentColor, 0.72); }
+.pk-stop.on { color: inherit; }
+.pk-when { font-size: 0.82em; color: alpha(currentColor, 0.72); font-feature-settings: "tnum"; }
+.app-dark .pk-when { color: alpha(currentColor, 0.66); }
+.pk-what { font-size: 0.85em; color: alpha(currentColor, 0.72); }
+.app-dark .pk-what { color: alpha(currentColor, 0.66); }
+.pk-number { font-size: 0.89em; font-weight: 600; font-feature-settings: "tnum"; }
+button.pk-copy { min-width: 28px; min-height: 28px; }
+button.pk-act { min-height: 30px; padding: 0 12px; font-size: 0.89em; }
+
 /* A shortcut's current key on the Keyboard page of Preferences. */
 .keycap {
   padding: 2px 8px; border-radius: 6px; font-feature-settings: "tnum";

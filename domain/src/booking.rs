@@ -20,9 +20,11 @@ mod thing;
 pub mod time;
 
 pub use change::{Change, Field, changes, merge};
+pub(crate) use likely::fold;
 pub use likely::{Meta, is_boarding_file, likely, registrable};
 pub use pass::Pass;
 pub use schema::{Mail, from_pass, from_things, group};
+pub(crate) use thing::clean;
 pub use thing::{HttpsUrl, Thing, Value};
 pub use time::{Clock, Day, Written, Zone, Zoned, duration_minutes};
 

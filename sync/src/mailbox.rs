@@ -17,7 +17,7 @@ use mailrs_domain::{
     Role, SmartMailbox, Target, ThreadSummary,
 };
 use mailrs_store::threads::ThreadFilter;
-use mailrs_store::{Db, flags, follow_ups, messages, outbox, plugins, reminders, threads};
+use mailrs_store::{Db, flags, follow_ups, messages, outbox, parcels, plugins, reminders, threads};
 
 use crate::{Accounts, MailBackend, MovedFrom, RemoteRef, SearchQuery, SyncError};
 
@@ -163,6 +163,8 @@ pub struct PluginMailbox {
     pub empty_description: String,
     /// Whether mail dropped on the sidebar row goes to the plugin.
     pub accepts_drop: bool,
+    /// The row opens a page of the app's own instead of a list of mail.
+    pub page: bool,
 }
 
 /// What the thread list shows.
@@ -2009,6 +2011,10 @@ impl<A: Accounts> Mailboxes<A> {
                         }
                         Mailbox::Flag(color) => flagged.get(color).copied().unwrap_or(0),
                         Mailbox::Vips { emails, .. } => from_vips.unread(emails),
+                        Mailbox::Plugin(plugin) if plugin.page => {
+                            let today = chrono::Local::now().date_naive();
+                            parcels::count_today(c, today, crate::account::parcels::day)?
+                        }
                         Mailbox::Plugin(plugin) => plugins::count_folder(
                             c,
                             &plugin.plugin_id,

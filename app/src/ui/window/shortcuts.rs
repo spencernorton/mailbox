@@ -925,6 +925,9 @@ pub(super) enum Route {
     /// Goes to the tasks page: Ctrl+F and the search keys search the
     /// tasks while it shows.
     Tasks,
+    /// Goes to the page of the app's own that stands in for the mail,
+    /// which takes back its own last change.
+    Page,
     /// Does nothing, since it would act on a conversation the calendar
     /// hides.
     Skip,
@@ -996,6 +999,18 @@ pub(super) fn route(space: Space, name: &str) -> Route {
             Route::Skip
         }
         Space::Contacts => Route::Run,
+    }
+}
+
+/// [`route`] while a page of the app's own, such as Packages, stands in for
+/// the mail. It hides the list and the conversation as the other spaces do,
+/// but it is one of the mailboxes, so searching, checking for mail and going
+/// to another mailbox work as they do in any.
+pub(super) fn page_route(name: &str) -> Route {
+    match name {
+        "undo" => Route::Page,
+        "find" | "search" | "check" | "go-to" => Route::Run,
+        _ => route(Space::Tasks, name),
     }
 }
 
@@ -1394,12 +1409,9 @@ impl MainWindow {
                 // A separate window shows its conversation whatever the
                 // main window shows.
                 let own = Rc::ptr_eq(&view, &win.conversation);
-                match own.then(|| route(win.space(), name)) {
+                match own.then(|| win.route(name)) {
                     None | Some(Route::Run) => run(&win, &view),
-                    Some(Route::Calendar) => win.calendar.focus_search(),
-                    Some(Route::Contacts) => win.contacts_page_key(name),
-                    Some(Route::Tasks) => win.tasks.focus_search(),
-                    Some(Route::Skip) => {}
+                    Some(elsewhere) => win.run_elsewhere(elsewhere, name),
                 }
             });
             group.add_action(&action);
@@ -1428,12 +1440,9 @@ impl MainWindow {
             let weak = Rc::downgrade(self);
             action.connect_activate(move |_, _| {
                 let Some(win) = weak.upgrade() else { return };
-                match route(win.space(), name) {
+                match win.route(name) {
                     Route::Run => run(&win),
-                    Route::Calendar => win.calendar.focus_search(),
-                    Route::Contacts => win.contacts_page_key(name),
-                    Route::Tasks => win.tasks.focus_search(),
-                    Route::Skip => {}
+                    elsewhere => win.run_elsewhere(elsewhere, name),
                 }
             });
             self.actions.add_action(&action);
@@ -1492,6 +1501,10 @@ impl MainWindow {
         let Some(key) = letter_for(pressed, modifiers) else {
             return glib::Propagation::Proceed;
         };
+        // A key for the mail a page hides belongs to the page.
+        if self.route(key.action.trim_start_matches("win.")) == Route::Skip {
+            return glib::Propagation::Proceed;
+        }
         // In the message itself, Control keys select and copy its text.
         if modifiers.contains(PRIMARY) && self.reading_text() {
             return glib::Propagation::Proceed;
@@ -1770,6 +1783,26 @@ mod tests {
         ] {
             assert_eq!(route(Space::Calendar, name), Route::Skip, "{name}");
         }
+    }
+
+    /// A page such as Packages is a mailbox without mail: nothing may touch
+    /// the conversation it hides, and leaving it works as ever.
+    #[test]
+    fn a_page_among_the_mailboxes_hides_the_mail_from_the_keys() {
+        for (name, _) in VIEW_ACTIONS {
+            let expected = match *name {
+                "find" | "customize-toolbar" | "customize-mailboxes" => Route::Run,
+                _ => Route::Skip,
+            };
+            assert_eq!(page_route(name), expected, "{name}");
+        }
+        for name in ["mute", "label", "select-all", "flag-color", "zoom-in"] {
+            assert_eq!(page_route(name), Route::Skip, "{name}");
+        }
+        for name in ["compose", "search", "check", "go-to", "preferences", "quit"] {
+            assert_eq!(page_route(name), Route::Run, "{name}");
+        }
+        assert_eq!(page_route("undo"), Route::Page);
     }
 
     #[test]

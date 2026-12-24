@@ -967,6 +967,7 @@ pub(crate) async fn check_runs_outlive_the_window() {
         empty_title: String::new(),
         empty_description: String::new(),
         accepts_drop: false,
+        page: false,
     });
     let inbox = Mailbox::Unified(crate::ui::Standard::Inbox);
 

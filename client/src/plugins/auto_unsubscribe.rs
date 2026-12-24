@@ -193,6 +193,7 @@ impl Plugin for AutoUnsubscribePlugin {
                     "Drop any email from any account here to unsubscribe automatically.",
                 ),
                 accepts_drop: true,
+                page: false,
             },
             hide_linked_account_folders: hide_linked,
         }]

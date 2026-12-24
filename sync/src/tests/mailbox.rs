@@ -2705,6 +2705,7 @@ async fn plugin_folder_unifies_linked_server_folders_and_local_items_across_acco
         empty_title: "Auto-Unsubscribe Is Empty".into(),
         empty_description: "Drop mail here.".into(),
         accepts_drop: true,
+        page: false,
     };
     let mb = Mailbox::Plugin(plugin);
     let accounts = db

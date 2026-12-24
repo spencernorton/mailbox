@@ -2289,13 +2289,13 @@ impl Sidebar {
                     _ => {}
                 }
             }
+            let said = if shown { count } else { 0 };
             super::name(
                 &row.row,
-                &mailbox_row_name(
-                    &row.name,
-                    if shown { count } else { 0 },
-                    row.mailbox.counts_unread(),
-                ),
+                &match &row.mailbox {
+                    Mailbox::Plugin(plugin) if plugin.page => page_row_name(&row.name, said),
+                    mailbox => mailbox_row_name(&row.name, said, mailbox.counts_unread()),
+                },
             );
             if row.mailbox.counts_unread() {
                 row.count.add_css_class("unread");
@@ -2366,6 +2366,20 @@ fn mailbox_row_name(mailbox: &str, count: i64, unread: bool) -> String {
             &values,
         ),
     }
+}
+
+/// The same for a row that opens a page, whose badge counts what the day
+/// brings rather than mail.
+fn page_row_name(page: &str, count: i64) -> String {
+    if count <= 0 {
+        return page.to_string();
+    }
+    fill_plural(
+        "{page}, {count} today",
+        "{page}, {count} today",
+        count as usize,
+        &[("page", page), ("count", &count.to_string())],
+    )
 }
 
 /// The counts the Mail, Calendar and Tasks toggles carry. Each counts only
@@ -3810,6 +3824,7 @@ mod tests {
             empty_title: String::new(),
             empty_description: String::new(),
             accepts_drop: true,
+            page: false,
         };
         assert!(takes_mail(&Mailbox::Plugin(plugin.clone())));
         assert!(!takes_mail(&Mailbox::Plugin(mailrs_sync::PluginMailbox {

@@ -5,7 +5,7 @@ use gtk::gio;
 use serde::{Deserialize, Serialize};
 
 use mailrs_client::event_reminders::notice as reminder;
-use mailrs_client::notify;
+use mailrs_client::{notify, parcels};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -99,9 +99,37 @@ impl Notifications {
         }
     }
 
+    /// Posts news of one parcel, or of several in one notice, and says
+    /// whether the desktop accepted it. A click opens the parcel or the
+    /// page, and one parcel's notice offers the mail that told of it.
+    pub async fn parcels(&self, notice: &parcels::news::Notice) -> bool {
+        let one = notice.parcel();
+        let actions = Actions {
+            open: Some(Action::OpenParcel),
+            shows: None,
+            target: one.map(|id| id.to_string()).unwrap_or_default(),
+            buttons: one.map(|_| Action::ParcelMail).into_iter().collect(),
+        };
+        let key = one.map_or_else(|| "parcels".into(), parcel_key);
+        let (title, body) = (&notice.title, &notice.body);
+        #[cfg(not(any(target_os = "macos", windows)))]
+        return self.0.post_checked(&key, title, "", body, actions).await;
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            self.0.post(&key, title, "", body, actions);
+            true
+        }
+    }
+
     pub fn withdraw(&self, id: &str) {
         self.0.withdraw(id);
     }
+}
+
+/// What the notification of one parcel is posted under, so that its next
+/// step replaces the last.
+pub(super) fn parcel_key(id: i64) -> String {
+    format!("parcel-{id}")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +142,8 @@ enum Action {
     OpenTask,
     TaskDone,
     TaskSnooze,
+    OpenParcel,
+    ParcelMail,
 }
 
 impl Action {
@@ -123,7 +153,8 @@ impl Action {
             Self::Join => reminder::Button::Join.label(),
             Self::Snooze | Self::TaskSnooze => reminder::Button::Snooze.label(),
             Self::TaskDone => mailrs_domain::translate::gettext("Mark Done"),
-            Self::OpenMail | Self::OpenEvent | Self::OpenTask => {
+            Self::ParcelMail => mailrs_domain::translate::gettext("Open Mail"),
+            Self::OpenMail | Self::OpenEvent | Self::OpenTask | Self::OpenParcel => {
                 unreachable!("opening is not a button")
             }
         }
@@ -139,6 +170,8 @@ impl Action {
             Self::OpenTask => ("show-task", target.to_string()),
             Self::TaskDone => ("done-task", target.to_string()),
             Self::TaskSnooze => ("snooze-task", target.to_string()),
+            Self::OpenParcel => ("show-parcel", target.to_string()),
+            Self::ParcelMail => ("parcel-mail", target.to_string()),
         }
     }
 }

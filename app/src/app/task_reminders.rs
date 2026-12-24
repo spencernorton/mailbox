@@ -66,6 +66,7 @@ impl App {
         let window = self.window.borrow().clone();
         if let Some(window) = window {
             window.tasks.day_may_have_turned();
+            window.packages.day_may_have_turned();
         }
         plan.next
     }

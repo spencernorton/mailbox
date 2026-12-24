@@ -18,6 +18,7 @@ pub mod invitation;
 mod location;
 pub mod mailbox;
 pub mod net;
+pub mod parcel;
 pub mod query;
 pub mod security;
 pub mod sign_in_page;
@@ -1323,4 +1324,7 @@ pub enum ChangeEvent {
         account_id: AccountId,
         name: String,
     },
+    /// Mail changed what is known of the parcels on their way. They belong
+    /// to the person, whichever account the mail came to.
+    ParcelsChanged,
 }

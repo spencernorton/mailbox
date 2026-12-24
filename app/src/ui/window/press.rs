@@ -745,6 +745,7 @@ mod tests {
             empty_title: String::new(),
             empty_description: String::new(),
             accepts_drop: true,
+            page: false,
         });
         let archive = || Press::Button(Button::Archive);
         let folders = Reached {

@@ -2,8 +2,9 @@
 //!
 //! Plugins come in two flavours that share the same [`Plugin`] trait:
 //! - **Built-in plugins** compiled into Mailbox
-//!   ([`auto_unsubscribe::AutoUnsubscribePlugin`] and
-//!   [`meetings::MeetingLinksPlugin`]) with zero startup overhead.
+//!   ([`auto_unsubscribe::AutoUnsubscribePlugin`],
+//!   [`meetings::MeetingLinksPlugin`] and [`packages::PackagesPlugin`]) with
+//!   zero startup overhead.
 //! - **External plugins** discovered from
 //!   `~/.config/penguin-mail/plugins/<folder>/plugin.toml`, which can contribute
 //!   unified sidebar drop folders, thread actions, meeting providers for the
@@ -18,6 +19,7 @@
 pub mod auto_unsubscribe;
 pub mod external;
 pub mod meetings;
+pub mod packages;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -281,14 +283,16 @@ impl PluginRegistry {
 
     /// Builds a registry reading external manifests from `dir` (used by tests).
     pub fn with_external_dir(dir: &std::path::Path) -> Self {
-        let (unsubscribe, meetings) = (
+        let (unsubscribe, meetings, packages) = (
             auto_unsubscribe::AutoUnsubscribePlugin,
             meetings::MeetingLinksPlugin,
+            packages::PackagesPlugin,
         );
         let mut registry = Self {
             plugins: vec![
                 (unsubscribe.meta(), Box::new(unsubscribe)),
                 (meetings.meta(), Box::new(meetings)),
+                (packages.meta(), Box::new(packages)),
             ],
         };
         registry.add_external(dir);
@@ -580,10 +584,11 @@ mod tests {
         let mut settings = Settings::default();
         assert!(registry.is_enabled(auto_unsubscribe::ID, &settings));
         let on = registry.contributions(&settings);
-        assert_eq!(on.folders.len(), 1);
-        assert_eq!(on.folders[0].plugin_id, auto_unsubscribe::ID);
+        let ids: Vec<&str> = on.folders.iter().map(|f| f.plugin_id.as_str()).collect();
+        assert_eq!(ids, [auto_unsubscribe::ID, packages::ID]);
         assert_eq!(on.folders[0].name, "Auto-Unsubscribe");
-        assert!(on.folders[0].accepts_drop);
+        assert!(on.folders[0].accepts_drop && !on.folders[0].page);
+        assert!(on.folders[1].page && !on.folders[1].accepts_drop);
         assert_eq!(
             on.hidden_account_folders,
             HashSet::from(["unsubscribe queue".to_string()])
@@ -599,7 +604,8 @@ mod tests {
         );
         assert!(!registry.is_enabled(auto_unsubscribe::ID, &settings));
         let off = registry.contributions(&settings);
-        assert!(off.folders.is_empty());
+        let ids: Vec<&str> = off.folders.iter().map(|f| f.plugin_id.as_str()).collect();
+        assert_eq!(ids, [packages::ID]);
         assert!(off.hidden_account_folders.is_empty());
         assert!(off.actions.is_empty());
     }

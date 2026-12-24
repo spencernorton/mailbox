@@ -26,8 +26,10 @@ use mailrs_client::settings::Change;
 
 impl MainWindow {
     /// Puts the cursor in the search box. A narrow window that shows the
-    /// conversation alone goes back to the list first.
-    pub(super) fn open_search(&self) {
+    /// conversation alone goes back to the list first, and so does a page
+    /// that has no list.
+    pub(super) fn open_search(self: &Rc<Self>) {
+        self.leave_page();
         if self.nav.is_collapsed() {
             self.nav.set_show_content(false);
         }

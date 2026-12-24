@@ -506,6 +506,47 @@ async fn the_engine_checks_a_pop3_account_at_its_tick() {
     );
 }
 
+/// Nothing else would, for a person who only has accounts like it.
+#[tokio::test]
+async fn the_hourly_tick_of_a_pop3_account_drops_old_parcels() {
+    use mailrs_domain::booking::Step;
+    use mailrs_domain::parcel::Sighting;
+    use mailrs_store::parcels;
+
+    let h = pop3_harness(FakePop3::default(), RemoveSetting::Never).await;
+    let account_id = h.account_id;
+    h.db.write(move |c| {
+        for (order, days) in [("1001", 200), ("1002", 2)] {
+            let seen = Sighting {
+                order: Some(order.into()),
+                step: Some(Step::Shipped),
+                ..Sighting::new("shop.example", now_millis() - days * DAY)
+            };
+            parcels::file(c, account_id, order, &[seen])?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let (mut next_poll, mut next_prune, mut stagger) =
+        (Instant::now(), Instant::now(), Duration::ZERO);
+    crate::engine::tick(
+        &h.sync,
+        &mut next_poll,
+        &mut next_prune,
+        &mut stagger,
+        &EngineConfig::default(),
+    )
+    .await
+    .unwrap();
+    let rows = h.db.read(parcels::list).await.unwrap();
+    let orders: Vec<_> = rows
+        .iter()
+        .filter_map(|r| r.parcel.order.as_deref())
+        .collect();
+    assert_eq!(orders, ["1002"]);
+}
+
 async fn first_check_finished(h: &Pop3Harness) -> bool {
     let account_id = h.account_id;
     h.db.read(move |c| pop3::first_check_finished(c, account_id))

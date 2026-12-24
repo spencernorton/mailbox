@@ -543,6 +543,7 @@ mod tests {
             empty_title: String::new(),
             empty_description: String::new(),
             accepts_drop: true,
+            page: false,
         });
         let ids = Some(("paperless".to_string(), "receipts".to_string()));
         let did = |action| MailAction::Triage(action);

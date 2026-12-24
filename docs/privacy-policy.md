@@ -1,6 +1,6 @@
 # Mailbox privacy policy
 
-Last updated: 23 December 2026
+Last updated: 24 December 2026
 
 Mailbox is a mail and calendar app for Ubuntu, published by NorviTech
 (https://norvitech.com/mailbox/). It is NorviTech's build of Penguin Mail.
@@ -187,6 +187,12 @@ feature, with a Grant Access button that asks Google again.
   in the schema.org format, such as a flight's times or an order's tracking
   number, to show them in a card. It does this on your computer, without any
   AI model.
+- Mailbox reads shipping mail for tracking numbers, delivery days and how far
+  a package is, to list your packages and to tell you when one is delivered.
+  It does this on your computer, without any AI model, and asks no shop or
+  carrier. **Track Package** opens the carrier's or the shop's page in your
+  browser, which then learns which package you looked up. Turning Packages
+  off, under Plugins in Preferences, stops the reading.
 - Tasks and message actions stay on your computer. A message action hands the
   message you choose to a program you added yourself, and what that program
   does with it is up to that program.

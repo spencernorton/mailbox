@@ -1619,6 +1619,51 @@ UPDATE threads SET received_at = COALESCE((
 CREATE INDEX threads_by_draft_order ON threads(draft_at DESC, account_id, id) WHERE draft_at > 0;
 CREATE INDEX threads_by_received_order ON threads(received_at DESC, account_id, id);
 "#,
+    // Parcels on their way, read from shipping mail (`store::parcels`). A
+    // parcel belongs to the person, not to an account or a mail: the shop
+    // may write to one address and the carrier to another, and most people
+    // delete such mail long before the parcel comes. So `parcel_messages`
+    // keeps no reference to the message, and only removing the account of
+    // its last mail takes a parcel with it. The body is the whole parcel as
+    // JSON. A strong key names one parcel, a weak one its order. `told` is
+    // the last step a notification told of.
+    r#"
+CREATE TABLE IF NOT EXISTS parcels (
+    id      INTEGER PRIMARY KEY,
+    body    TEXT NOT NULL,
+    said_at INTEGER NOT NULL,
+    hidden  INTEGER NOT NULL DEFAULT 0,
+    told    TEXT
+);
+CREATE TABLE IF NOT EXISTS parcel_keys (
+    key       TEXT NOT NULL,
+    parcel_id INTEGER NOT NULL REFERENCES parcels(id) ON DELETE CASCADE,
+    strong    INTEGER NOT NULL,
+    PRIMARY KEY (key, parcel_id)
+);
+CREATE INDEX IF NOT EXISTS parcel_keys_by_parcel ON parcel_keys(parcel_id);
+CREATE TABLE IF NOT EXISTS parcel_messages (
+    parcel_id  INTEGER NOT NULL REFERENCES parcels(id) ON DELETE CASCADE,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    message_id TEXT NOT NULL,
+    date       INTEGER NOT NULL,
+    PRIMARY KEY (parcel_id, account_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS parcel_messages_by_message
+    ON parcel_messages(account_id, message_id);
+CREATE TRIGGER IF NOT EXISTS parcels_follow AFTER DELETE ON parcel_messages
+WHEN NOT EXISTS (SELECT 1 FROM parcel_messages WHERE parcel_id = old.parcel_id) BEGIN
+    DELETE FROM parcels WHERE id = old.parcel_id;
+END;
+CREATE TABLE IF NOT EXISTS parcel_reads (
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    message_id TEXT NOT NULL,
+    outcome    TEXT NOT NULL,
+    tries      INTEGER NOT NULL DEFAULT 0,
+    read_at    INTEGER NOT NULL,
+    PRIMARY KEY (account_id, message_id)
+);
+"#,
 ];
 
 /// How long the copy taken before a migration stays once the store has
@@ -2085,7 +2130,7 @@ const COUNTED: usize = 68;
 /// What each step past [`COUNTED`] leaves behind: a table, or a column of a
 /// table that was there. A store that holds it has had the step, whatever
 /// number that ran under.
-const LEAVES: [(usize, &str, Option<&str>); 23] = [
+const LEAVES: [(usize, &str, Option<&str>); 24] = [
     // Step 72 moves its rows on and drops it; see `missing`.
     (69, "embeddings", None),
     (70, "accounts", Some("all_folders")),
@@ -2111,6 +2156,7 @@ const LEAVES: [(usize, &str, Option<&str>); 23] = [
     (89, "tasks", None),
     (90, "invitations", Some("organizer")),
     (91, "threads", Some("received_at")),
+    (92, "parcels", None),
 ];
 
 const _: () = assert!(COUNTED + LEAVES.len() == MIGRATIONS.len());

@@ -572,6 +572,7 @@ impl Plugin for ExternalPlugin {
                             }),
                         empty_description: f.empty_description.clone().unwrap_or_default(),
                         accepts_drop: f.accepts_drop,
+                        page: false,
                     },
                     hide_linked_account_folders: f.hide_linked_account_folders,
                 }

@@ -47,6 +47,7 @@ pub mod moving;
 pub mod narrow_header;
 pub mod notices;
 pub mod own_project;
+mod packages;
 pub mod permission;
 pub mod pgp;
 pub mod plugins_prefs;

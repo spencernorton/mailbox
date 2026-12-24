@@ -45,6 +45,7 @@ mod dock_badge;
 mod hidden;
 mod mail_file;
 mod notifications;
+mod parcel_notices;
 mod reminders;
 mod sending;
 pub(crate) use sending::Storing;
@@ -197,6 +198,8 @@ pub struct App {
     reminder_wake: RefCell<Option<glib::SourceId>>,
     /// A reminder check is reading or posting; another waits for it.
     reminders_running: Cell<bool>,
+    /// What this run has told of parcels.
+    parcels_told: parcel_notices::Told,
     /// Finds and installs newer releases. None in the demo and in a cargo
     /// build, which never update.
     updater: Option<Rc<crate::update::Updater>>,
@@ -314,6 +317,7 @@ impl App {
             storage,
             reminder_wake: RefCell::new(None),
             reminders_running: Cell::new(false),
+            parcels_told: Default::default(),
             updater: crate::update::Updater::for_this_copy(core_demo).map(Rc::new),
             plugins: RefCell::new(mailrs_client::plugins::PluginRegistry::new()),
             mcp_socket: RefCell::new(None),
@@ -392,11 +396,13 @@ impl App {
             }
         });
         app.watch_for_wake(&monitor);
+        app.follow_parcel_switch();
         app.load_accounts();
         app.start_scheduler();
         app.start_storage_checks();
         app.start_event_reminders();
         app.start_task_reminders();
+        app.start_parcel_notices();
         app.watch_contacts();
         app.watch_calendars();
         app.watch_rules();
@@ -582,12 +588,16 @@ impl App {
         let company_logos = after.company_logos && !self.core.demo;
         let logos_changed = after.company_logos != before.company_logos;
         let mcp_changed = after.mcp_server != before.mcp_server;
+        let tracked = self.tracks_parcels();
         *self.settings.borrow_mut() = after;
         if logos_changed {
             self.company_logos.set_enabled(company_logos);
         }
         if mcp_changed {
             self.sync_mcp_socket();
+        }
+        if self.tracks_parcels() != tracked {
+            self.parcel_switch_changed();
         }
         #[cfg(not(windows))]
         if self.settings.borrow().top_bar_icon != before.top_bar_icon {
@@ -2076,6 +2086,7 @@ impl App {
                         account_id,
                         thread_ids,
                     } => this.settle_notifications(*account_id, thread_ids),
+                    ChangeEvent::ParcelsChanged => this.tell_parcel_news(),
                     _ => {}
                 }
             }
@@ -2516,7 +2527,10 @@ impl App {
                     accepted.insert(id);
                 }
             }
-            this.announce_mail(found, &settings, &accepted);
+            let found = this.after_parcel_news(account_id, found).await;
+            if !found.is_empty() {
+                this.announce_mail(found, &settings, &accepted);
+            }
             this.settle_notifications(account_id, &threads);
         });
     }

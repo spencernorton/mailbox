@@ -849,6 +849,50 @@ fn samples() -> Vec<Sample> {
             ),
             ..PLAIN
         },
+        // Mail about parcels that the person has filed out of the inbox. The
+        // Packages page follows them all the same.
+        Sample {
+            account: 0,
+            thread: "t-kiln",
+            id: "kiln-1",
+            from: ("Kiln & Co", "orders@kilnandco.example"),
+            to: &[ME],
+            subject: "Your order has shipped",
+            minutes_ago: DAY + 3 * HOUR,
+            labels: &["CATEGORY_UPDATES"],
+            text: "Your order is on its way.\n\nOrder number: KC-20771\nCarrier: UPS Ground\nTracking number: 1Z999AA10123456784\nEstimated delivery: {in:1}",
+            html: Some(
+                r#"<html><body><p>Your order is on its way.</p><p>Order number: KC-20771<br>Carrier: UPS Ground<br>Tracking number: 1Z999AA10123456784<br>Estimated delivery: {in:1}</p><script type="application/ld+json">{"@context":"http://schema.org","@type":"Order","orderNumber":"KC-20771","orderStatus":"http://schema.org/OrderInTransit","seller":{"@type":"Organization","name":"Kiln & Co"},"acceptedOffer":[{"@type":"Offer","itemOffered":{"@type":"Product","name":"Brass reading lamp"}},{"@type":"Offer","itemOffered":{"@type":"Product","name":"Spare bulb"}}],"orderDelivery":{"@type":"ParcelDelivery","trackingNumber":"1Z999AA10123456784","provider":{"@type":"Organization","name":"UPS"},"expectedArrivalUntil":"{in:1}","deliveryStatus":"http://schema.org/InTransit"}}</script></body></html>"#,
+            ),
+            ..PLAIN
+        },
+        Sample {
+            account: 1,
+            thread: "t-harbor",
+            id: "harbor-1",
+            from: ("Harbor Paper", "hello@harborpaper.example"),
+            to: &[("Dana Reyes", "dana@fernwood.example")],
+            subject: "Delivery update: your package is delayed",
+            minutes_ago: 20 * HOUR,
+            labels: &["CATEGORY_UPDATES"],
+            text: "Your package is delayed. We are sorry about that.\n\nOrder number: HP-5530\nNew estimated delivery date: {in:4}",
+            ..PLAIN
+        },
+        Sample {
+            account: 0,
+            thread: "t-bluebird",
+            id: "bluebird-1",
+            from: ("Bluebird Garden", "orders@bluebirdgarden.example"),
+            to: &[ME],
+            subject: "Your package was delivered",
+            minutes_ago: DAY + 2 * HOUR,
+            labels: &["CATEGORY_UPDATES"],
+            text: "Your package was delivered.\nIt was left near the front door.\n\nOrder number: BG-3318\nTracking number: 9400100000000000000006",
+            html: Some(
+                r#"<html><body><p>Your package was delivered.</p><p>It was left near the front door.</p><p>Order number: BG-3318<br>Tracking number: 9400100000000000000006</p><script type="application/ld+json">{"@context":"http://schema.org","@type":"Order","orderNumber":"BG-3318","orderStatus":"http://schema.org/OrderDelivered","seller":{"@type":"Organization","name":"Bluebird Garden"},"acceptedOffer":{"@type":"Offer","itemOffered":{"@type":"Product","name":"Copper watering can"}},"orderDelivery":{"@type":"ParcelDelivery","trackingNumber":"9400100000000000000006","provider":{"@type":"Organization","name":"USPS"},"deliveryStatus":"http://schema.org/Delivered"}}</script></body></html>"#,
+            ),
+            ..PLAIN
+        },
         Sample {
             account: 1,
             thread: "t-invite",
