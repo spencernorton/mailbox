@@ -136,6 +136,162 @@ fn inset_tile(pixels: &[Pixel], mark: Rect, outer: Pixel) -> Option<(Rect, Rect,
     None
 }
 
+/// An app icon with nothing but a plain margin around it: a filled square
+/// whose corners are rounded or not.
+struct Tile {
+    mark: Rect,
+    /// The radii of the corners: top left, top right, bottom left, bottom
+    /// right.
+    radii: [f64; 4],
+}
+
+impl Tile {
+    /// How far the edge may stray from the shape, in pixels, since every
+    /// maker of icons rounds the corners a little differently.
+    const SLACK: f64 = 2.5;
+
+    /// The tile that fills `mark`. A disc is none, since a round mark sits
+    /// well in a circle, and neither is a square with a gap in its sides, a
+    /// frame around nothing or a square of one color.
+    fn of(pixels: &[Pixel], mark: Rect, outer: Pixel) -> Option<Self> {
+        let (w, h) = (mark.width(), mark.height());
+        let short = w.min(h);
+        if short < 16 || short * 8 < w.max(h) * 7 {
+            return None;
+        }
+        let at = |x: usize, y: usize| pixels[(mark.top + y) * LOGO_EDGE + mark.left + x];
+        let bare = |x: usize, y: usize| close(at(x, y), outer, 24);
+        let radii =
+            [(false, false), (true, false), (false, true), (true, true)].map(|(right, bottom)| {
+                let bared: usize = (0..h / 2)
+                    .map(|y| {
+                        let y = if bottom { h - 1 - y } else { y };
+                        (0..w / 2)
+                            .take_while(|&x| bare(if right { w - 1 - x } else { x }, y))
+                            .count()
+                    })
+                    .sum();
+                // What an arc of radius r leaves of its corner is r²(1 - π/4).
+                (bared as f64 / 0.2146).sqrt()
+            });
+        if radii.iter().any(|&r| r > short as f64 * 0.36) {
+            return None;
+        }
+        let tile = Self { mark, radii };
+        let holds = |x: usize, y: usize| tile.holds(mark.left + x, mark.top + y, Self::SLACK);
+        let closed = |line: &mut dyn Iterator<Item = (usize, usize)>| {
+            line.take_while(|&(x, y)| bare(x, y))
+                .all(|(x, y)| !holds(x, y))
+        };
+        let whole = (0..h).all(|y| {
+            let row = (0..w).map(|x| (x, y));
+            closed(&mut row.clone()) && closed(&mut row.rev())
+        }) && (0..w).all(|x| {
+            let column = (0..h).map(|y| (x, y));
+            closed(&mut column.clone()) && closed(&mut column.rev())
+        }) && ink(pixels, mark, outer).all(|(x, y)| tile.holds(x, y, -Self::SLACK));
+
+        let other_than = |color: Pixel| {
+            (0..h)
+                .flat_map(|y| (0..w).map(move |x| (x, y)))
+                .filter(|&(x, y)| holds(x, y) && !close(at(x, y), color, 24))
+                .count()
+        };
+        let drawn = other_than(outer) * 2 > w * h && other_than(at(w / 2, h / 2)) * 100 >= w * h;
+        (whole && drawn).then_some(tile)
+    }
+
+    /// How far the middle of a pixel of `mark` is from the two sides of the
+    /// corner nearest to it, and the radius of that corner.
+    fn corner(&self, x: usize, y: usize) -> (f64, f64, f64) {
+        let mark = self.mark;
+        let (to_left, to_right) = (x - mark.left, mark.right - 1 - x);
+        let (to_top, to_bottom) = (y - mark.top, mark.bottom - 1 - y);
+        let nearest = usize::from(to_right < to_left) + 2 * usize::from(to_bottom < to_top);
+        (
+            to_left.min(to_right) as f64 + 0.5,
+            to_top.min(to_bottom) as f64 + 0.5,
+            self.radii[nearest],
+        )
+    }
+
+    /// Whether a pixel of `mark` is on the tile, `margin` or more from its
+    /// edge.
+    fn holds(&self, x: usize, y: usize, margin: f64) -> bool {
+        let (dx, dy, r) = self.corner(x, y);
+        if dx < r && dy < r {
+            (r - dx).hypot(r - dy) <= r - margin
+        } else {
+            dx.min(dy) >= margin
+        }
+    }
+
+    /// The color all along the edge of a plain tile, and how far in it
+    /// starts, since a small icon made larger blends into its margin.
+    fn plain(&self, pixels: &[Pixel], outer: Pixel) -> Option<(f64, Pixel)> {
+        let mark = self.mark;
+        let short = mark.width().min(mark.height());
+        [2, 4, 6, 10].into_iter().find_map(|percent| {
+            let depth = (short * percent / 100).max(1) as f64;
+            let mut ring = (mark.top..mark.bottom)
+                .flat_map(|y| (mark.left..mark.right).map(move |x| (x, y)))
+                .filter(|&(x, y)| self.holds(x, y, depth) && !self.holds(x, y, depth + 1.0))
+                .map(|(x, y)| pixels[y * LOGO_EDGE + x]);
+            let color = ring.next()?;
+            let plain = !close(color, outer, 32) && ring.all(|other| close(other, color, 16));
+            plain.then_some((depth, color))
+        })
+    }
+
+    /// The nearest pixel of `mark` that is on the tile, clear of its edge.
+    fn nearest(&self, x: usize, y: usize) -> (usize, usize) {
+        const CLEAR: f64 = 1.5;
+        let (mut dx, mut dy, r) = self.corner(x, y);
+        let from_arc = (r - dx).hypot(r - dy);
+        if r > CLEAR && dx < r && dy < r && from_arc > r - CLEAR {
+            let pull = (r - CLEAR) / from_arc;
+            (dx, dy) = (r - (r - dx) * pull, r - (r - dy) * pull);
+        }
+        let from_side = |at: usize, low: usize, high: usize, by: f64| {
+            let by = by.max(CLEAR) as usize;
+            if at - low <= high - 1 - at {
+                low + by
+            } else {
+                high - 1 - by
+            }
+        };
+        let mark = self.mark;
+        (
+            from_side(x, mark.left, mark.right, dx),
+            from_side(y, mark.top, mark.bottom, dy),
+        )
+    }
+
+    /// The tile as large as the whole canvas, its corners filled up.
+    fn spread(&self, pixels: &[Pixel], outer: Pixel) -> Vec<u8> {
+        let mark = self.mark;
+        let side = mark.width().min(mark.height());
+        let left = mark.left + (mark.width() - side) / 2;
+        let top = mark.top + (mark.height() - side) / 2;
+        let plain = self.plain(pixels, outer);
+        let mut square = Vec::with_capacity(side * side * 4);
+        for y in top..top + side {
+            for x in left..left + side {
+                let color = match plain {
+                    Some((depth, color)) if !self.holds(x, y, depth) => color,
+                    Some(_) => pixels[y * LOGO_EDGE + x],
+                    None => {
+                        let (x, y) = self.nearest(x, y);
+                        pixels[y * LOGO_EDGE + x]
+                    }
+                };
+                square.extend_from_slice(&color);
+            }
+        }
+        resample_rgba(&square, side, side, LOGO_EDGE, LOGO_EDGE)
+    }
+}
+
 fn radius_squared(x: usize, y: usize, cx: f64, cy: f64) -> f64 {
     (x as f64 + 0.5 - cx).powi(2) + (y as f64 + 0.5 - cy).powi(2)
 }
@@ -157,6 +313,12 @@ pub(super) fn fit_circle(canvas: &mut [u8]) -> bool {
             let scale = LOGO_EDGE as f64 / mark.width().max(mark.height()) as f64;
             mark = strokes;
             (inner, tile, scale)
+        } else if let Some(tile) = Tile::of(pixels, mark, outer) {
+            let spread = tile.spread(pixels, outer);
+            canvas.copy_from_slice(&spread);
+            // What is drawn on it may reach into the corners.
+            fit_circle(canvas);
+            return true;
         } else {
             if ink(pixels, mark, outer)
                 .all(|(x, y)| radius_squared(x, y, center, center) <= INK_RADIUS.powi(2))
@@ -296,6 +458,108 @@ mod tests {
         assert!(fit_circle(&mut tile));
         assert_eq!(&tile[..4], &BLUE);
         assert!(!fit_circle(&mut tile));
+    }
+
+    /// Whether a pixel is in a square of 88 pixels in the middle of the
+    /// canvas with corners of `radius`, less `margin` all around.
+    fn in_icon(x: usize, y: usize, radius: f64, margin: f64) -> bool {
+        let (dx, dy) = (x as f64 + 0.5 - 64.0, y as f64 + 0.5 - 64.0);
+        let beyond = |d: f64| (d.abs() - (44.0 - radius)).max(0.0);
+        beyond(dx).hypot(beyond(dy)) <= radius - margin && dx.abs().max(dy.abs()) <= 44.0 - margin
+    }
+
+    #[test]
+    fn an_app_icon_with_rounded_corners_fills_the_circle() {
+        // Its lettering ends close to the right side, as that of many does.
+        let lettering = |x: usize, y: usize| {
+            (32..76).contains(&x) && (40..88).contains(&y)
+                || (76..106).contains(&x) && (52..58).contains(&y)
+        };
+        for radius in [0.0, 6.0, 19.0, 30.0] {
+            let mut icon = image(|x, y| match in_icon(x, y, radius, 0.0) {
+                true if lettering(x, y) => WHITE,
+                true => BLUE,
+                false => WHITE,
+            });
+            assert!(fit_circle(&mut icon), "radius {radius}");
+            let pixels = icon.as_chunks::<4>().0;
+            assert!(
+                Rect::CANVAS.edge().all(|i| close(pixels[i], BLUE, 2)),
+                "radius {radius}"
+            );
+            let drawn: Vec<_> = ink(pixels, Rect::CANVAS, BLUE).collect();
+            // A quarter of the icon was lettering, and the circle is larger.
+            assert!(drawn.len() > 2_300, "radius {radius}: {}", drawn.len());
+            assert!(
+                drawn
+                    .iter()
+                    .all(|&(x, y)| radius_squared(x, y, 64.0, 64.0) < 59.0_f64.powi(2)),
+                "radius {radius}"
+            );
+            assert!(!fit_circle(&mut icon), "radius {radius}");
+        }
+    }
+
+    #[test]
+    fn an_icon_in_many_colors_fills_the_circle_too() {
+        let mut icon = image(|x, y| match in_icon(x, y, 20.0, 0.0) {
+            true => [x as u8, 40, 2 * y as u8, 255],
+            false => WHITE,
+        });
+        assert!(fit_circle(&mut icon));
+        let pixels = icon.as_chunks::<4>().0;
+        // None of the old margin is left, and no color but the icon's own.
+        assert!(pixels.iter().all(|pixel| pixel[1] == 40));
+        assert!(pixels[64 * 128][0] < 30 && pixels[64 * 128 + 127][0] > 98);
+        assert!(!fit_circle(&mut icon));
+    }
+
+    #[test]
+    fn art_that_only_looks_like_an_icon_keeps_its_margin() {
+        let dot = |x: usize, y: usize| (56..72).contains(&x) && (56..72).contains(&y);
+        // A disc, a square of one color, a frame, four squares and a stop
+        // sign.
+        let disc = image(|x, y| match in_icon(x, y, 44.0, 0.0) {
+            true if !dot(x, y) => BLUE,
+            _ => WHITE,
+        });
+        let plain = image(|x, y| {
+            if in_icon(x, y, 12.0, 0.0) {
+                BLUE
+            } else {
+                WHITE
+            }
+        });
+        let frame = image(
+            |x, y| match in_icon(x, y, 12.0, 0.0) && !in_icon(x, y, 12.0, 6.0) {
+                true => BLUE,
+                false => WHITE,
+            },
+        );
+        let four = image(
+            |x, y| match (x.abs_diff(64) < 3 || y.abs_diff(64) < 3, y < 64) {
+                (false, true) if in_icon(x, y, 1.0, 0.0) => BLUE,
+                (false, false) if in_icon(x, y, 1.0, 0.0) => [200, 60, 20, 255],
+                _ => WHITE,
+            },
+        );
+        let sign = image(|x, y| {
+            let (dx, dy) = (x.abs_diff(64), y.abs_diff(64));
+            match dx.max(dy) < 44 && dx + dy < 62 && !dot(x, y) {
+                true => BLUE,
+                false => WHITE,
+            }
+        });
+        for (name, mut art) in [
+            ("disc", disc),
+            ("plain", plain),
+            ("frame", frame),
+            ("four", four),
+            ("sign", sign),
+        ] {
+            fit_circle(&mut art);
+            assert_eq!(art.as_chunks::<4>().0[2], WHITE, "{name}");
+        }
     }
 
     #[test]
