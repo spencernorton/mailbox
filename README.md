@@ -41,7 +41,7 @@
 
 **Contacts and tasks beside your mail.** One row per person across your accounts, and tasks you make from a message that tick themselves when you reply.
 
-**Packages that track themselves.** Mailbox finds tracking numbers and Amazon deliveries in your mail, follows each package on a page of its own, and tells you when it is delivered. It reads the mail on your computer and asks no carrier.
+**Packages that track themselves.** Mailbox finds tracking numbers in your mail, follows each package on a page of its own, and tells you when it is delivered. It reads the mail on your computer and asks no carrier.
 
 **Plugins and smart folders.** Sandboxed plugins add folders, actions and meeting links, and a smart folder lists one folder from every account, such as every inbox at once.
 

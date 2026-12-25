@@ -62,7 +62,7 @@ pub fn day(at: EpochMillis) -> booking::Day {
 /// knows count too, since a shop may mark its mail up in a language these
 /// rules do not read.
 fn likely(from: &str, subject: &str, own: &[String]) -> bool {
-    if own.iter().any(|own| own.eq_ignore_ascii_case(from)) {
+    if own.iter().any(|own| own.eq_ignore_ascii_case(from)) || parcel::left_out(from) {
         return false;
     }
     parcel::likely(from, subject)
@@ -126,7 +126,7 @@ fn together(marked: Vec<Sighting>, text: Vec<Sighting>, html: Vec<Sighting>) -> 
         let numbers = seen.iter().filter_map(|seen| seen.tracking.as_ref());
         numbers.map(|tracking| tracking.number.clone()).collect()
     };
-    let named = |seen: &Sighting| !seen.strong().is_empty();
+    let named = |seen: &Sighting| seen.tracking.is_some();
     let mut found = marked;
     if text.is_empty() || !text.iter().any(named) && html.iter().any(named) {
         found.extend(text);
@@ -159,7 +159,6 @@ fn together(marked: Vec<Sighting>, text: Vec<Sighting>, html: Vec<Sighting>) -> 
     if let Some(only) = first.filter(|first| all.all(|seen| seen.strong() == first.strong())) {
         for seen in found.iter_mut().filter(|seen| !named(seen)) {
             seen.tracking.clone_from(&only.tracking);
-            seen.shipment.clone_from(&only.shipment);
         }
     }
     found
@@ -325,7 +324,10 @@ impl AccountSync {
 
     /// Drops what the store keeps for parcels past their time.
     pub(crate) async fn prune_parcels(&self, now: EpochMillis) -> Result<(), SyncError> {
-        self.db.write(move |c| parcels::prune(c, now)).await?;
+        let today = date_of(now);
+        self.db
+            .write(move |c| parcels::prune(c, now, today, day))
+            .await?;
         Ok(())
     }
 }

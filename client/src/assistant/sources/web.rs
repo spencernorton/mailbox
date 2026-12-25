@@ -209,6 +209,16 @@ pub fn page_client(guard: Guard) -> Result<reqwest::Client, String> {
             attempt.follow()
         }
     });
+    guarded(guard, policy)
+}
+
+/// The same for a caller that looks at each redirect before it follows one,
+/// and checks its address with [`is_local`].
+pub fn hop_client(guard: Guard) -> Result<reqwest::Client, String> {
+    guarded(guard, reqwest::redirect::Policy::none())
+}
+
+fn guarded(guard: Guard, policy: reqwest::redirect::Policy) -> Result<reqwest::Client, String> {
     builder()
         .redirect(policy)
         .no_proxy()
@@ -621,7 +631,7 @@ fn refused_by_guard(error: &reqwest::Error) -> bool {
 /// Whether the address, as written, names this computer or a private
 /// network. It refuses early, with a clear reason. A name that only
 /// resolves to such an address is the [`Guard`]'s to catch.
-fn is_local(url: &Url) -> bool {
+pub(crate) fn is_local(url: &Url) -> bool {
     match url.host() {
         None => true,
         Some(Host::Domain(name)) => {

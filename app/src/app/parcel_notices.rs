@@ -16,7 +16,7 @@ use mailrs_client::parcels::news::{self, Wish};
 use mailrs_client::plugins::packages::{self, PackagesPlugin};
 use mailrs_domain::booking::Step;
 use mailrs_domain::{AccountId, MessageMeta};
-use mailrs_store::parcels as store;
+use mailrs_store::parcels::{self as store, Row};
 
 use super::App;
 use super::notifications::parcel_key;
@@ -25,6 +25,11 @@ use super::notifications::parcel_key;
 /// notification goes out. A slower read files the parcel all the same, and
 /// its news follows.
 const READING: Duration = Duration::from_secs(4);
+/// The same for the number of its parcel, when the mail only links to it.
+const LOOKING: Duration = Duration::from_secs(5);
+/// Seconds between two looks for the numbers that are still missing. The
+/// store knows which of them are worth another one.
+const LOOK_EVERY: u32 = 20 * 60;
 
 /// What this run has told of parcels.
 #[derive(Default)]
@@ -56,15 +61,46 @@ impl App {
         }
     }
 
+    /// Whether a shop's link may be opened for the number its mail left out.
+    pub(super) fn looks_up_parcels(&self) -> bool {
+        let wanted = self.settings_with(|s| {
+            self.plugins_with(|p| PackagesPlugin::looks_up(&p.config_for(packages::ID, s)))
+        });
+        wanted && self.tracks_parcels()
+    }
+
+    /// Looks for the numbers that are missing, if the person wants that.
+    /// One that turns up comes back as a change of the parcel.
+    pub(super) fn look_up_parcels(self: &Rc<Self>) {
+        if self.looks_up_parcels() {
+            let core = Rc::clone(&self.core);
+            glib::spawn_future_local(async move { core.look_up_parcel_numbers().await });
+        }
+    }
+
     /// Registers what a package notification offers, and tells what a mail
     /// brought when the app closed before it could.
     pub(super) fn start_parcel_notices(self: &Rc<Self>) {
         self.install_parcel_actions();
-        self.tell_parcel_news();
+        self.parcels_changed();
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_seconds_local(LOOK_EVERY, move || match weak.upgrade() {
+            Some(app) => {
+                app.look_up_parcels();
+                glib::ControlFlow::Continue
+            }
+            None => glib::ControlFlow::Break,
+        });
     }
 
-    /// Goes over the parcels for news, after a mail changed one.
-    pub(super) fn tell_parcel_news(self: &Rc<Self>) {
+    /// A mail or a look at a shop's page changed a parcel.
+    pub(super) fn parcels_changed(self: &Rc<Self>) {
+        self.tell_parcel_news();
+        self.look_up_parcels();
+    }
+
+    /// Goes over the parcels for news.
+    fn tell_parcel_news(self: &Rc<Self>) {
         let this = Rc::clone(self);
         glib::spawn_future_local(async move { this.post_parcel_news().await });
     }
@@ -142,17 +178,17 @@ impl App {
                     for id in ids {
                         match sync.parcels_in(&id).await {
                             Ok(parcels) if parcels.is_empty() => {}
-                            Ok(parcels) => drop(read.send((id, parcels))),
+                            Ok(_) => drop(read.send(id)),
                             Err(err) => {
                                 tracing::debug!(%err, "could not read new mail for parcels")
                             }
                         }
                     }
                 });
-                let mut about: HashMap<String, Vec<i64>> = HashMap::new();
+                let mut about: Vec<String> = Vec::new();
                 let _ = tokio::time::timeout(READING, async {
-                    while let Some((id, parcels)) = reads.recv().await {
-                        about.insert(id, parcels);
+                    while let Some(id) = reads.recv().await {
+                        about.push(id);
                     }
                 })
                 .await;
@@ -163,32 +199,48 @@ impl App {
         if about.is_empty() {
             return found;
         }
+        let told_of = self.parcels_of(account_id, &about).await;
+        let lacks_number = |row: &Row| row.parcel.tracking.is_none();
+        if self.looks_up_parcels() && told_of.values().flatten().any(lacks_number) {
+            let looking = self.core.look_up_parcel_numbers();
+            let _ = glib::future_with_timeout(LOOKING, looking).await;
+        }
         self.post_parcel_news().await;
-        let parcels: Vec<i64> = about.values().flatten().copied().collect();
-        let rows = self
-            .core
-            .read(move |c| {
-                parcels
-                    .iter()
-                    .filter_map(|id| store::get(c, *id).transpose())
-                    .collect::<mailrs_store::Result<Vec<_>>>()
-            })
-            .await
-            .unwrap_or_default();
+        // Asked again: its number may have shown a parcel to be the one the
+        // carrier wrote about.
+        let told_of = self.parcels_of(account_id, &about).await;
         let steps = self.parcels_told.steps.borrow();
         // Only the mail that brought the news: a later one about the same
         // step, such as the carrier's after the shop's, is mail like any other.
         found.retain(|message| {
-            !about.get(&message.id).is_some_and(|parcels| {
+            !told_of.get(&message.id).is_some_and(|rows| {
                 rows.iter().any(|row| {
                     let step = row.parcel.step;
-                    parcels.contains(&row.id)
-                        && steps.get(&row.id) == Some(&step)
+                    steps.get(&row.id) == Some(&step)
                         && row.parcel.reached(step) == Some(message.date)
                 })
             })
         });
         found
+    }
+
+    /// The parcels each of these messages is about.
+    async fn parcels_of(
+        &self,
+        account_id: AccountId,
+        messages: &[String],
+    ) -> HashMap<String, Vec<Row>> {
+        let messages = messages.to_vec();
+        let read = self.core.read(move |c| {
+            messages
+                .into_iter()
+                .map(|id| {
+                    let rows = store::rows_of_message(c, account_id, &id)?;
+                    Ok((id, rows))
+                })
+                .collect::<mailrs_store::Result<_>>()
+        });
+        read.await.unwrap_or_default()
     }
 
     /// Takes back a parcel's notification, once the person has seen the

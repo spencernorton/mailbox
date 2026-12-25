@@ -1,14 +1,14 @@
 //! Parcels on their way to the person: what one mail says about a parcel,
 //! a [`Sighting`], and what the mails about it add up to, a [`Parcel`].
 //!
-//! Shops tell of a parcel by their order number, carriers by a tracking
-//! number, and Amazon by an id of its own that never appears in the text.
-//! A tracking number or a shipment id names one parcel alone. An order
-//! number does not, since an order can come in several boxes, so it joins
-//! a mail to a parcel only when nothing better does.
+//! Shops tell of a parcel by their order number and carriers by a tracking
+//! number. A tracking number names one parcel alone. An order number does
+//! not, since an order can come in several boxes, so it joins a mail to a
+//! parcel only when nothing better does.
 //!
-//! Nothing here asks a carrier anything. The mails are all there is, and a
-//! parcel's page at the carrier is a link the person may follow.
+//! Only a parcel with a tracking number can be followed. When a shop's mail
+//! leaves the number out, the page its link opens may know it: [`page`] has
+//! the rules for reading that one. Nothing here asks a carrier anything.
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -16,13 +16,13 @@ use serde::{Deserialize, Serialize};
 use crate::EpochMillis;
 use crate::booking::{Day, HttpsUrl, Step, registrable};
 
-mod amazon;
 pub mod carrier;
+pub mod page;
 mod read;
 pub mod when;
 
 pub use carrier::{Carrier, Tracking};
-pub use read::{Letter, likely, marked, read, sender};
+pub use read::{Letter, left_out, likely, marked, over_https, read, sender};
 pub use when::Due;
 
 /// What stands in a parcel's way.
@@ -43,11 +43,9 @@ pub enum Trouble {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sighting {
     /// Who wrote it, as [`sender`] tells: the domain that signed the mail.
-    /// A shop's order and shipment numbers mean something only within it.
+    /// A shop's order numbers mean something only within it.
     pub sender: String,
     pub tracking: Option<Tracking>,
-    /// The shop's own id of the shipment.
-    pub shipment: Option<String>,
     pub order: Option<String>,
     /// The carrier, when the mail names one and no number.
     pub carrier: Option<Carrier>,
@@ -79,7 +77,6 @@ impl Sighting {
         Sighting {
             sender: sender.to_string(),
             tracking: None,
-            shipment: None,
             order: None,
             carrier: None,
             shop: None,
@@ -96,17 +93,9 @@ impl Sighting {
         }
     }
 
-    /// The keys that name this parcel and no other.
-    pub fn strong(&self) -> Vec<String> {
-        let shipment = self
-            .shipment
-            .as_ref()
-            .map(|id| format!("shipment:{}:{id}", self.sender));
-        let tracking = self
-            .tracking
-            .as_ref()
-            .map(|t| format!("tracking:{}", t.number));
-        shipment.into_iter().chain(tracking).collect()
+    /// The key that names this parcel and no other.
+    pub fn strong(&self) -> Option<String> {
+        self.tracking.as_ref().map(Tracking::key)
     }
 
     /// The key it shares with every parcel of its order. Many shops count
@@ -140,6 +129,9 @@ pub struct Parcel {
     pub order: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track: Option<HttpsUrl>,
+    /// The looks at the page behind `track` that brought no number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub looked: Option<Looked>,
     pub step: Step,
     /// The date of the first mail to report each step, in step order.
     pub steps: Vec<(Step, EpochMillis)>,
@@ -158,6 +150,19 @@ pub struct Parcel {
     pub said_at: EpochMillis,
 }
 
+/// How often the shop's page was read for the tracking number in vain, and
+/// when last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Looked {
+    pub tries: u8,
+    pub at: EpochMillis,
+}
+
+/// The hours to wait after each look at the shop's page before the next.
+/// Its site may be down, or the label too new. After the last it is left
+/// alone.
+const LOOK_AGAIN: [i64; 3] = [1, 6, 24];
+
 /// Days after the one it was due that a parcel nobody reported as
 /// delivered still counts as on its way.
 const SILENCE: i32 = 3;
@@ -166,9 +171,9 @@ const SILENCE: i32 = 3;
 const SILENCE_PICKUP: i32 = 7;
 /// The same after its last mail, for a parcel whose mails named no day.
 const SILENCE_UNDATED: i32 = 21;
-/// Days a parcel stays on the page after it came.
-const SHOWN_DELIVERED: i32 = 30;
-/// Days it stays there after its mails fell silent.
+/// Days a parcel is kept after it came.
+const KEPT_DELIVERED: i32 = 14;
+/// Days it stays on the page after its mails fell silent.
 const SHOWN_SILENT: i32 = 14;
 
 /// Where a parcel stands on the page.
@@ -187,9 +192,9 @@ impl Parcel {
     pub fn new(seen: &Sighting) -> Parcel {
         // A mail that names a parcel without saying how far it is, such as
         // one about a delay, is about one that has left the shop.
-        let step = seen.step.unwrap_or(match seen.strong().is_empty() {
-            true => Step::Ordered,
-            false => Step::Shipped,
+        let step = seen.step.unwrap_or(match seen.tracking {
+            None => Step::Ordered,
+            Some(_) => Step::Shipped,
         });
         let mut parcel = Parcel {
             shop: None,
@@ -201,6 +206,7 @@ impl Parcel {
             tracking: None,
             order: None,
             track: None,
+            looked: None,
             step,
             steps: Vec::new(),
             trouble: None,
@@ -255,8 +261,11 @@ impl Parcel {
             self.carrier.clone_from(&seen.carrier);
         }
         let site = |page: &Option<HttpsUrl>| page.as_ref().and_then(|p| registrable(p.host()));
-        if self.track.is_none() || newer && site(&seen.track) == site(&self.track) {
+        let fits = own && seen.track.is_some() || site(&seen.track) == site(&self.track);
+        if (self.track.is_none() || newer && fits) && self.track != seen.track {
             self.track.clone_from(&seen.track);
+            // Nobody has looked at this one yet.
+            self.looked = None;
         }
         fill(&mut self.place, &seen.place, newer);
         self.outgoing |= seen.outgoing;
@@ -375,19 +384,88 @@ impl Parcel {
         carrier().or_else(|| self.track.clone())
     }
 
+    /// Whether the person waits for it: they do not send it, and nobody
+    /// called it off.
+    pub fn is_expected(&self) -> bool {
+        !self.outgoing && self.trouble != Some(Trouble::Cancelled)
+    }
+
+    /// Whether it came so long ago that nobody looks for it any more.
+    /// `day_of` tells the local day of an instant.
+    pub fn is_done(&self, today: NaiveDate, day_of: impl Fn(EpochMillis) -> Day) -> bool {
+        let came = self.reached(Step::Delivered).unwrap_or(self.said_at);
+        self.step == Step::Delivered && Day::of(today).0 - day_of(came).0 >= KEPT_DELIVERED
+    }
+
+    /// The page to look for its number on: the one the shop links to, while
+    /// the number is all that keeps the parcel off the page and the last
+    /// look was long enough ago. Before it is sent it has none, and a sender
+    /// that is left out is not asked, also when an older build kept its mail.
+    pub fn to_look_at(
+        &self,
+        now: EpochMillis,
+        today: NaiveDate,
+        day_of: impl Fn(EpochMillis) -> Day,
+    ) -> Option<&HttpsUrl> {
+        let sent = self.step > Step::Ordered;
+        let lacks = sent && self.tracking.is_none() && self.standing(today, day_of).is_some();
+        let again = self.looked.is_none_or(|looked| {
+            let wait = usize::from(looked.tries).checked_sub(1);
+            let hours = wait.and_then(|wait| LOOK_AGAIN.get(wait));
+            hours.is_some_and(|hours| now - looked.at >= hours * 60 * 60 * 1000)
+        });
+        let out = self.seller.as_deref().is_some_and(left_out);
+        self.track.as_ref().filter(|_| lacks && again && !out)
+    }
+
+    /// Records a look at the shop's page that brought no number. When it
+    /// was the `last`, no other follows.
+    pub fn looked(&mut self, now: EpochMillis, last: bool) {
+        let tries = self.looked.map_or(0, |looked| looked.tries);
+        self.looked = Some(Looked {
+            tries: match last {
+                true => u8::MAX,
+                false => tries.saturating_add(1),
+            },
+            at: now,
+        });
+    }
+
+    /// Lets go of what it was, who sent it and where it was left, and keeps
+    /// the number, so that a late mail about it does not start it again.
+    pub fn forget(&mut self) {
+        self.shop = None;
+        self.seller = None;
+        self.title = None;
+        self.count = None;
+        self.shipper = None;
+        self.order = None;
+        self.track = None;
+        self.looked = None;
+        self.due = None;
+        self.place = None;
+        self.steps.retain(|(step, _)| *step == Step::Delivered);
+    }
+
     /// Where it stands on the page on `today`, or `None` when it has no
-    /// place there: sent by the person, called off, or long done with.
+    /// place there: without a tracking number, which leaves nothing to
+    /// follow it by, sent by the person, called off, or long done with.
     /// `day_of` tells the local day of an instant.
     pub fn group(&self, today: NaiveDate, day_of: impl Fn(EpochMillis) -> Day) -> Option<Group> {
-        if self.outgoing || self.trouble == Some(Trouble::Cancelled) {
+        self.tracking.as_ref()?;
+        self.standing(today, day_of)
+    }
+
+    /// The same, whether it has a number or not.
+    fn standing(&self, today: NaiveDate, day_of: impl Fn(EpochMillis) -> Day) -> Option<Group> {
+        if !self.is_expected() || self.is_done(today, &day_of) {
             return None;
+        }
+        if self.step == Step::Delivered {
+            return Some(Group::Delivered);
         }
         let today = Day::of(today);
         let said = day_of(self.said_at);
-        if self.step == Step::Delivered {
-            let came = self.reached(Step::Delivered).map_or(said, &day_of);
-            return (today.0 - came.0 <= SHOWN_DELIVERED).then_some(Group::Delivered);
-        }
         // A new mail about a late parcel keeps it, though its day is past.
         let (last, patience) = match (self.step, self.due) {
             // A van is back by the evening, and not every carrier writes
@@ -463,6 +541,14 @@ mod tests {
 
     const HOUR: EpochMillis = 60 * 60 * 1000;
 
+    /// The same mail with a tracking number, which puts it on the page.
+    fn numbered(step: Step, at: EpochMillis) -> Sighting {
+        Sighting {
+            tracking: carrier::proven("1Z999AA10123456784"),
+            ..mail(step, at)
+        }
+    }
+
     /// A mail from the shop about order 1001, sent at `at`.
     fn mail(step: Step, at: EpochMillis) -> Sighting {
         Sighting {
@@ -497,7 +583,7 @@ mod tests {
     #[test]
     fn a_number_names_one_parcel_and_an_order_does_not() {
         let mut seen = mail(Step::Shipped, 1);
-        assert!(seen.strong().is_empty());
+        assert_eq!(seen.strong(), None);
         assert_eq!(seen.weak().as_deref(), Some("order:shop.example:1001"));
         seen.order = Some("ex-10010001".into());
         assert_eq!(
@@ -505,11 +591,10 @@ mod tests {
             Some("order:shop.example:EX-10010001"),
             "however long, it is the shop's own"
         );
-        seen.shipment = Some("AbC1".into());
         seen.tracking = carrier::proven("1Z999AA10123456784");
         assert_eq!(
-            seen.strong(),
-            ["shipment:shop.example:AbC1", "tracking:1Z999AA10123456784"]
+            seen.strong().as_deref(),
+            Some("tracking:1Z999AA10123456784")
         );
     }
 
@@ -716,7 +801,7 @@ mod tests {
         let shipped = |on, due| {
             Parcel::new(&Sighting {
                 due,
-                ..mail(Step::Shipped, noon(on))
+                ..numbered(Step::Shipped, noon(on))
             })
         };
         assert_eq!(group(&shipped(10, due(15)), 14), Some(Group::Coming));
@@ -739,14 +824,106 @@ mod tests {
             "new mail"
         );
 
-        let out = Parcel::new(&mail(Step::OutForDelivery, noon(15)));
+        let out = Parcel::new(&numbered(Step::OutForDelivery, noon(15)));
         assert_eq!(group(&out, 15), Some(Group::Today));
         assert_eq!(group(&out, 16), Some(Group::Silent), "not still on the van");
-        let waiting = Parcel::new(&mail(Step::ReadyForPickup, noon(10)));
+        let waiting = Parcel::new(&numbered(Step::ReadyForPickup, noon(10)));
         assert_eq!(group(&waiting, 17), Some(Group::Today));
         assert_eq!(group(&waiting, 18), Some(Group::Silent), "sent back by now");
-        let came = Parcel::new(&mail(Step::Delivered, noon(1)));
-        assert_eq!(group(&came, 31), Some(Group::Delivered));
+    }
+
+    #[test]
+    fn a_parcel_without_a_number_waits_for_one_off_the_page() {
+        let mut parcel = Parcel::new(&Sighting {
+            title: Some("Desk lamp".into()),
+            ..mail(Step::Ordered, noon(10))
+        });
+        assert_eq!(group(&parcel, 10), None);
+        parcel.take(&mail(Step::OutForDelivery, noon(12)));
+        assert_eq!(group(&parcel, 12), None, "however close it is");
+        parcel.take(&numbered(Step::OutForDelivery, noon(12)));
+        assert_eq!(group(&parcel, 12), Some(Group::Today));
+        assert_eq!(parcel.title.as_deref(), Some("Desk lamp"));
+    }
+
+    #[test]
+    fn the_shops_page_is_looked_at_a_few_times_for_the_number() {
+        let page = |at: &str| HttpsUrl::parse(at);
+        let shop = |step, at| Sighting {
+            track: page("https://shop.example/t/1"),
+            ..mail(step, at)
+        };
+        let to_look_at = |parcel: &Parcel, now: EpochMillis| {
+            let day_of = |at| Day((at / (24 * HOUR)) as i32);
+            let today = day_of(now).date().unwrap();
+            parcel.to_look_at(now, today, day_of).cloned()
+        };
+        let mut parcel = Parcel::new(&shop(Step::Ordered, noon(9)));
+        assert_eq!(to_look_at(&parcel, noon(9)), None, "it has none yet");
+        parcel.take(&shop(Step::Shipped, noon(10)));
+        let mut now = noon(10);
+        for wait in LOOK_AGAIN {
+            assert_eq!(to_look_at(&parcel, now), page("https://shop.example/t/1"));
+            parcel.looked(now, false);
+            now += wait * HOUR;
+            assert_eq!(to_look_at(&parcel, now - 1), None);
+        }
+        assert!(to_look_at(&parcel, now).is_some());
+        parcel.looked(now, false);
+        assert_eq!(to_look_at(&parcel, now + 48 * HOUR), None, "no more");
+
+        // A newer mail links to a page nobody has looked at.
+        parcel.take(&Sighting {
+            track: page("https://parcels.example/t/2"),
+            ..mail(Step::OutForDelivery, now + HOUR)
+        });
+        assert_eq!(
+            to_look_at(&parcel, now + HOUR),
+            page("https://parcels.example/t/2")
+        );
+        assert_eq!(to_look_at(&parcel, noon(28)), None, "long given up");
+        let mut closed = parcel.clone();
+        closed.looked(now + HOUR, true);
+        assert_eq!(to_look_at(&closed, now + 48 * HOUR), None, "it stays shut");
+        parcel.take(&numbered(Step::OutForDelivery, now + 2 * HOUR));
+        assert_eq!(to_look_at(&parcel, now + 2 * HOUR), None, "here it is");
+
+        let mut kept = Parcel::new(&shop(Step::Shipped, noon(10)));
+        assert!(to_look_at(&kept, noon(10)).is_some());
+        kept.seller = Some("amazon.com".to_string());
+        assert_eq!(to_look_at(&kept, noon(10)), None, "left out by now");
+    }
+
+    #[test]
+    fn two_weeks_after_it_came_a_parcel_is_forgotten() {
+        let mut came = Parcel::new(&Sighting {
+            title: Some("Desk lamp".into()),
+            place: Some("Left at the front door".into()),
+            track: HttpsUrl::parse("https://shop.example/t/1"),
+            ..numbered(Step::Shipped, noon(1))
+        });
+        came.take(&numbered(Step::Delivered, noon(3)));
+        // Mail that asks how it was does not make the two weeks longer.
+        came.take(&numbered(Step::Delivered, noon(9)));
+        let done =
+            |parcel: &Parcel, on| parcel.is_done(day(on), |at| Day((at / (24 * HOUR)) as i32));
+        assert_eq!(group(&came, 16), Some(Group::Delivered));
+        assert!(!done(&came, 16));
+        assert_eq!(group(&came, 17), None);
+        assert!(done(&came, 17));
+
+        came.forget();
+        let json = came.to_json().unwrap();
+        for gone in ["lamp", "Example", "1001", "door", "shop.example"] {
+            assert!(!json.contains(gone), "{gone} in {json}");
+        }
+        came.take(&numbered(Step::Delivered, noon(20)));
+        assert_eq!(group(&came, 20), None, "a late mail does not bring it back");
+
+        let mut by_hand = Parcel::new(&numbered(Step::Shipped, noon(1)));
+        by_hand.received(noon(10));
+        assert_eq!(group(&by_hand, 23), Some(Group::Delivered));
+        assert_eq!(group(&by_hand, 24), None, "from the day the person said so");
     }
 
     #[test]
@@ -791,7 +968,7 @@ mod tests {
 
     #[test]
     fn a_parcel_the_person_sends_or_called_off_has_no_place() {
-        let mut parcel = Parcel::new(&mail(Step::Shipped, noon(10)));
+        let mut parcel = Parcel::new(&numbered(Step::Shipped, noon(10)));
         parcel.take(&Sighting {
             step: None,
             outgoing: true,
@@ -801,7 +978,7 @@ mod tests {
         let off = Parcel::new(&Sighting {
             step: None,
             trouble: Some(Trouble::Cancelled),
-            ..mail(Step::Ordered, noon(10))
+            ..numbered(Step::Ordered, noon(10))
         });
         assert_eq!(group(&off, 11), None);
     }

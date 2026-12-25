@@ -6,8 +6,8 @@
 //! stays when they are deleted. The body is the parcel as JSON.
 
 use chrono::NaiveDate;
-use mailrs_domain::booking::{Day, Step};
-use mailrs_domain::parcel::{Group, Parcel, Sighting};
+use mailrs_domain::booking::{Day, HttpsUrl, Step};
+use mailrs_domain::parcel::{self, Group, Parcel, Sighting, Tracking};
 use mailrs_domain::{AccountId, EpochMillis};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -87,9 +87,14 @@ pub fn get(conn: &Connection, id: i64) -> Result<Option<Row>> {
 /// first. There are a few hundred at most, and only the reader of the body
 /// can tell which the page shows.
 pub fn list(conn: &Connection) -> Result<Vec<Row>> {
-    let mut stmt = conn.prepare_cached(
+    rows(
+        conn,
         "SELECT id, body, hidden, told FROM parcels WHERE hidden = 0 ORDER BY said_at DESC, id DESC",
-    )?;
+    )
+}
+
+fn rows(conn: &Connection, query: &str) -> Result<Vec<Row>> {
+    let mut stmt = conn.prepare_cached(query)?;
     let rows = stmt.query_map([], stored)?;
     Ok(rows
         .collect::<rusqlite::Result<Vec<_>>>()?
@@ -131,18 +136,11 @@ fn save(conn: &Connection, id: Option<i64>, parcel: &Parcel) -> Result<Option<i6
     }
 }
 
-/// The parcels any of `keys` names, oldest first.
-fn named(conn: &Connection, keys: &[String]) -> Result<Vec<i64>> {
+/// The parcels `key` names.
+fn named(conn: &Connection, key: &str) -> Result<Vec<i64>> {
     let mut ask = conn.prepare_cached("SELECT parcel_id FROM parcel_keys WHERE key = ?1")?;
-    let mut ids = Vec::new();
-    for key in keys {
-        for id in ask.query_map(params![key], |row| row.get::<_, i64>(0))? {
-            ids.push(id?);
-        }
-    }
-    ids.sort_unstable();
-    ids.dedup();
-    Ok(ids)
+    let ids = ask.query_map(params![key], |row| row.get(0))?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
 }
 
 /// The parcels of the order `weak` names, and whether each has a key of
@@ -189,54 +187,22 @@ pub fn file(
 ) -> Result<Vec<i64>> {
     let mut filed = Vec::new();
     for seen in found {
-        let (strong, weak) = (seen.strong(), seen.weak());
-        let mut ids = named(conn, &strong)?;
-        if let Some(weak) = &weak {
-            let order = of_order(conn, weak)?;
-            if strong.is_empty() {
-                ids.extend(likeliest(conn, &order)?);
-            } else {
-                // The parcel this order had before its boxes had numbers.
-                ids.extend(order.iter().find(|(_, own)| !own).map(|(id, _)| *id));
-            }
-        }
-        ids.sort_unstable();
-        ids.dedup();
-        let mut rows = Vec::new();
-        for id in ids {
-            rows.extend(get(conn, id)?);
-        }
-        let mut rows = rows.into_iter();
-        let kept = rows.next();
-        let id = kept.as_ref().map(|row| row.id);
-        let mut parcel = match kept {
-            Some(row) => {
-                let mut parcel = row.parcel;
-                for other in rows {
-                    parcel.absorb(&other.parcel);
-                    join(conn, row.id, &other)?;
-                }
-                parcel.take(seen);
-                parcel
-            }
-            None => Parcel::new(seen),
+        let strong = seen.strong();
+        let mut ids = match &strong {
+            Some(key) => named(conn, key)?,
+            None => Vec::new(),
         };
-        if parcel.outgoing {
-            // Nobody waits for it, so it keeps nothing about where it goes.
-            parcel.place = None;
+        if let Some(weak) = seen.weak() {
+            let order = of_order(conn, &weak)?;
+            ids.extend(match strong {
+                None => likeliest(conn, &order)?,
+                // The parcel this order had before its boxes had numbers.
+                Some(_) => order.iter().find(|(_, own)| !own).map(|(id, _)| *id),
+            });
         }
-        let Some(id) = save(conn, id, &parcel)? else {
+        let Some((id, parcel)) = unite(conn, ids, seen)? else {
             continue;
         };
-        let mut key = conn.prepare_cached(
-            "INSERT OR IGNORE INTO parcel_keys (key, parcel_id, strong) VALUES (?1, ?2, ?3)",
-        )?;
-        for own in &strong {
-            key.execute(params![own, id, true])?;
-        }
-        if let Some(weak) = &weak {
-            key.execute(params![weak, id, false])?;
-        }
         conn.prepare_cached(
             "INSERT OR REPLACE INTO parcel_messages (parcel_id, account_id, message_id, date) \
              VALUES (?1, ?2, ?3, ?4)",
@@ -248,6 +214,116 @@ pub fn file(
         }
     }
     Ok(filed)
+}
+
+/// Makes one parcel of all that `ids` names, or a new one when that is none,
+/// and adds what `seen` says of it. Answers its id and the parcel.
+fn unite(conn: &Connection, mut ids: Vec<i64>, seen: &Sighting) -> Result<Option<(i64, Parcel)>> {
+    ids.sort_unstable();
+    ids.dedup();
+    let mut rows = Vec::new();
+    for id in ids {
+        rows.extend(get(conn, id)?);
+    }
+    let hidden = off_the_page(&rows);
+    let mut rows = rows.into_iter();
+    let kept = rows.next();
+    let id = kept.as_ref().map(|row| row.id);
+    let mut parcel = match kept {
+        Some(row) => {
+            let mut parcel = row.parcel;
+            for other in rows {
+                parcel.absorb(&other.parcel);
+                join(conn, row.id, &other)?;
+                set_hidden(conn, row.id, hidden)?;
+            }
+            parcel.take(seen);
+            parcel
+        }
+        None => Parcel::new(seen),
+    };
+    if parcel.outgoing {
+        // Nobody waits for it, so it keeps nothing about where it goes.
+        parcel.place = None;
+    }
+    let Some(id) = save(conn, id, &parcel)? else {
+        return Ok(None);
+    };
+    let mut key = conn.prepare_cached(
+        "INSERT OR IGNORE INTO parcel_keys (key, parcel_id, strong) VALUES (?1, ?2, ?3)",
+    )?;
+    for (name, strong) in [(seen.strong(), true), (seen.weak(), false)] {
+        if let Some(name) = name {
+            key.execute(params![name, id, strong])?;
+        }
+    }
+    Ok(Some((id, parcel)))
+}
+
+/// Whether the parcel that `rows` turn out to be is off the page. The page
+/// shows none without a number, so when some have one, theirs is the word.
+fn off_the_page(rows: &[Row]) -> bool {
+    let numbered = rows.iter().any(|row| row.parcel.tracking.is_some());
+    rows.iter()
+        .filter(|row| !numbered || row.parcel.tracking.is_some())
+        .all(|row| row.hidden)
+}
+
+/// The parcels that lack only a tracking number, each with the page of its
+/// shop to look for one on.
+pub fn to_look_at(
+    conn: &Connection,
+    now: EpochMillis,
+    today: NaiveDate,
+    day_of: impl Fn(EpochMillis) -> Day,
+) -> Result<Vec<(i64, HttpsUrl)>> {
+    Ok(list(conn)?
+        .iter()
+        .filter_map(|row| Some((row.id, row.parcel.to_look_at(now, today, &day_of)?.clone())))
+        .collect())
+}
+
+/// What a look at the shop's page brought.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Look {
+    Found(Tracking),
+    /// No number, but there may be one later.
+    Nothing,
+    /// It opens to nobody who has not signed in.
+    Closed,
+}
+
+/// Files what a look at `page` brought for parcel `id`, and answers whether
+/// that was its number. A mail may have come while somebody looked and told
+/// the number, or of another page, and then the look was for nothing.
+pub fn looked(
+    conn: &Connection,
+    id: i64,
+    page: &HttpsUrl,
+    look: &Look,
+    now: EpochMillis,
+) -> Result<bool> {
+    let Some(mut row) = get(conn, id)? else {
+        return Ok(false);
+    };
+    if row.parcel.tracking.is_some() || row.parcel.track.as_ref() != Some(page) {
+        return Ok(false);
+    }
+    let Look::Found(tracking) = look else {
+        row.parcel.looked(now, *look == Look::Closed);
+        save(conn, Some(id), &row.parcel)?;
+        return Ok(false);
+    };
+    // The shop's word and no more: nothing here is news of the parcel.
+    let seller = row.parcel.seller.as_deref().unwrap_or_default();
+    let seen = Sighting {
+        tracking: Some(tracking.clone()),
+        ..Sighting::new(seller, row.parcel.said_at)
+    };
+    // The carrier may have written about it under this number already.
+    let mut ids = named(conn, &tracking.key())?;
+    ids.push(id);
+    Ok(unite(conn, ids, &seen)?.is_some())
 }
 
 /// Joins parcel `id` with the one that has its other half, when it is the
@@ -285,8 +361,7 @@ fn pair(conn: &Connection, id: i64, parcel: &Parcel) -> Result<i64> {
     Ok(kept.id)
 }
 
-/// Moves the keys and messages of `other` to parcel `id` and drops it. If
-/// the page showed either, it goes on showing the parcel.
+/// Moves the keys and messages of `other` to parcel `id` and drops it.
 fn join(conn: &Connection, id: i64, other: &Row) -> Result<()> {
     conn.execute(
         "INSERT OR IGNORE INTO parcel_keys (key, parcel_id, strong) \
@@ -300,9 +375,6 @@ fn join(conn: &Connection, id: i64, other: &Row) -> Result<()> {
     )?;
     if let Some(step) = other.told {
         told(conn, id, step)?;
-    }
-    if !other.hidden {
-        set_hidden(conn, id, false)?;
     }
     conn.execute("DELETE FROM parcels WHERE id = ?1", params![other.id])?;
     Ok(())
@@ -365,6 +437,18 @@ pub fn of_message(conn: &Connection, account_id: AccountId, message_id: &str) ->
     )?;
     let rows = stmt.query_map(params![account_id, message_id], |row| row.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The parcels this message is about.
+pub fn rows_of_message(
+    conn: &Connection,
+    account_id: AccountId,
+    message_id: &str,
+) -> Result<Vec<Row>> {
+    let ids = of_message(conn, account_id, message_id)?;
+    ids.into_iter()
+        .filter_map(|id| get(conn, id).transpose())
+        .collect()
 }
 
 /// What the last read of this message found, and how many tries it took.
@@ -473,8 +557,15 @@ pub fn set_since(conn: &Connection, since: Option<EpochMillis>) -> Result<()> {
 }
 
 /// Drops parcels whose last mail is long past, and the read records the
-/// scan no longer needs.
-pub fn prune(conn: &Connection, now: EpochMillis) -> Result<()> {
+/// scan no longer needs. A parcel that came two weeks ago is forgotten: its
+/// number alone stays behind, off the page, so that a mail that asks how it
+/// was finds it and does not start it again.
+pub fn prune(
+    conn: &Connection,
+    now: EpochMillis,
+    today: NaiveDate,
+    day_of: impl Fn(EpochMillis) -> Day,
+) -> Result<()> {
     conn.execute(
         "DELETE FROM parcels WHERE said_at < ?1",
         params![now - KEEP_FOR],
@@ -485,5 +576,30 @@ pub fn prune(conn: &Connection, now: EpochMillis) -> Result<()> {
           AND m.id = parcel_reads.message_id AND m.date >= ?1)",
         params![now - READ_KEPT],
     )?;
+    for mut row in rows(conn, "SELECT id, body, hidden, told FROM parcels")? {
+        // An older build read the mail of senders this one leaves out.
+        if row.parcel.seller.as_deref().is_some_and(parcel::left_out) {
+            conn.execute("DELETE FROM parcels WHERE id = ?1", params![row.id])?;
+        } else if row.parcel.is_done(today, &day_of) {
+            forget(conn, &mut row)?;
+        }
+    }
+    Ok(())
+}
+
+/// Leaves of a parcel what tells a late mail that it is over.
+fn forget(conn: &Connection, row: &mut Row) -> Result<()> {
+    let before = row.parcel.clone();
+    row.parcel.forget();
+    if row.parcel != before {
+        save(conn, Some(row.id), &row.parcel)?;
+        conn.execute(
+            "DELETE FROM parcel_keys WHERE parcel_id = ?1 AND strong = 0",
+            params![row.id],
+        )?;
+    }
+    if !row.hidden {
+        set_hidden(conn, row.id, true)?;
+    }
     Ok(())
 }

@@ -12,6 +12,7 @@ use mailrs_store::parcels::{self as store, Row};
 use crate::clock_format::time_text;
 use crate::format::{day_month, short_date};
 
+pub mod lookup;
 pub mod news;
 
 /// How a parcel's news feels, which colours its words.
@@ -354,7 +355,11 @@ pub fn heading(group: Group) -> String {
 
 /// What a heading needs to have explained.
 pub fn heading_note(group: Group) -> Option<String> {
-    (group == Group::Silent).then(|| gettext("They were due, but no mail said that they came"))
+    match group {
+        Group::Silent => Some(gettext("They were due, but no mail said that they came")),
+        Group::Delivered => Some(gettext("Removed from the list after two weeks")),
+        Group::Today | Group::Coming => None,
+    }
 }
 
 /// The line under the page's title: "2 today · 3 on the way".
@@ -574,13 +579,13 @@ mod tests {
     #[test]
     fn a_shop_that_brings_its_own_parcels_is_named_once() {
         let seen = Sighting {
-            shop: Some("Amazon".into()),
-            tracking: None,
-            carrier: Some(Carrier::Amazon),
-            order: Some("112-1234567-1234567".into()),
+            tracking: Some(Tracking {
+                number: "EX0000000012".into(),
+                carrier: Some(Carrier::Other("Example Shop".into())),
+            }),
             ..mail(Step::Shipped, today())
         };
-        assert_eq!(one(&seen).from, "Amazon");
+        assert_eq!(one(&seen).from, "Example Shop");
     }
 
     #[test]

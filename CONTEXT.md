@@ -310,7 +310,9 @@ Terms the code and its docs use for Gmail mail. The `domain` crate holds the cod
 
 **Parcel step**: how far a parcel is: ordered, shipped, out for delivery, ready for pickup or delivered (`booking::Step`). The newest mail decides it, a delivery stands whatever is read later, and the person can say it came by hand.
 
-**Sighting**: what one mail says about one parcel. `parcel::Sighting`. A tracking number or an Amazon shipment id joins it to its parcel; an order number does so only within one shop; and an eBay parcel, whose mail names no number, joins the carrier's when each is the only one due that day.
+**Sighting**: what one mail says about one parcel. `parcel::Sighting`. A tracking number joins it to its parcel; an order number does so only within one shop; and an eBay parcel, whose mail names no number, joins the carrier's when each is the only one due that day.
+
+**Look**: one try to find the tracking number a shop's mail left out, by following its "Track your package" link to an address or a page that names it. `mailrs_client::parcels::lookup` goes there, `parcel::page` reads what it finds, and `Parcel::to_look_at` says which parcel is worth another one. Off until the person turns on Look Up Missing Tracking Numbers. A parcel that has no number is kept and is not on the page. _Avoid_: scan, crawl, track.
 
 **Page mailbox**: a plugin's folder that is a page of the app's own rather than a list of mail (`PluginMailbox::page`). It is one of the mailboxes, so it is part of the Mail space and is remembered as the last mailbox, but the list and the conversation are off screen: actions on mail do not run there (`shortcuts::page_route`), and a search, a thread or a mailbox brings them back. Packages is the only one.
 
