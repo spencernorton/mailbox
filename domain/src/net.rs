@@ -28,6 +28,8 @@ pub fn is_local_ip(ip: IpAddr) -> bool {
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
+                // NAT64 of a network's own making (RFC 8215).
+                || [a, b, c] == [0x64, 0xff9b, 1]
                 // Unique local (fc00::/7), link-local (fe80::/10) and the
                 // old site-local (fec0::/10).
                 || a & 0xfe00 == 0xfc00

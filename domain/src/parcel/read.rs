@@ -12,7 +12,7 @@
 use chrono::NaiveDate;
 
 use super::carrier::{self, Carrier, Tracking};
-use super::{Due, Sighting, Trouble, amazon, when};
+use super::{Due, Sighting, Trouble, when};
 use crate::EpochMillis;
 use crate::booking::{Booking, HttpsUrl, Kind, Mail, State, Step, Zoned, clean, fold, registrable};
 
@@ -32,7 +32,7 @@ pub struct Letter<'a> {
 
 /// How far a mail says the parcel is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Said {
+enum Said {
     At(Step),
     Held(Trouble),
     /// News of a parcel, without what the news is.
@@ -234,7 +234,7 @@ const NOT_YET: [&str; 7] = [
 const PAPERS: [&str; 4] = [" receipt ", " invoice ", " payment ", " claim "];
 
 /// What folded words say of a parcel.
-pub(super) fn said(folded: &str) -> Option<Said> {
+fn said(folded: &str) -> Option<Said> {
     said_at(folded).map(|(_, said)| said)
 }
 
@@ -385,7 +385,16 @@ fn subject_says(folded: &str) -> Option<Said> {
 
 /// Shops whose "Order confirmed" is always about things that are sent.
 fn sells_things(domain: &str) -> bool {
-    domain.starts_with("ebay.") || amazon::is(domain)
+    domain.starts_with("ebay.")
+}
+
+/// Whether the tracker leaves this sender out. Amazon gives no tracking
+/// number, opens a parcel's page only to its buyer, signed in, and tells of
+/// some deliveries and not of others, so nobody could say where one is.
+pub fn left_out(from: &str) -> bool {
+    registrable(from).is_some_and(|domain| {
+        domain.starts_with("amazon.") || NOT_PARCELS.contains(&domain.as_str())
+    })
 }
 
 /// Whether a mail may be about a parcel, by its sender and its subject.
@@ -394,11 +403,8 @@ pub fn likely(from: &str, subject: &str) -> bool {
     let Some(domain) = registrable(from) else {
         return false;
     };
-    if NOT_PARCELS.contains(&domain.as_str()) {
+    if left_out(from) {
         return false;
-    }
-    if amazon::is(&domain) {
-        return amazon::likely(from, subject);
     }
     let folded = headline(&domain, subject);
     has_any(&folded, &OUTGOING)
@@ -418,8 +424,8 @@ fn carries(domain: &str, folded: &str) -> bool {
 
 /// The lines of a mail with something on them, without the invisible marks
 /// that pad a preview.
-pub(super) fn lines(text: &str) -> Vec<String> {
-    text.lines().filter_map(clean).take(LINES).collect()
+pub(super) fn lines(text: &str, most: usize) -> Vec<String> {
+    text.lines().filter_map(clean).take(most).collect()
 }
 
 /// What follows `label` in a line, past the marks between them.
@@ -438,7 +444,7 @@ fn after<'a>(line: &'a str, label: &str) -> Option<&'a str> {
 }
 
 /// What a label names, on its line or on the one below.
-pub(super) fn labelled<'a>(lines: &'a [String], labels: &[&str]) -> Option<&'a str> {
+fn labelled<'a>(lines: &'a [String], labels: &[&str]) -> Option<&'a str> {
     lines.iter().enumerate().find_map(|(at, line)| {
         labels.iter().find_map(|label| {
             let rest = after(line, label)?;
@@ -493,8 +499,15 @@ fn order(subject: &str, lines: &[String]) -> Option<String> {
         })
 }
 
-/// Every tracking number a mail names, the surest first.
-fn numbers(letter: &Letter<'_>, lines: &[String], folded: &str) -> Vec<Tracking> {
+/// Every tracking number a mail or a page names, the surest first. `linked`
+/// are those its links to carriers name, and `folded` is all its text,
+/// which may name the carrier.
+pub(super) fn numbers(
+    subject: &str,
+    lines: &[String],
+    linked: &[Tracking],
+    folded: &str,
+) -> Vec<Tracking> {
     const LABELS: [&str; 9] = [
         "tracking number",
         "tracking no",
@@ -507,21 +520,28 @@ fn numbers(letter: &Letter<'_>, lines: &[String], folded: &str) -> Vec<Tracking>
         "consignment number",
     ];
     let mut found: Vec<Tracking> = Vec::new();
-    let mut add = |tracking: Tracking| match found
-        .iter_mut()
-        .find(|known| known.number == tracking.number)
-    {
-        Some(known) if known.carrier.is_none() => known.carrier = tracking.carrier,
-        Some(_) => {}
-        None => found.push(tracking),
+    // The carriers share the form of the postal numbers, so the carrier to
+    // whose page a link leads knows better than the number does.
+    let mut add = |tracking: Tracking| {
+        let link = linked.iter().find(|link| link.number == tracking.number);
+        let carrier = link.map_or(tracking.carrier, |link| link.carrier.clone());
+        match found
+            .iter_mut()
+            .find(|known| known.number == tracking.number)
+        {
+            Some(known) if known.carrier.is_none() => known.carrier = carrier,
+            Some(_) => {}
+            None => found.push(Tracking {
+                carrier,
+                ..tracking
+            }),
+        }
     };
-    let subject = [letter.subject.to_string()];
+    let subject = [subject.to_string()];
     for line in subject.iter().chain(lines) {
         proven_in(line).into_iter().for_each(&mut add);
     }
-    for (href, _) in letter.links {
-        carrier::from_link(href).into_iter().for_each(&mut add);
-    }
+    linked.iter().cloned().for_each(&mut add);
     for (at, line) in lines.iter().enumerate() {
         let named = LABELS.iter().find_map(|label| after(line, label));
         let value = match named {
@@ -597,7 +617,7 @@ fn proven_in(line: &str) -> Vec<Tracking> {
 }
 
 /// Where the parcel was left, in the mail's own words.
-pub(super) fn place(lines: &[String]) -> Option<String> {
+fn place(lines: &[String]) -> Option<String> {
     lines.iter().take(60).find_map(|line| {
         let low = line.to_ascii_lowercase();
         let (word, from) = [
@@ -623,17 +643,44 @@ pub(super) fn place(lines: &[String]) -> Option<String> {
     })
 }
 
-/// The sender's own page about the parcel, by the words of its link.
+/// The page where the mail has the person follow the parcel, by the words of
+/// its link: the shop's own, or else that of whoever writes for it.
 fn track(letter: &Letter<'_>, domain: &str) -> Option<HttpsUrl> {
+    const WORDS: [&str; 5] = [
+        " track ",
+        " tracking ",
+        " shipment status ",
+        " package status ",
+        " delivery status ",
+    ];
+    // "Do not track me", "Track your return".
+    const OTHERS: [&str; 4] = [" not ", " return", " cancel", " unsubscribe "];
     letter
         .links
         .iter()
-        .filter(|(_, words)| {
+        .filter(|(_, words)| words.chars().count() <= 60)
+        .filter_map(|(href, words)| {
             let folded = fold(words);
-            folded.contains(" track ") && words.chars().count() <= 60
+            let rank = WORDS.iter().position(|word| folded.contains(word))?;
+            let url = HttpsUrl::parse(&over_https(href)).filter(|_| !has_any(&folded, &OTHERS))?;
+            let own = registrable(url.host()).as_deref() == Some(domain);
+            Some(((rank, !own), url))
         })
-        .filter_map(|(href, _)| HttpsUrl::parse(href))
-        .find(|url| registrable(url.host()).as_deref() == Some(domain))
+        .min_by_key(|(place, _)| *place)
+        .map(|(_, url)| url)
+}
+
+/// The address with `https` for `http`. Hardly a site is without it, and
+/// what a link says about the person is nobody else's business.
+pub fn over_https(address: &str) -> String {
+    let address = address.trim();
+    let plain = address
+        .get(..7)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("http://"));
+    match plain {
+        Some(_) => format!("https://{}", &address[7..]),
+        None => address.to_string(),
+    }
 }
 
 /// Who the order numbers of a mail belong to: the domain that signed it. A
@@ -668,7 +715,19 @@ fn title(subject: &str, domain: &str) -> Option<String> {
         return None;
     }
     let (_, rest) = subject.split_once(':')?;
-    super::amazon::item(rest)
+    item(rest)
+}
+
+/// The name of an item as a subject cuts it off.
+fn item(text: &str) -> Option<String> {
+    let text = clean(text)?;
+    let text = text
+        .trim_matches(|c: char| matches!(c, '"' | '\u{201c}' | '\u{201d}') || c.is_whitespace());
+    let name = match text.strip_suffix("...") {
+        Some(cut) => format!("{}\u{2026}", cut.trim_end()),
+        None => text.to_string(),
+    };
+    (!name.is_empty()).then_some(name)
 }
 
 /// Reads a mail for the parcels it is about. Only a mail its sender's own
@@ -679,13 +738,14 @@ pub fn read(letter: &Letter<'_>, mail: &Mail) -> Vec<Sighting> {
     if !mail.verified || !likely(letter.from, letter.subject) {
         return Vec::new();
     }
-    if amazon::is(domain) {
-        return amazon::read(letter, domain);
-    }
     let subject = headline(domain, letter.subject);
-    let lines = lines(letter.text);
+    let lines = lines(letter.text, LINES);
     let folded = fold(&format!("{} {}", letter.subject, lines.join(" ")));
-    let numbers = numbers(letter, &lines, &folded);
+    let links = letter.links.iter();
+    let linked: Vec<Tracking> = links
+        .filter_map(|(href, _)| carrier::from_link(href))
+        .collect();
+    let numbers = numbers(letter.subject, &lines, &linked, &folded);
     let own = Carrier::of_domain(domain);
     let mut base = Sighting::new(domain, letter.at);
     base.outgoing = has_any(&subject, &OUTGOING);
@@ -942,6 +1002,59 @@ mod tests {
             ..Post::default()
         });
         assert_eq!(seen.tracking.unwrap().number, "000000000012");
+    }
+
+    /// The carriers share the form of the postal numbers, and hand some of
+    /// their parcels to each other.
+    #[test]
+    fn the_carrier_whose_page_a_link_opens_has_the_parcel() {
+        let seen = one(Post {
+            text: "Tracking number: 9200100000000000000015",
+            links: &[(
+                "https://www.fedex.com/fedextrack/?trknbr=9200100000000000000015",
+                "9200100000000000000015",
+            )],
+            ..Post::default()
+        });
+        assert_eq!(seen.tracking.unwrap().carrier, Some(Carrier::FedEx));
+    }
+
+    #[test]
+    fn the_page_to_follow_a_parcel_on_is_known_by_the_words_of_its_link() {
+        let track = |links: &[(&str, &str)]| {
+            let seen = one(Post {
+                text: "Order number: 1001",
+                links,
+                ..Post::default()
+            });
+            seen.track.map(|url| url.as_str().to_string())
+        };
+        let own = "https://shop.example/t/1";
+        let service = "https://parcels.example/t/1";
+        for (links, expected) in [
+            (
+                &[(service, "Track package"), (own, "TRACK MY ORDER")][..],
+                Some(own),
+            ),
+            (
+                &[(own, "View your order"), (service, "Track package")],
+                Some(service),
+            ),
+            (
+                &[(own, "Tracking preferences"), (service, "Track package")],
+                Some(service),
+            ),
+            (&[(own, "See the shipment status")], Some(own)),
+            // The connection keeps to itself what the link says.
+            (&[("http://shop.example/t/1", "Track package")], Some(own)),
+            (
+                &[(own, "Do not track me"), (own, "Track your return")],
+                None,
+            ),
+            (&[("mailto:hello@shop.example", "Track package")], None),
+        ] {
+            assert_eq!(track(links).as_deref(), expected, "{links:?}");
+        }
     }
 
     #[test]
@@ -1396,7 +1509,10 @@ mod tests {
             ..Post::default()
         });
         assert!(seen.outgoing);
-        assert_eq!(seen.strong(), ["tracking:9400100000000000000006"]);
+        assert_eq!(
+            seen.strong().as_deref(),
+            Some("tracking:9400100000000000000006")
+        );
     }
 
     #[test]
@@ -1549,7 +1665,7 @@ mod tests {
 
     #[test]
     fn an_order_number_is_not_any_word_after_order() {
-        let read = |text: &str| order("Shipped", &lines(text));
+        let read = |text: &str| order("Shipped", &lines(text, LINES));
         assert_eq!(read("Your order will ship to:\n12 High Street"), None);
         assert_eq!(read("Order #\n1001"), Some("1001".into()));
         assert_eq!(read("Order No. 2026/1001"), None, "no form we know");
@@ -1585,5 +1701,17 @@ mod tests {
         ] {
             assert!(!likely(from, subject), "{from} / {subject}");
         }
+    }
+
+    #[test]
+    fn mail_from_amazon_is_left_out() {
+        for domain in ["amazon.com", "amazon.co.uk", "mail.amazon.de"] {
+            let from = format!("shipment@{domain}");
+            assert!(left_out(&from), "{from}");
+            for subject in ["Shipped: Desk lamp", "Your package was delivered"] {
+                assert!(!likely(&from, subject), "{from} / {subject}");
+            }
+        }
+        assert!(!left_out("orders@amazon-lamps.example"));
     }
 }

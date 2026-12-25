@@ -138,15 +138,15 @@ msgid "The assistant beside your mail"
 msgstr ""
 
 #. Once per process and never on activate or a new window, where a run may be under way: a run ends with its process, so an item still "processing" now was cut off by a quit or a crash.
-#: app/src/app.rs:411
+#: app/src/app.rs:412
 msgid "Stopped before it finished"
 msgstr ""
 
-#: app/src/app.rs:673
+#: app/src/app.rs:679
 msgid "Could not mark all mail as read: {reason}"
 msgstr ""
 
-#: app/src/app.rs:720
+#: app/src/app.rs:726
 msgid ""
 "Your preferences could not be read, so Penguin Mail started from the "
 "defaults. The old file is kept as {file}."
@@ -6990,8 +6990,8 @@ msgstr ""
 
 #: app/src/ui/packages/mod.rs:154
 msgid ""
-"When a shop or a carrier writes to you about a package, it shows up here by "
-"itself."
+"When a mail gives you the tracking number of a package, the package shows up "
+"here by itself."
 msgstr ""
 
 #: app/src/ui/packages/mod.rs:308
@@ -13333,7 +13333,7 @@ msgstr ""
 msgid "Choose Brave Search or SearXNG for a local model to search with."
 msgstr ""
 
-#: client/src/assistant/sources/web.rs:362
+#: client/src/assistant/sources/web.rs:372
 msgid ""
 "Open this web page?\n"
 "\n"
@@ -13343,7 +13343,7 @@ msgid ""
 "mark. Always Allow covers this exact address only."
 msgstr ""
 
-#: client/src/assistant/sources/web.rs:479
+#: client/src/assistant/sources/web.rs:489
 msgid "Keenable refused the API key."
 msgstr ""
 
@@ -13742,40 +13742,40 @@ msgid_plural "Could not save {count} people to contacts in {account}"
 msgstr[0] ""
 msgstr[1] ""
 
-#: client/src/core.rs:259
+#: client/src/core.rs:261
 msgid ""
 "Another copy of Penguin Mail, or penguin-mail-cli sync, is syncing your "
 "mail. Stop it, then open Penguin Mail again."
 msgstr ""
 
-#: client/src/core.rs:270
+#: client/src/core.rs:272
 msgid "Penguin Mail could not update its mail store, and kept the old one."
 msgstr ""
 
-#: client/src/core.rs:1190 client/src/core.rs:1260 client/src/core.rs:1333
-#: client/src/core.rs:1489 client/src/core.rs:1512 client/src/core.rs:1562
-#: client/src/core.rs:1614 client/src/core.rs:1710 client/src/core.rs:1988
+#: client/src/core.rs:1224 client/src/core.rs:1294 client/src/core.rs:1367
+#: client/src/core.rs:1523 client/src/core.rs:1546 client/src/core.rs:1596
+#: client/src/core.rs:1648 client/src/core.rs:1744 client/src/core.rs:2022
 msgid "Demo mode cannot add real accounts."
 msgstr ""
 
-#: client/src/core.rs:1890 client/src/core.rs:1933
+#: client/src/core.rs:1924 client/src/core.rs:1967
 msgid "This account keeps no password a calendar or contacts server takes."
 msgstr ""
 
-#: client/src/core.rs:2054
+#: client/src/core.rs:2088
 msgid ""
 "Remove this account's shared mailboxes before removing its sign-in account."
 msgstr ""
 
-#: client/src/core.rs:2248 client/src/core.rs:2361
+#: client/src/core.rs:2282 client/src/core.rs:2395
 msgid "The demo cannot switch accounts."
 msgstr ""
 
-#: client/src/core.rs:2318
+#: client/src/core.rs:2352
 msgid "The demo cannot connect a calendar."
 msgstr ""
 
-#: client/src/core.rs:2381
+#: client/src/core.rs:2415
 msgid "Gave up waiting for the browser after five minutes."
 msgstr ""
 
@@ -14885,159 +14885,163 @@ msgstr ""
 msgid "Updates come from APT"
 msgstr ""
 
-#: client/src/parcels.rs:170
+#: client/src/parcels.rs:171
 msgid "Package from {sender}"
 msgstr ""
 
-#: client/src/parcels.rs:172
+#: client/src/parcels.rs:173
 msgid "{carrier} package"
 msgstr ""
 
-#: client/src/parcels.rs:175
+#: client/src/parcels.rs:176
 msgid "Package"
 msgstr ""
 
-#: client/src/parcels.rs:181
+#: client/src/parcels.rs:182
 msgid "{title} and {count} more"
 msgid_plural "{title} and {count} more"
 msgstr[0] ""
 msgstr[1] ""
 
-#: client/src/parcels.rs:199
+#: client/src/parcels.rs:200
 msgid "from {time}"
 msgstr ""
 
-#: client/src/parcels.rs:210
+#: client/src/parcels.rs:211
 msgid "yesterday"
 msgstr ""
 
-#: client/src/parcels.rs:221
+#: client/src/parcels.rs:222
 msgid "Was due {when}"
 msgstr ""
 
-#: client/src/parcels.rs:258
+#: client/src/parcels.rs:259
 msgid "You marked it"
 msgstr ""
 
-#: client/src/parcels.rs:261 client/src/parcels/news.rs:157
+#: client/src/parcels.rs:262 client/src/parcels/news.rs:160
 msgid "Delivered {when}"
 msgstr ""
 
-#: client/src/parcels.rs:266
+#: client/src/parcels.rs:267
 msgid "Out for delivery {when}"
 msgstr ""
 
-#: client/src/parcels.rs:267 client/src/parcels/news.rs:153
+#: client/src/parcels.rs:268 client/src/parcels/news.rs:156
 msgid "Ready for pickup {when}"
 msgstr ""
 
-#: client/src/parcels.rs:269
+#: client/src/parcels.rs:270
 msgid "Ordered {when}"
 msgstr ""
 
-#: client/src/parcels.rs:270
+#: client/src/parcels.rs:271
 msgid "Shipped {when}"
 msgstr ""
 
-#: client/src/parcels.rs:276
+#: client/src/parcels.rs:277
 msgid "No new date yet"
 msgstr ""
 
-#: client/src/parcels.rs:277
+#: client/src/parcels.rs:278
 msgid "Delayed"
 msgstr ""
 
-#: client/src/parcels.rs:281
+#: client/src/parcels.rs:282
 msgid "Delivery attempted"
 msgstr ""
 
-#: client/src/parcels.rs:285
+#: client/src/parcels.rs:286
 msgid "Going back to the sender"
 msgstr ""
 
-#: client/src/parcels.rs:293 client/src/parcels.rs:311
+#: client/src/parcels.rs:294 client/src/parcels.rs:312
 msgid "Out for delivery"
 msgstr ""
 
-#: client/src/parcels.rs:295 client/src/parcels.rs:312
+#: client/src/parcels.rs:296 client/src/parcels.rs:313
 msgid "Ready for pickup"
 msgstr ""
 
-#: client/src/parcels.rs:299 client/src/parcels.rs:301
+#: client/src/parcels.rs:300 client/src/parcels.rs:302
 msgid "Not shipped yet"
 msgstr ""
 
-#: client/src/parcels.rs:301 client/src/parcels.rs:309
+#: client/src/parcels.rs:302 client/src/parcels.rs:310
 msgid "Ordered"
 msgstr ""
 
-#: client/src/parcels.rs:302
+#: client/src/parcels.rs:303
 msgid "On its way"
 msgstr ""
 
-#: client/src/parcels.rs:310
+#: client/src/parcels.rs:311
 msgid "Shipped"
 msgstr ""
 
-#: client/src/parcels.rs:349
+#: client/src/parcels.rs:350
 msgid "On the Way"
 msgstr ""
 
-#: client/src/parcels.rs:350
+#: client/src/parcels.rs:351
 msgid "No Delivery Notice"
 msgstr ""
 
-#: client/src/parcels.rs:357
+#: client/src/parcels.rs:359
 msgid "They were due, but no mail said that they came"
 msgstr ""
 
-#: client/src/parcels.rs:367
+#: client/src/parcels.rs:360
+msgid "Removed from the list after two weeks"
+msgstr ""
+
+#: client/src/parcels.rs:372
 msgid "{count} today"
 msgid_plural "{count} today"
 msgstr[0] ""
 msgstr[1] ""
 
-#: client/src/parcels.rs:375
+#: client/src/parcels.rs:380
 msgid "{count} on the way"
 msgid_plural "{count} on the way"
 msgstr[0] ""
 msgstr[1] ""
 
-#: client/src/parcels.rs:382
+#: client/src/parcels.rs:387
 msgid "Nothing on the way"
 msgstr ""
 
-#: client/src/parcels/news.rs:114
+#: client/src/parcels/news.rs:117
 msgid "A package was delivered"
 msgstr ""
 
-#: client/src/parcels/news.rs:115
+#: client/src/parcels/news.rs:118
 msgid "A package is ready for pickup"
 msgstr ""
 
-#: client/src/parcels/news.rs:116
+#: client/src/parcels/news.rs:119
 msgid "A package is out for delivery"
 msgstr ""
 
-#: client/src/parcels/news.rs:125
+#: client/src/parcels/news.rs:128
 msgid "Delivered: {title}"
 msgstr ""
 
-#: client/src/parcels/news.rs:126
+#: client/src/parcels/news.rs:129
 msgid "Ready for pickup: {title}"
 msgstr ""
 
-#: client/src/parcels/news.rs:127
+#: client/src/parcels/news.rs:130
 msgid "Out for delivery: {title}"
 msgstr ""
 
-#: client/src/parcels/news.rs:179
+#: client/src/parcels/news.rs:182
 msgid "{count} package was delivered"
 msgid_plural "{count} packages were delivered"
 msgstr[0] ""
 msgstr[1] ""
 
-#: client/src/parcels/news.rs:185
+#: client/src/parcels/news.rs:188
 msgid "News about {count} package"
 msgid_plural "News about {count} packages"
 msgstr[0] ""
@@ -15406,29 +15410,39 @@ msgstr ""
 msgid "{account} has no “{folder}” folder"
 msgstr ""
 
-#: client/src/plugins/packages.rs:43
+#: client/src/plugins/packages.rs:54
 msgid ""
-"Finds tracking numbers and Amazon orders in your mail, follows each package "
-"and tells you when it is delivered. The mail is read on this computer, and "
-"no carrier is asked."
+"Finds tracking numbers in your mail, follows each package and tells you when "
+"it is delivered. The mail is read on this computer, and no carrier is asked."
 msgstr ""
 
-#: client/src/plugins/packages.rs:55
+#: client/src/plugins/packages.rs:67
 msgid "Notify Me"
 msgstr ""
 
-#: client/src/plugins/packages.rs:57
+#: client/src/plugins/packages.rs:69
 msgid ""
 "Also from an inbox whose notifications are off. Click a notification to see "
 "the package."
 msgstr ""
 
-#: client/src/plugins/packages.rs:62
+#: client/src/plugins/packages.rs:74
 msgid "When delivered"
 msgstr ""
 
-#: client/src/plugins/packages.rs:65
+#: client/src/plugins/packages.rs:77
 msgid "When out for delivery and delivered"
+msgstr ""
+
+#: client/src/plugins/packages.rs:85
+msgid "Look Up Missing Tracking Numbers"
+msgstr ""
+
+#: client/src/plugins/packages.rs:87
+msgid ""
+"A package without a number is not listed. If its mail has a tracking link, "
+"open the link in the background to find the number. The shop can see that it "
+"was opened."
 msgstr ""
 
 #: client/src/protection.rs:140

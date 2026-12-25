@@ -732,6 +732,9 @@ fn local_addresses_include_every_private_and_special_range() {
     ] {
         assert!(is_local_ip(ip.parse().unwrap()), "{ip} counts as local");
     }
+    // NAT64 of a network's own making (RFC 8215).
+    let own = std::net::Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, 0xa00, 1);
+    assert!(is_local_ip(own.into()));
     for ip in ["93.184.215.14", "1.1.1.1", "2606:4700:4700::1111"] {
         assert!(!is_local_ip(ip.parse().unwrap()), "{ip} is public");
     }

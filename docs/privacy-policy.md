@@ -1,6 +1,6 @@
 # Mailbox privacy policy
 
-Last updated: 24 December 2026
+Last updated: 25 December 2026
 
 Mailbox is a mail and calendar app for Ubuntu, published by NorviTech
 (https://norvitech.com/mailbox/). It is NorviTech's build of Penguin Mail.
@@ -192,7 +192,17 @@ feature, with a Grant Access button that asks Google again.
   It does this on your computer, without any AI model, and asks no shop or
   carrier. **Track Package** opens the carrier's or the shop's page in your
   browser, which then learns which package you looked up. Turning Packages
-  off, under Plugins in Preferences, stops the reading.
+  off, under Plugins in Preferences, stops the reading. Two weeks after a
+  package came, Mailbox deletes what it noted about it, except the tracking
+  number and the carrier, which it keeps for four months after the last mail
+  about the package.
+- **Look Up Missing Tracking Numbers**, under Packages in Preferences →
+  Plugins, is off until you turn it on. When a shop's mail has a tracking
+  link and no tracking number, Mailbox then opens that link from your
+  computer to find the number. The shop, and any service its link leads
+  through, sees that the link was opened, by Mailbox and which version of it,
+  and the internet address of your computer. Mailbox sends them no cookies,
+  no sign-in and nothing else about you or your mail.
 - Tasks and message actions stay on your computer. A message action hands the
   message you choose to a program you added yourself, and what that program
   does with it is up to that program.

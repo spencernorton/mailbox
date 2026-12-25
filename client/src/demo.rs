@@ -875,7 +875,7 @@ fn samples() -> Vec<Sample> {
             subject: "Delivery update: your package is delayed",
             minutes_ago: 20 * HOUR,
             labels: &["CATEGORY_UPDATES"],
-            text: "Your package is delayed. We are sorry about that.\n\nOrder number: HP-5530\nNew estimated delivery date: {in:4}",
+            text: "Your package is delayed. We are sorry about that.\n\nOrder number: HP-5530\nCarrier: FedEx\nTracking number: 0000 0000 0012\nNew estimated delivery date: {in:4}",
             ..PLAIN
         },
         Sample {

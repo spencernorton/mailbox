@@ -151,7 +151,7 @@ impl Packages {
             (gettext("No Packages"), "tk-status-title"),
             (
                 gettext(
-                    "When a shop or a carrier writes to you about a package, it shows up here by itself.",
+                    "When a mail gives you the tracking number of a package, the package shows up here by itself.",
                 ),
                 "tk-status-body",
             ),

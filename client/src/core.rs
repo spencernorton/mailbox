@@ -142,6 +142,8 @@ pub struct Core {
     calendar_copy: Arc<CalendarCopy>,
     outbox: Arc<Waiting>,
     rules: Arc<mailrs_sync::rules::RulesEngine<RunningEngine>>,
+    /// Finds the tracking numbers that shops leave out of their mail.
+    parcel_lookup: Arc<crate::parcels::lookup::Lookup>,
     /// The sync settings and, for accounts added through the old setup
     /// page, their own Google client.
     config: RefCell<Config>,
@@ -361,6 +363,7 @@ impl Core {
             calendar_copy,
             outbox,
             rules,
+            parcel_lookup: Arc::default(),
             config: RefCell::new(config),
             embedder: Arc::new(std::sync::Mutex::new(None)),
             embedder_request: Arc::default(),
@@ -812,6 +815,34 @@ impl Core {
         self.runtime.spawn(erased(future));
     }
 
+    /// Looks for the tracking numbers that shops left out of their mail,
+    /// and tells the window of a parcel that has one now. A quit does not
+    /// wait for it, and a caller that stops waiting does not end it.
+    pub async fn look_up_parcel_numbers(&self) {
+        if self.demo || !self.network.get() {
+            return;
+        }
+        self.parcel_lookup.allow(true);
+        let (db, lookup) = (self.db.clone(), Arc::clone(&self.parcel_lookup));
+        let events = self.events_tx.clone();
+        let looking = self.runtime.spawn(async move {
+            match lookup.run(&db).await {
+                Ok(0) => {}
+                Ok(found) => {
+                    tracing::debug!(found, "found the numbers of packages");
+                    let _ = events.send(ChangeEvent::ParcelsChanged).await;
+                }
+                Err(err) => tracing::warn!(%err, "could not look up the numbers of packages"),
+            }
+        });
+        let _ = looking.await;
+    }
+
+    /// Ends such a search before it opens another link.
+    pub fn stop_parcel_lookup(&self) {
+        self.parcel_lookup.allow(false);
+    }
+
     pub fn account(&self, account_id: AccountId) -> Option<Arc<Sync>> {
         self.engine.account(account_id)
     }
@@ -1133,6 +1164,9 @@ impl Core {
             return;
         }
         self.network.set(available);
+        if !available {
+            self.stop_parcel_lookup();
+        }
         if let Some(engine) = self.engine.current() {
             engine.set_network(available);
         }

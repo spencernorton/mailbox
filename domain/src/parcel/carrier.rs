@@ -210,7 +210,7 @@ impl Carrier {
     }
 
     /// Whether this carrier hands out numbers of this shape.
-    fn fits(&self, number: &str) -> bool {
+    pub(super) fn fits(&self, number: &str) -> bool {
         let digits = number.bytes().all(|b| b.is_ascii_digit());
         let len = number.len();
         match self {
@@ -229,6 +229,13 @@ impl Carrier {
 pub struct Tracking {
     pub number: String,
     pub carrier: Option<Carrier>,
+}
+
+impl Tracking {
+    /// The key that names the parcel with this number and no other.
+    pub fn key(&self) -> String {
+        format!("tracking:{}", self.number)
+    }
 }
 
 /// A number as its carrier writes it: capitals and digits, with the spaces
@@ -370,7 +377,7 @@ pub fn proven(number: &str) -> Option<Tracking> {
 }
 
 /// Undoes percent-encoding, or `None` when there was none to undo.
-fn decoded(text: &str) -> Option<String> {
+pub(super) fn decoded(text: &str) -> Option<String> {
     if !text.contains('%') {
         return None;
     }
@@ -436,18 +443,23 @@ fn encoded_address(text: &str) -> Option<String> {
     text.starts_with("https://").then_some(text)
 }
 
-/// The number in a link to a carrier's own tracking page. The help and the
+/// The number in a link to a carrier's own tracking page.
+pub fn from_link(href: &str) -> Option<Tracking> {
+    all_in_link(href).into_iter().next()
+}
+
+/// Every number in such a link, the first one first. The help and the
 /// unsubscribe links of the same mail carry figures too, so one that does
 /// not prove itself counts only where such a page keeps its number.
-pub fn from_link(href: &str) -> Option<Tracking> {
-    unwrapped(href).iter().find_map(|link| {
+pub(super) fn all_in_link(href: &str) -> Vec<Tracking> {
+    let numbers = unwrapped(href).iter().find_map(|link| {
         let url = HttpsUrl::parse(link)?;
         let carrier = Carrier::of_domain(&registrable(url.host())?)?;
         let rest = &url.as_str()[8..];
         let text = decoded(rest).unwrap_or_else(|| rest.to_string());
         // Whether a part of the path so far was about tracking.
         let mut tracks = false;
-        let numbers = text
+        let numbers: Vec<(u8, String)> = text
             .split(['/', '?', '&', '#', ',', ';', '*'])
             .skip(1)
             .filter_map(|part| {
@@ -468,14 +480,25 @@ pub fn from_link(href: &str) -> Option<Tracking> {
                     None if holds => Some((1, number)),
                     None => may_hold.then_some((2, number)),
                 }
-            });
-        // The surest, and the first of those.
-        let (_, number) = numbers.min_by_key(|(doubt, _)| *doubt)?;
-        Some(Tracking {
+            })
+            .collect();
+        // The surest of them.
+        let least = numbers.iter().map(|(doubt, _)| *doubt).min()?;
+        let sure = numbers
+            .into_iter()
+            .filter(move |(doubt, _)| *doubt == least);
+        Some(sure.map(move |(_, number)| Tracking {
             number,
-            carrier: Some(carrier),
-        })
-    })
+            carrier: Some(carrier.clone()),
+        }))
+    });
+    let mut found: Vec<Tracking> = Vec::new();
+    for tracking in numbers.into_iter().flatten() {
+        if !found.contains(&tracking) {
+            found.push(tracking);
+        }
+    }
+    found
 }
 
 /// Names that hold the number on a tracking page, and anything elsewhere.
@@ -483,7 +506,7 @@ const HOLDS: [&str; 6] = ["con", "match", "number", "query", "reference", "searc
 
 /// Whether a part of an address, in lower case, is about following a
 /// parcel, as `tLabels`, `trknbr`, `parcel` and `track-your-item` are.
-fn is_about_tracking(name: &str) -> bool {
+pub(super) fn is_about_tracking(name: &str) -> bool {
     const WORDS: [&str; 10] = [
         "awb",
         "consignment",

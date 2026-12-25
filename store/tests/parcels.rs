@@ -1,9 +1,10 @@
 mod common;
 
 use common::{db, meta, store};
-use mailrs_domain::booking::{Day, Step};
-use mailrs_domain::parcel::{Carrier, Due, Sighting, Trouble, carrier};
-use mailrs_store::{accounts, parcels};
+use mailrs_domain::booking::{Day, HttpsUrl, Step};
+use mailrs_domain::parcel::{Carrier, Due, Group, Sighting, Trouble, carrier};
+use mailrs_store::accounts;
+use mailrs_store::parcels::{self, Look};
 use rusqlite::Connection;
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
@@ -34,6 +35,16 @@ fn carrier(number: &str, step: Step, at: i64) -> Sighting {
         step: Some(step),
         ..Sighting::new("carrier.example", at)
     }
+}
+
+/// The day of an instant, for a person in Greenwich.
+fn day_of(at: i64) -> Day {
+    Day(at.div_euclid(DAY) as i32)
+}
+
+fn prune(conn: &Connection, now: i64) {
+    let today = day_of(now).date().unwrap();
+    parcels::prune(conn, now, today, day_of).unwrap();
 }
 
 fn steps(conn: &Connection) -> Vec<(Option<String>, Step)> {
@@ -201,6 +212,35 @@ fn a_parcel_on_the_page_stays_there_when_it_turns_out_to_be_a_hidden_one() {
     let filed = parcels::file(&conn, account, "m3", &[numbered(UPS, Step::Shipped, 30)]).unwrap();
     assert_eq!(filed, [order]);
     assert_eq!(steps(&conn), [(Some(UPS.into()), Step::Shipped)]);
+}
+
+/// The page never showed the shop's half, which has no number, so it has no
+/// say in whether the parcel is on it.
+#[test]
+fn a_parcel_taken_off_the_page_stays_off_it_when_its_order_turns_up() {
+    for tracked_first in [true, false] {
+        let (conn, account) = db();
+        let file = |id: &str, seen| parcels::file(&conn, account, id, &[seen]).unwrap()[0];
+        let tracked = |id| file(id, carrier(UPS, Step::Shipped, 10));
+        let order = |id| file(id, shop(Step::Shipped, 20));
+        let ups = if tracked_first {
+            let ups = tracked("m1");
+            order("m2");
+            ups
+        } else {
+            order("m1");
+            tracked("m2")
+        };
+        parcels::set_hidden(&conn, ups, true).unwrap();
+        let one = file("m3", numbered(UPS, Step::OutForDelivery, 30));
+        assert!(steps(&conn).is_empty(), "tracked first: {tracked_first}");
+        let row = parcels::get(&conn, one).unwrap().unwrap();
+        assert_eq!(row.parcel.step, Step::OutForDelivery);
+        assert_eq!(
+            parcels::rows_of_message(&conn, account, "m1").unwrap(),
+            [row]
+        );
+    }
 }
 
 #[test]
@@ -379,8 +419,134 @@ fn old_parcels_and_reads_are_dropped() {
     .unwrap();
     parcels::record(&conn, account, "m1", "filed", 0, 10 * DAY).unwrap();
     parcels::record(&conn, account, "new", "none", 0, 10 * DAY).unwrap();
-    parcels::prune(&conn, now).unwrap();
+    prune(&conn, now);
     assert_eq!(steps(&conn), [(Some(USPS.into()), Step::Shipped)]);
     assert_eq!(parcels::outcome(&conn, account, "m1").unwrap(), None);
     assert!(parcels::outcome(&conn, account, "new").unwrap().is_some());
+}
+
+#[test]
+fn two_weeks_after_a_parcel_came_only_its_number_is_left() {
+    let (conn, account) = db();
+    let file = |id: &str, seen| parcels::file(&conn, account, id, &[seen]).unwrap();
+    let came = 100 * DAY;
+    let named = |seen| Sighting {
+        title: Some("Desk lamp".into()),
+        ..seen
+    };
+    let id = file("m1", named(numbered(UPS, Step::Shipped, came - DAY)))[0];
+    file("m2", carrier(UPS, Step::Delivered, came));
+    parcels::told(&conn, id, Step::Delivered).unwrap();
+    // Another box of the order is still on its way.
+    file("m3", named(numbered(USPS, Step::Shipped, came)));
+
+    prune(&conn, came + 13 * DAY);
+    assert_eq!(steps(&conn).len(), 2);
+    prune(&conn, came + 14 * DAY);
+    assert_eq!(steps(&conn), [(Some(USPS.into()), Step::Shipped)]);
+    let left = parcels::get(&conn, id).unwrap().unwrap();
+    assert!(left.hidden);
+    let json = left.parcel.to_json().unwrap();
+    assert!(
+        !json.contains("lamp") && !json.contains("Example"),
+        "{json}"
+    );
+    let keys = |id: i64| -> Vec<String> {
+        let mut ask = conn
+            .prepare("SELECT key FROM parcel_keys WHERE parcel_id = ?1")
+            .unwrap();
+        let keys = ask.query_map([id], |row| row.get(0)).unwrap();
+        keys.collect::<rusqlite::Result<_>>().unwrap()
+    };
+    assert_eq!(keys(id), [format!("tracking:{UPS}")]);
+
+    // The carrier asks how it was, and the shop too.
+    let late = came + 20 * DAY;
+    assert_eq!(file("m4", carrier(UPS, Step::Delivered, late)), [id]);
+    assert_eq!(
+        file("m5", named(numbered(UPS, Step::Delivered, late))),
+        [id]
+    );
+    assert_eq!(steps(&conn).len(), 1, "it stays off the page");
+    assert_eq!(
+        parcels::get(&conn, id).unwrap().unwrap().told,
+        Some(Step::Delivered),
+        "and is no news again"
+    );
+    prune(&conn, late);
+    let left = parcels::get(&conn, id).unwrap().unwrap();
+    assert_eq!(left.parcel.title, None);
+    prune(&conn, late + 121 * DAY);
+    assert_eq!(parcels::get(&conn, id).unwrap(), None);
+}
+
+#[test]
+fn what_an_older_build_read_of_a_sender_left_out_goes() {
+    let (conn, account) = db();
+    let now = 100 * DAY;
+    let of = |sender: &str| Sighting {
+        sender: sender.into(),
+        ..shop(Step::Shipped, now)
+    };
+    parcels::file(&conn, account, "m1", &[of("amazon.com")]).unwrap();
+    let kept = parcels::file(&conn, account, "m2", &[of("shop.example")]).unwrap();
+    prune(&conn, now);
+    let rows = parcels::list(&conn).unwrap();
+    assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), kept);
+}
+
+#[test]
+fn a_number_off_the_shops_page_puts_the_parcel_on_ours() {
+    let (conn, account) = db();
+    let page = HttpsUrl::parse("https://shop.example/t/1").unwrap();
+    let now = 100 * DAY;
+    let today = day_of(now).date().unwrap();
+    let linked = |step, at| Sighting {
+        track: Some(page.clone()),
+        ..shop(step, at)
+    };
+    let file = |id: &str, seen| parcels::file(&conn, account, id, &[seen]).unwrap();
+    let id = file("m1", linked(Step::Shipped, now))[0];
+    // The carrier's own mail came first, and nothing says that they are one.
+    let known = file("m2", carrier(UPS, Step::OutForDelivery, now + 10))[0];
+    let to_look_at = |now| parcels::to_look_at(&conn, now, today, day_of).unwrap();
+    assert_eq!(to_look_at(now), [(id, page.clone())]);
+
+    assert!(!parcels::looked(&conn, id, &page, &Look::Nothing, now).unwrap());
+    assert!(to_look_at(now).is_empty(), "not at once again");
+    let later = now + DAY / 24;
+    assert_eq!(to_look_at(later).len(), 1);
+
+    let found = Look::Found(carrier::proven(UPS).unwrap());
+    let other = HttpsUrl::parse("https://shop.example/t/2").unwrap();
+    assert!(!parcels::looked(&conn, id, &other, &found, later).unwrap());
+    assert!(parcels::looked(&conn, id, &page, &found, later).unwrap());
+    assert_eq!(steps(&conn), [(Some(UPS.into()), Step::OutForDelivery)]);
+    assert_eq!(parcels::get(&conn, known).unwrap(), None);
+    let row = parcels::get(&conn, id).unwrap().unwrap();
+    assert_eq!(row.parcel.shop.as_deref(), Some("Example Shop"));
+    assert_eq!(row.parcel.group(today, day_of), Some(Group::Today));
+    assert!(to_look_at(later + DAY).is_empty(), "it has its number");
+    // From now on the carrier's mail is about it.
+    assert_eq!(file("m3", carrier(UPS, Step::Delivered, later)), [id]);
+}
+
+#[test]
+fn a_page_that_opens_to_nobody_is_left_alone() {
+    let (conn, account) = db();
+    let page = HttpsUrl::parse("https://shop.example/t/1").unwrap();
+    let now = 100 * DAY;
+    let seen = Sighting {
+        track: Some(page.clone()),
+        ..shop(Step::Shipped, now)
+    };
+    let id = parcels::file(&conn, account, "m1", &[seen]).unwrap()[0];
+    parcels::looked(&conn, id, &page, &Look::Closed, now).unwrap();
+    let later = now + 3 * DAY;
+    let today = day_of(later).date().unwrap();
+    assert!(
+        parcels::to_look_at(&conn, later, today, day_of)
+            .unwrap()
+            .is_empty()
+    );
 }

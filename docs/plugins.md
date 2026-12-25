@@ -90,9 +90,9 @@ start, personal room, webinar or web client link (`/j/`, `/s/`, `/my/`,
 ## Packages
 
 A built-in plugin, on by default. It adds the Packages page to the
-sidebar: every package the mail of any account tells of, with the day it
-is due, how far it is, its numbers and the mail that named it last. The
-badge counts the packages due today.
+sidebar: every package whose tracking number the mail of any account
+gives, with the day it is due, how far it is, its numbers and the mail
+that named it last. The badge counts the packages under Today.
 
 Mailbox finds them by itself. A message whose sender or subject looks like
 shipping mail is read on this computer, by rules and by the schema.org
@@ -103,11 +103,28 @@ mail out as soon as they have seen it, and mail in Spam does not. Neither
 does mail whose sender's own domain did not sign it, by your mail
 server's word, so a forged mail cannot put a package on the page.
 
-A package is known by its tracking number, or by the shipment number in
-the links of an Amazon mail, which names no other. A shop that gives
-neither is followed by its order number. eBay names the carrier and no
-number, so its package joins the one the carrier wrote about when each is
-the only one due that day.
+Only a package with a tracking number is on the page and brings a
+notification, since without one nobody could look up where it is. When a
+shop's mail leaves the number out, Mailbox keeps what it says by the order
+number, and the package appears once a later mail gives the number. eBay
+names the carrier and no number, so its package joins the one the carrier
+wrote about when each is the only one due that day.
+
+**Look Up Missing Tracking Numbers**, in Preferences → Plugins, does not
+wait for a later mail. It is off until you turn it on, because the shop
+can see that the link in its mail was opened. Mailbox then follows the
+"Track your package" link of such a mail in the background, by HTTPS
+alone, without cookies or a sign-in, to no address on your own network and
+running no script of any page. Most of these links lead to an address that
+names the number, and there Mailbox stops, without opening the carrier's
+page. Otherwise it reads the page at the end, and takes a number only when
+there is one alone, of the form its carrier uses. A page that gives none is
+looked at again after one hour, six hours and a day, and then no more.
+
+Packages from Amazon are not on the page. Amazon's mail gives no tracking
+number, its page about a package opens only to the buyer after a sign-in,
+and some deliveries get no mail at all, so Mailbox could not say where one
+is. The mail itself arrives and notifies you like any other.
 
 The newest mail says where a package is:
 
@@ -118,7 +135,10 @@ The newest mail says where a package is:
   one waiting to be picked up after a week, and one that never had a date
   after three weeks. Mark as Delivered settles one, Mark All as Delivered
   all of them, and after two weeks they leave the page.
-- **Delivered**: for 30 days.
+- **Delivered**: for 14 days after the delivery. Then the package leaves
+  the page by itself, and Mailbox deletes what it knew of it but the
+  tracking number and the carrier. Those keep a late mail from bringing it
+  back, and go four months after its last one. The mail stays where it is.
 
 Press a package to see the day it passed each place, copy its numbers,
 open its mail, or remove it from the page. Track Package opens the
@@ -134,8 +154,8 @@ out for delivery, or turns them off. Mail that was here before the plugin
 was turned on brings none.
 
 The rules are `mailrs_domain::parcel`, the reading `sync/src/account/parcels.rs`,
-the rows `store/src/parcels.rs`, and the words, groups and news
-`mailrs_client::parcels`.
+the rows `store/src/parcels.rs`, and the words, groups, news and looks at
+a shop's page `mailrs_client::parcels`.
 
 ## External plugins
 

@@ -20,6 +20,7 @@ pub const SETTING_NOTIFY: &str = "notify";
 const NOTIFY_DELIVERED: &str = "delivered";
 const NOTIFY_OUT_TOO: &str = "out-for-delivery";
 const NOTIFY_NEVER: &str = "never";
+pub const SETTING_LOOK_UP: &str = "look-up";
 
 pub struct PackagesPlugin;
 
@@ -32,6 +33,16 @@ impl PackagesPlugin {
             _ => Wish::Delivered,
         }
     }
+
+    /// Whether a shop's link may be opened for the number its mail left
+    /// out. Off until the person asks for it, as remote images are: it
+    /// tells the shop that somebody read the mail.
+    pub fn looks_up(config: &PluginConfig) -> bool {
+        config
+            .values
+            .get(SETTING_LOOK_UP)
+            .is_some_and(|on| on == "true")
+    }
 }
 
 impl Plugin for PackagesPlugin {
@@ -40,7 +51,7 @@ impl Plugin for PackagesPlugin {
             id: ID.into(),
             name: gettext("Packages"),
             description: gettext(
-                "Finds tracking numbers and Amazon orders in your mail, follows each package and tells you when it is delivered. The mail is read on this computer, and no carrier is asked.",
+                "Finds tracking numbers in your mail, follows each package and tells you when it is delivered. The mail is read on this computer, and no carrier is asked.",
             ),
             version: "1.0.0".into(),
             icon: ICON.into(),
@@ -50,24 +61,34 @@ impl Plugin for PackagesPlugin {
     }
 
     fn settings_schema(&self) -> Vec<PluginSettingSpec> {
-        vec![PluginSettingSpec {
-            key: SETTING_NOTIFY.into(),
-            label: gettext("Notify Me"),
-            description: gettext(
-                "Also from an inbox whose notifications are off. Click a notification to see the package.",
-            ),
-            kind: PluginSettingKind::Choice {
-                default: NOTIFY_DELIVERED.into(),
-                options: vec![
-                    (NOTIFY_DELIVERED.into(), gettext("When delivered")),
-                    (
-                        NOTIFY_OUT_TOO.into(),
-                        gettext("When out for delivery and delivered"),
-                    ),
-                    (NOTIFY_NEVER.into(), gettext("Never")),
-                ],
+        vec![
+            PluginSettingSpec {
+                key: SETTING_NOTIFY.into(),
+                label: gettext("Notify Me"),
+                description: gettext(
+                    "Also from an inbox whose notifications are off. Click a notification to see the package.",
+                ),
+                kind: PluginSettingKind::Choice {
+                    default: NOTIFY_DELIVERED.into(),
+                    options: vec![
+                        (NOTIFY_DELIVERED.into(), gettext("When delivered")),
+                        (
+                            NOTIFY_OUT_TOO.into(),
+                            gettext("When out for delivery and delivered"),
+                        ),
+                        (NOTIFY_NEVER.into(), gettext("Never")),
+                    ],
+                },
             },
-        }]
+            PluginSettingSpec {
+                key: SETTING_LOOK_UP.into(),
+                label: gettext("Look Up Missing Tracking Numbers"),
+                description: gettext(
+                    "A package without a number is not listed. If its mail has a tracking link, open the link in the background to find the number. The shop can see that it was opened.",
+                ),
+                kind: PluginSettingKind::Bool { default: false },
+            },
+        ]
     }
 
     fn folders(&self, _config: &PluginConfig) -> Vec<PluginFolderContribution> {
@@ -111,5 +132,19 @@ mod tests {
             })
             .collect();
         assert_eq!(wishes, [Wish::Delivered, Wish::OutToo, Wish::Never]);
+    }
+
+    #[test]
+    fn no_link_is_opened_before_the_person_asks_for_it() {
+        let mut config = PluginConfig::default();
+        assert!(!PackagesPlugin::looks_up(&config));
+        assert_eq!(
+            PackagesPlugin.settings_schema()[1].kind,
+            PluginSettingKind::Bool { default: false }
+        );
+        for (saved, expected) in [("true", true), ("false", false)] {
+            config.values.insert(SETTING_LOOK_UP.into(), saved.into());
+            assert_eq!(PackagesPlugin::looks_up(&config), expected);
+        }
     }
 }

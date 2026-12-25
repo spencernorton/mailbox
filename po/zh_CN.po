@@ -161,15 +161,15 @@ msgid "The assistant beside your mail"
 msgstr "邮件旁的助手"
 
 #. Once per process and never on activate or a new window, where a run may be under way: a run ends with its process, so an item still "processing" now was cut off by a quit or a crash.
-#: app/src/app.rs:411
+#: app/src/app.rs:412
 msgid "Stopped before it finished"
 msgstr ""
 
-#: app/src/app.rs:673
+#: app/src/app.rs:679
 msgid "Could not mark all mail as read: {reason}"
 msgstr "无法将所有邮件标记为已读：{reason}"
 
-#: app/src/app.rs:720
+#: app/src/app.rs:726
 msgid ""
 "Your preferences could not be read, so Penguin Mail started from the "
 "defaults. The old file is kept as {file}."
@@ -7274,8 +7274,8 @@ msgstr "加载页面"
 
 #: app/src/ui/packages/mod.rs:154
 msgid ""
-"When a shop or a carrier writes to you about a package, it shows up here by "
-"itself."
+"When a mail gives you the tracking number of a package, the package shows up "
+"here by itself."
 msgstr ""
 
 #: app/src/ui/packages/mod.rs:308
@@ -13766,7 +13766,7 @@ msgstr "请输入 SearXNG 服务器的地址。"
 msgid "Choose Brave Search or SearXNG for a local model to search with."
 msgstr "请选择 Brave Search 或 SearXNG 供本地模型搜索。"
 
-#: client/src/assistant/sources/web.rs:362
+#: client/src/assistant/sources/web.rs:372
 msgid ""
 "Open this web page?\n"
 "\n"
@@ -13782,7 +13782,7 @@ msgstr ""
 "网站会收到完整网址，包括问号后的所有内容。[始终允许] 只适用于此网址，不包含其"
 "他网址。"
 
-#: client/src/assistant/sources/web.rs:479
+#: client/src/assistant/sources/web.rs:489
 msgid "Keenable refused the API key."
 msgstr "Keenable 拒绝了 API 密钥。"
 
@@ -14169,7 +14169,7 @@ msgid "Could not save {count} person to contacts in {account}"
 msgid_plural "Could not save {count} people to contacts in {account}"
 msgstr[0] "无法将 {count} 位联系人保存至 {account} 的联系人"
 
-#: client/src/core.rs:259
+#: client/src/core.rs:261
 msgid ""
 "Another copy of Penguin Mail, or penguin-mail-cli sync, is syncing your "
 "mail. Stop it, then open Penguin Mail again."
@@ -14177,34 +14177,34 @@ msgstr ""
 "另一个 Penguin Mail 或 penguin-mail-cli sync 正在同步邮件。请停止该程序，再重"
 "新打开 Penguin Mail。"
 
-#: client/src/core.rs:270
+#: client/src/core.rs:272
 msgid "Penguin Mail could not update its mail store, and kept the old one."
 msgstr "Penguin Mail 无法更新邮件数据库，已保留旧数据库。"
 
-#: client/src/core.rs:1190 client/src/core.rs:1260 client/src/core.rs:1333
-#: client/src/core.rs:1489 client/src/core.rs:1512 client/src/core.rs:1562
-#: client/src/core.rs:1614 client/src/core.rs:1710 client/src/core.rs:1988
+#: client/src/core.rs:1224 client/src/core.rs:1294 client/src/core.rs:1367
+#: client/src/core.rs:1523 client/src/core.rs:1546 client/src/core.rs:1596
+#: client/src/core.rs:1648 client/src/core.rs:1744 client/src/core.rs:2022
 msgid "Demo mode cannot add real accounts."
 msgstr "演示模式无法添加真实账号。"
 
-#: client/src/core.rs:1890 client/src/core.rs:1933
+#: client/src/core.rs:1924 client/src/core.rs:1967
 msgid "This account keeps no password a calendar or contacts server takes."
 msgstr "此账号没有保存日历或联系人服务器接受的密码。"
 
-#: client/src/core.rs:2054
+#: client/src/core.rs:2088
 msgid ""
 "Remove this account's shared mailboxes before removing its sign-in account."
 msgstr "请先移除此账户的共享邮箱，再移除用于登录的账户。"
 
-#: client/src/core.rs:2248 client/src/core.rs:2361
+#: client/src/core.rs:2282 client/src/core.rs:2395
 msgid "The demo cannot switch accounts."
 msgstr "演示模式无法切换账号。"
 
-#: client/src/core.rs:2318
+#: client/src/core.rs:2352
 msgid "The demo cannot connect a calendar."
 msgstr "演示模式下无法连接日历。"
 
-#: client/src/core.rs:2381
+#: client/src/core.rs:2415
 msgid "Gave up waiting for the browser after five minutes."
 msgstr "已等待浏览器五分钟，停止等待。"
 
@@ -15342,21 +15342,21 @@ msgstr "下载新的 AppImage 即可更新"
 msgid "Updates come from APT"
 msgstr "由 dnf 提供更新"
 
-#: client/src/parcels.rs:170
+#: client/src/parcels.rs:171
 #, fuzzy
 #| msgid "Message from {sender}"
 msgid "Package from {sender}"
 msgstr "{sender} 的邮件"
 
-#: client/src/parcels.rs:172
+#: client/src/parcels.rs:173
 msgid "{carrier} package"
 msgstr ""
 
-#: client/src/parcels.rs:175
+#: client/src/parcels.rs:176
 msgid "Package"
 msgstr ""
 
-#: client/src/parcels.rs:181
+#: client/src/parcels.rs:182
 #, fuzzy
 #| msgid "{model} and {count} more"
 #| msgid_plural "{model} and {count} more"
@@ -15364,121 +15364,125 @@ msgid "{title} and {count} more"
 msgid_plural "{title} and {count} more"
 msgstr[0] "{model} 与其他 {count} 个模型"
 
-#: client/src/parcels.rs:199
+#: client/src/parcels.rs:200
 msgid "from {time}"
 msgstr "{time} 起"
 
-#: client/src/parcels.rs:210
+#: client/src/parcels.rs:211
 #, fuzzy
 #| msgid "Yesterday"
 msgid "yesterday"
 msgstr "昨天"
 
-#: client/src/parcels.rs:221
+#: client/src/parcels.rs:222
 #, fuzzy
 #| msgid "Send {when}"
 msgid "Was due {when}"
 msgstr "于 {when} 发送"
 
-#: client/src/parcels.rs:258
+#: client/src/parcels.rs:259
 #, fuzzy
 #| msgid "You have {event} then"
 msgid "You marked it"
 msgstr "该时段有 {event}"
 
-#: client/src/parcels.rs:261 client/src/parcels/news.rs:157
+#: client/src/parcels.rs:262 client/src/parcels/news.rs:160
 #, fuzzy
 #| msgid "Delivered"
 msgid "Delivered {when}"
 msgstr "已送达"
 
-#: client/src/parcels.rs:266
+#: client/src/parcels.rs:267
 #, fuzzy
 #| msgid "Out for delivery"
 msgid "Out for delivery {when}"
 msgstr "派送中"
 
-#: client/src/parcels.rs:267 client/src/parcels/news.rs:153
+#: client/src/parcels.rs:268 client/src/parcels/news.rs:156
 #, fuzzy
 #| msgid "Ready for pickup"
 msgid "Ready for pickup {when}"
 msgstr "可取件"
 
-#: client/src/parcels.rs:269
+#: client/src/parcels.rs:270
 #, fuzzy
 #| msgid "Send {when}"
 msgid "Ordered {when}"
 msgstr "于 {when} 发送"
 
-#: client/src/parcels.rs:270
+#: client/src/parcels.rs:271
 #, fuzzy
 #| msgid "Send {when}"
 msgid "Shipped {when}"
 msgstr "于 {when} 发送"
 
-#: client/src/parcels.rs:276
+#: client/src/parcels.rs:277
 #, fuzzy
 #| msgid "No answer yet"
 msgid "No new date yet"
 msgstr "尚未回复"
 
-#: client/src/parcels.rs:277
+#: client/src/parcels.rs:278
 msgid "Delayed"
 msgstr ""
 
-#: client/src/parcels.rs:281
+#: client/src/parcels.rs:282
 #, fuzzy
 #| msgid "Delivered"
 msgid "Delivery attempted"
 msgstr "已送达"
 
-#: client/src/parcels.rs:285
+#: client/src/parcels.rs:286
 #, fuzzy
 #| msgid "Looking at the screen"
 msgid "Going back to the sender"
 msgstr "正在查看画面"
 
-#: client/src/parcels.rs:293 client/src/parcels.rs:311
+#: client/src/parcels.rs:294 client/src/parcels.rs:312
 msgid "Out for delivery"
 msgstr "派送中"
 
-#: client/src/parcels.rs:295 client/src/parcels.rs:312
+#: client/src/parcels.rs:296 client/src/parcels.rs:313
 msgid "Ready for pickup"
 msgstr "可取件"
 
-#: client/src/parcels.rs:299 client/src/parcels.rs:301
+#: client/src/parcels.rs:300 client/src/parcels.rs:302
 #, fuzzy
 #| msgid "Not answered yet"
 msgid "Not shipped yet"
 msgstr "尚未回复"
 
-#: client/src/parcels.rs:301 client/src/parcels.rs:309
+#: client/src/parcels.rs:302 client/src/parcels.rs:310
 msgid "Ordered"
 msgstr "已下单"
 
-#: client/src/parcels.rs:302
+#: client/src/parcels.rs:303
 msgid "On its way"
 msgstr ""
 
-#: client/src/parcels.rs:310
+#: client/src/parcels.rs:311
 msgid "Shipped"
 msgstr "已发货"
 
-#: client/src/parcels.rs:349
+#: client/src/parcels.rs:350
 #, fuzzy
 #| msgid "Sign In Another Way"
 msgid "On the Way"
 msgstr "用其他方式登录"
 
-#: client/src/parcels.rs:350
+#: client/src/parcels.rs:351
 msgid "No Delivery Notice"
 msgstr ""
 
-#: client/src/parcels.rs:357
+#: client/src/parcels.rs:359
 msgid "They were due, but no mail said that they came"
 msgstr ""
 
-#: client/src/parcels.rs:367
+#: client/src/parcels.rs:360
+msgid "Removed from the list after two weeks"
+msgstr ""
+
+#: client/src/parcels.rs:372
 #, fuzzy
 #| msgid "{count} task"
 #| msgid_plural "{count} tasks"
@@ -15486,7 +15490,7 @@ msgid "{count} today"
 msgid_plural "{count} today"
 msgstr[0] "{count} 项任务"
 
-#: client/src/parcels.rs:375
+#: client/src/parcels.rs:380
 #, fuzzy
 #| msgid "{count} notice"
 #| msgid_plural "{count} notices"
@@ -15494,47 +15498,47 @@ msgid "{count} on the way"
 msgid_plural "{count} on the way"
 msgstr[0] "{count} 条通知"
 
-#: client/src/parcels.rs:382
+#: client/src/parcels.rs:387
 #, fuzzy
 #| msgid "Nothing done yet"
 msgid "Nothing on the way"
 msgstr "还没有已完成的任务"
 
-#: client/src/parcels/news.rs:114
+#: client/src/parcels/news.rs:117
 msgid "A package was delivered"
 msgstr ""
 
-#: client/src/parcels/news.rs:115
+#: client/src/parcels/news.rs:118
 #, fuzzy
 #| msgid "Ready for pickup"
 msgid "A package is ready for pickup"
 msgstr "可取件"
 
-#: client/src/parcels/news.rs:116
+#: client/src/parcels/news.rs:119
 #, fuzzy
 #| msgid "Out for delivery"
 msgid "A package is out for delivery"
 msgstr "派送中"
 
-#: client/src/parcels/news.rs:125
+#: client/src/parcels/news.rs:128
 #, fuzzy
 #| msgid "Deleted “{title}”"
 msgid "Delivered: {title}"
 msgstr "已删除「{title}」"
 
-#: client/src/parcels/news.rs:126
+#: client/src/parcels/news.rs:129
 #, fuzzy
 #| msgid "Ready for pickup"
 msgid "Ready for pickup: {title}"
 msgstr "可取件"
 
-#: client/src/parcels/news.rs:127
+#: client/src/parcels/news.rs:130
 #, fuzzy
 #| msgid "Out for delivery"
 msgid "Out for delivery: {title}"
 msgstr "派送中"
 
-#: client/src/parcels/news.rs:179
+#: client/src/parcels/news.rs:182
 #, fuzzy
 #| msgid "{count} Message Selected"
 #| msgid_plural "{count} Messages Selected"
@@ -15542,7 +15546,7 @@ msgid "{count} package was delivered"
 msgid_plural "{count} packages were delivered"
 msgstr[0] "已选择 {count} 封邮件"
 
-#: client/src/parcels/news.rs:185
+#: client/src/parcels/news.rs:188
 msgid "News about {count} package"
 msgid_plural "News about {count} packages"
 msgstr[0] ""
@@ -15951,33 +15955,45 @@ msgstr ""
 msgid "{account} has no “{folder}” folder"
 msgstr "此账号尚无文件夹。"
 
-#: client/src/plugins/packages.rs:43
+#: client/src/plugins/packages.rs:54
 msgid ""
-"Finds tracking numbers and Amazon orders in your mail, follows each package "
-"and tells you when it is delivered. The mail is read on this computer, and "
-"no carrier is asked."
+"Finds tracking numbers in your mail, follows each package and tells you when "
+"it is delivered. The mail is read on this computer, and no carrier is asked."
 msgstr ""
 
-#: client/src/plugins/packages.rs:55
+#: client/src/plugins/packages.rs:67
 #, fuzzy
 #| msgid "Notices"
 msgid "Notify Me"
 msgstr "通知"
 
-#: client/src/plugins/packages.rs:57
+#: client/src/plugins/packages.rs:69
 msgid ""
 "Also from an inbox whose notifications are off. Click a notification to see "
 "the package."
 msgstr ""
 
-#: client/src/plugins/packages.rs:62
+#: client/src/plugins/packages.rs:74
 #, fuzzy
 #| msgid "Delivered"
 msgid "When delivered"
 msgstr "已送达"
 
-#: client/src/plugins/packages.rs:65
+#: client/src/plugins/packages.rs:77
 msgid "When out for delivery and delivered"
+msgstr ""
+
+#: client/src/plugins/packages.rs:85
+#, fuzzy
+#| msgid "Copy confirmation number"
+msgid "Look Up Missing Tracking Numbers"
+msgstr "复制确认号"
+
+#: client/src/plugins/packages.rs:87
+msgid ""
+"A package without a number is not listed. If its mail has a tracking link, "
+"open the link in the background to find the number. The shop can see that it "
+"was opened."
 msgstr ""
 
 #: client/src/protection.rs:140

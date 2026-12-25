@@ -79,7 +79,10 @@ pub fn plan(
     for row in rows {
         let parcel = &row.parcel;
         let step = parcel.step;
-        if step < Step::OutForDelivery || row.told >= Some(step) {
+        // One without a number is not on the page. Its news keeps until a
+        // mail or the shop's page brings the number.
+        let shown = parcel.tracking.is_some();
+        if !shown || step < Step::OutForDelivery || row.told >= Some(step) {
             continue;
         }
         let at = parcel.reached(step).unwrap_or(parcel.said_at);
@@ -90,7 +93,7 @@ pub fn plan(
             _ => wish != Wish::Never && age <= FRESH_DAYS,
         };
         let heard = at + SLACK >= since;
-        match wanted && heard && !row.hidden && !parcel.outgoing && !parcel.by_hand {
+        match wanted && heard && !row.hidden && parcel.is_expected() && !parcel.by_hand {
             true => news.push((row, day)),
             false => plan.quiet.push((row.id, step)),
         }
@@ -208,7 +211,7 @@ fn together(news: &[(&Row, Day)], named: bool) -> Notice {
 
 #[cfg(test)]
 mod tests {
-    use mailrs_domain::parcel::{Due, Sighting};
+    use mailrs_domain::parcel::{Due, Sighting, Trouble, carrier};
 
     use super::*;
 
@@ -233,6 +236,7 @@ mod tests {
             parcel: Parcel::new(&Sighting {
                 shop: Some("Example Shop".into()),
                 title: Some(format!("Lamp {id}")),
+                tracking: carrier::proven("1Z999AA10123456784"),
                 order: Some("1001".into()),
                 step: Some(step),
                 ..Sighting::new("shop.example", at)
@@ -268,6 +272,19 @@ mod tests {
     }
 
     #[test]
+    fn a_delivery_waits_for_the_number_of_its_parcel() {
+        let mut row = row(1, Step::Delivered, at(0, 11));
+        let number = row.parcel.tracking.take();
+        let waits = planned(std::slice::from_ref(&row), Wish::Delivered);
+        assert_eq!(waits, Plan::default(), "it is not on the page either");
+        row.parcel.tracking = number;
+        assert_eq!(
+            titles(&planned(&[row], Wish::Delivered)),
+            ["Delivered: Lamp 1"]
+        );
+    }
+
+    #[test]
     fn steps_before_the_delivery_are_told_only_when_asked_for() {
         let mut out = row(1, Step::OutForDelivery, at(0, 7));
         out.parcel.due = Some(Due {
@@ -300,10 +317,12 @@ mod tests {
         mine.parcel.received(at(0, 9));
         let mut sent = row(3, Step::Delivered, at(0, 9));
         sent.parcel.outgoing = true;
-        let rows = [row(1, Step::Delivered, at(11, 9)), mine, sent];
+        let mut called_off = row(4, Step::OutForDelivery, at(0, 9));
+        called_off.parcel.trouble = Some(Trouble::Cancelled);
+        let rows = [row(1, Step::Delivered, at(11, 9)), mine, sent, called_off];
         let plan = planned(&rows, Wish::OutToo);
         assert!(plan.notices.is_empty());
-        assert_eq!(plan.quiet.len(), 3);
+        assert_eq!(plan.quiet.len(), 4);
     }
 
     /// A row marked as told is never told again, so a pass that comes too

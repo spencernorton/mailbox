@@ -393,6 +393,7 @@ impl App {
                 // news than any of it.
                 app.wake_outbox();
                 app.refresh_calendars();
+                app.look_up_parcels();
             }
         });
         app.watch_for_wake(&monitor);
@@ -588,7 +589,7 @@ impl App {
         let company_logos = after.company_logos && !self.core.demo;
         let logos_changed = after.company_logos != before.company_logos;
         let mcp_changed = after.mcp_server != before.mcp_server;
-        let tracked = self.tracks_parcels();
+        let (tracked, looked_up) = (self.tracks_parcels(), self.looks_up_parcels());
         *self.settings.borrow_mut() = after;
         if logos_changed {
             self.company_logos.set_enabled(company_logos);
@@ -598,6 +599,11 @@ impl App {
         }
         if self.tracks_parcels() != tracked {
             self.parcel_switch_changed();
+        }
+        match (looked_up, self.looks_up_parcels()) {
+            (false, true) => self.look_up_parcels(),
+            (true, false) => self.core.stop_parcel_lookup(),
+            _ => {}
         }
         #[cfg(not(windows))]
         if self.settings.borrow().top_bar_icon != before.top_bar_icon {
@@ -2086,7 +2092,7 @@ impl App {
                         account_id,
                         thread_ids,
                     } => this.settle_notifications(*account_id, thread_ids),
-                    ChangeEvent::ParcelsChanged => this.tell_parcel_news(),
+                    ChangeEvent::ParcelsChanged => this.parcels_changed(),
                     _ => {}
                 }
             }
