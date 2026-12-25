@@ -399,7 +399,8 @@ impl Parcel {
 
     /// The page to look for its number on: the one the shop links to, while
     /// the number is all that keeps the parcel off the page and the last
-    /// look was long enough ago. Before it is sent it has none.
+    /// look was long enough ago. Before it is sent it has none, and a sender
+    /// that is left out is not asked, also when an older build kept its mail.
     pub fn to_look_at(
         &self,
         now: EpochMillis,
@@ -413,7 +414,8 @@ impl Parcel {
             let hours = wait.and_then(|wait| LOOK_AGAIN.get(wait));
             hours.is_some_and(|hours| now - looked.at >= hours * 60 * 60 * 1000)
         });
-        self.track.as_ref().filter(|_| lacks && again)
+        let out = self.seller.as_deref().is_some_and(left_out);
+        self.track.as_ref().filter(|_| lacks && again && !out)
     }
 
     /// Records a look at the shop's page that brought no number. When it
@@ -885,6 +887,11 @@ mod tests {
         assert_eq!(to_look_at(&closed, now + 48 * HOUR), None, "it stays shut");
         parcel.take(&numbered(Step::OutForDelivery, now + 2 * HOUR));
         assert_eq!(to_look_at(&parcel, now + 2 * HOUR), None, "here it is");
+
+        let mut kept = Parcel::new(&shop(Step::Shipped, noon(10)));
+        assert!(to_look_at(&kept, noon(10)).is_some());
+        kept.seller = Some("amazon.com".to_string());
+        assert_eq!(to_look_at(&kept, noon(10)), None, "left out by now");
     }
 
     #[test]
