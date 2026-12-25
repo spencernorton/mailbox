@@ -41,6 +41,7 @@ What you write is kept, Exchange accounts, contacts and tasks sit beside your ma
 ### Improved
 
 - Notices such as a missing permission or a nearly full mailbox sit behind a bell beside Search, with a count.
+- A company logo drawn as a square app icon fills its circle, instead of showing as a square inside it.
 - A message's To line says which of your addresses it went to.
 - Sent sorts and dates conversations by the message you sent and names who it went to, and writing a reply no longer moves a conversation to the top.
 - Mail written as Markdown shows with its formatting, and simple messages follow the dark theme.

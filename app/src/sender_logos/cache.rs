@@ -21,6 +21,11 @@ const MISSING_TTL_SECS: i64 = 14 * 24 * 60 * 60;
 /// local DNS blocks take the public icon services, which rules 0 skipped.
 const LOOKUP_RULES: u32 = 1;
 
+/// The rules a stored logo was fitted to its circle under. One fitted under
+/// older rules is fitted again when it is read: rules 1 let an app icon with
+/// rounded corners fill the circle.
+const FRAMING_RULES: u32 = 1;
+
 /// Maximum domains kept in the on-disk cache (~3 MB at ~6 KB per 128 px PNG).
 const MAX_ENTRIES: usize = 500;
 
@@ -37,8 +42,10 @@ pub(crate) enum EntryKind {
 pub(crate) struct CacheEntry {
     pub kind: EntryKind,
     pub checked_at: i64,
+    /// [`FRAMING_RULES`] when the logo was fitted; 0 for entries written
+    /// before the field existed.
     #[serde(default)]
-    framed: bool,
+    framing: u32,
     /// [`LOOKUP_RULES`] when the entry was decided; 0 for entries written
     /// before the field existed.
     #[serde(default)]
@@ -105,7 +112,7 @@ impl DiskCache {
                 let path = self.path_for(domain);
                 match std::fs::read(&path) {
                     Ok(mut bytes) if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => {
-                        if !entry.framed {
+                        if entry.framing < FRAMING_RULES {
                             if let Some(updated) = super::render::reframe_cached_png(&bytes) {
                                 if write_atomic(&path, &updated).is_err() {
                                     return Lookup::Hit { path, bytes };
@@ -115,7 +122,7 @@ impl DiskCache {
                             self.index.entries.insert(
                                 domain.to_owned(),
                                 CacheEntry {
-                                    framed: true,
+                                    framing: FRAMING_RULES,
                                     ..entry
                                 },
                             );
@@ -151,7 +158,7 @@ impl DiskCache {
             domain.to_string(),
             CacheEntry {
                 kind: EntryKind::Found,
-                framed: true,
+                framing: FRAMING_RULES,
                 checked_at: now_secs,
                 rules: LOOKUP_RULES,
             },
@@ -171,7 +178,7 @@ impl DiskCache {
             domain.to_string(),
             CacheEntry {
                 kind: EntryKind::Missing,
-                framed: false,
+                framing: FRAMING_RULES,
                 checked_at: now_secs,
                 rules: LOOKUP_RULES,
             },
@@ -255,7 +262,7 @@ mod tests {
         std::fs::write(&path, &legacy).unwrap();
         std::fs::write(
             dir.path().join(INDEX_FILE),
-            br#"{"entries":{"example.org":{"kind":"found","checked_at":1000}}}"#,
+            br#"{"entries":{"example.org":{"kind":"found","checked_at":1000,"framed":true}}}"#,
         )
         .unwrap();
         let expected = normalize_to_png(&legacy, "image/png", None).unwrap().png;
@@ -270,7 +277,7 @@ mod tests {
         assert!(
             matches!(reopened.get(domain, 3_000), Lookup::Hit { bytes, .. } if bytes == expected)
         );
-        assert!(reopened.index.entries[domain].framed);
+        assert_eq!(reopened.index.entries[domain].framing, FRAMING_RULES);
         assert!(matches!(
             reopened.get(domain, 1_000 + FOUND_TTL_SECS),
             Lookup::StaleOrAbsent
@@ -313,7 +320,7 @@ mod tests {
         std::fs::create_dir_all(&logos).unwrap();
         std::fs::write(
             logos.join(INDEX_FILE),
-            br#"{"entries":{"discord.com":{"kind":"missing","checked_at":1000,"framed":false}}}"#,
+            br#"{"entries":{"discord.com":{"kind":"missing","checked_at":1000}}}"#,
         )
         .unwrap();
         let mut cache = DiskCache::new(logos);
