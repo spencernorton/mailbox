@@ -140,6 +140,15 @@ The newest mail says where a package is:
   tracking number and the carrier. Those keep a late mail from bringing it
   back, and go four months after its last one. The mail stays where it is.
 
+The carrier's logo leads each line, so you see at a glance who brings
+what. It comes the way a company's logo comes to the message list, by the
+carrier's own domain (ups.com) and nothing about the package, and
+**Automatic Company Logos** in Preferences → Appearance turns it off. Until
+a logo is there, and for a carrier Mailbox does not know, its initials
+stand in for it. A package whose mail names no carrier has the sign of a
+parcel. A sign before the status tells what its colour does: due today,
+delivered, or held up.
+
 Press a package to see the day it passed each place, copy its numbers,
 open its mail, or remove it from the page. Track Package opens the
 carrier's own page about it, or the shop's, in your browser. Deleting the

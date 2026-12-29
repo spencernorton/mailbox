@@ -1,13 +1,13 @@
 //! The page on its own, inside the one GTK test: a parcel in each group, in
 //! windows as wide as a desk and as narrow as a phone.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Weak;
 use std::time::Duration;
 
 use mailrs_client::parcels::Mail;
 use mailrs_domain::booking::{Day, Step};
-use mailrs_domain::parcel::{Carrier, Due, Parcel, Sighting, Tracking};
+use mailrs_domain::parcel::{Carrier, Due, Parcel, Sighting, Tracking, Trouble};
 use mailrs_store::parcels::Row;
 
 use super::*;
@@ -26,6 +26,7 @@ fn hooks(asked: &Asked) -> Hooks {
         }),
         settings: Box::new(move || settings.borrow_mut().push("settings".into())),
         changed: Box::new(|| {}),
+        logo: Box::new(|_| None),
     }
 }
 
@@ -86,6 +87,21 @@ fn show(page: &Rc<Packages>, parcels: &[(Row, Option<Mail>)]) {
         today,
     );
     spin(Duration::from_millis(100));
+}
+
+/// Puts the parcels of these checks, which all come with UPS, on a page.
+pub(crate) fn fill(page: &Rc<Packages>) {
+    let today = Local::now().date_naive();
+    page.show(
+        parcels::cards(&parcels(), today, mailrs_sync::parcel_day),
+        today,
+    );
+}
+
+/// Which of them have the carrier's logo.
+pub(crate) fn logos(page: &Packages) -> Vec<bool> {
+    let state = page.state.borrow();
+    (1..=5).map(|id| state.rows[&id].tile.has_logo()).collect()
 }
 
 /// The page with every parcel on it, in a window `width` wide.
@@ -168,6 +184,113 @@ fn where_it_is_shows_once_at_any_width() {
             let (least, ..) = page.page.measure(gtk::Orientation::Horizontal, -1);
             assert!(least <= 360, "parcel {id} needs {least} pixels");
         }
+        window.destroy();
+    }
+}
+
+/// The carrier's logo leads the line from the moment it is there. Its
+/// initials stand in until then, and the sign of a parcel where nobody said
+/// who brings it.
+fn a_logo_takes_the_place_of_the_initials() {
+    let there = Rc::new(Cell::new(false));
+    let has = Rc::clone(&there);
+    let logo = move |domain: &str| {
+        let white = gtk::glib::Bytes::from_owned(vec![255u8; 128 * 128 * 4]);
+        let format = gtk::gdk::MemoryFormat::R8g8b8a8;
+        (has.get() && domain == "ups.com")
+            .then(|| gtk::gdk::MemoryTexture::new(128, 128, format, &white, 128 * 4).upcast())
+    };
+    let page = Packages::build(
+        Weak::new(),
+        Hooks {
+            logo: Box::new(logo),
+            ..hooks(&Asked::default())
+        },
+    );
+    let mut parcels = parcels();
+    parcels[1].0.parcel.carrier = Some(Carrier::Other("Swift Courier".into()));
+    parcels[2].0.parcel.carrier = None;
+    // Wider than the square, which keeps its size all the same.
+    parcels[3].0.parcel.carrier = Some(Carrier::Other("WWWW Express".into()));
+    parcels[4].0.parcel.carrier = Some(Carrier::RoyalMail);
+    show(&page, &parcels);
+    let window = adw::Window::builder()
+        .default_width(1000)
+        .default_height(850)
+        .content(&page.page)
+        .build();
+    window.present();
+    spin(Duration::from_millis(400));
+
+    // What is in the square, and how large the square and its line are.
+    let tile = |id: i64| {
+        let state = page.state.borrow();
+        let (root, line) = (&state.rows[&id].tile.root, &state.rows[&id].line);
+        assert_eq!((root.width(), root.height()), (36, 36), "parcel {id}");
+        let inside = root.child().expect("something in the square");
+        let said = match inside.downcast::<gtk::Image>() {
+            Ok(_) if state.rows[&id].tile.has_logo() => "logo".to_string(),
+            Ok(image) => image.icon_name().expect("a sign").to_string(),
+            Err(label) => label.downcast::<gtk::Label>().unwrap().label().to_string(),
+        };
+        (said, line.height())
+    };
+    let before: Vec<_> = (1..=5).map(tile).collect();
+    let said: Vec<_> = before.iter().map(|(said, _)| said.as_str()).collect();
+    assert_eq!(said, ["UPS", "SC", ICON, "WWWW", "RM"]);
+
+    there.set(true);
+    page.draw_logos(|domain| domain == "royalmail.com");
+    spin(Duration::from_millis(50));
+    assert_eq!(tile(1), before[0], "nobody said that this one came");
+    page.draw_logos(|domain| domain == "ups.com");
+    spin(Duration::from_millis(50));
+    for (id, (said, height)) in (1..).zip(&before) {
+        let now = if said == "UPS" { "logo" } else { said };
+        assert_eq!(tile(id), (now.to_string(), *height), "parcel {id}");
+    }
+    // Coming back to the page asks only for what is missing, so a logo the
+    // app no longer has at hand stays. Turning logos off takes it away.
+    there.set(false);
+    page.shown();
+    spin(Duration::from_millis(50));
+    assert_eq!(tile(1).0, "logo");
+    page.draw_logos(|_| true);
+    spin(Duration::from_millis(50));
+    assert_eq!((1..=5).map(tile).collect::<Vec<_>>(), before);
+    there.set(true);
+    page.shown();
+    spin(Duration::from_millis(50));
+    assert_eq!(tile(1).0, "logo", "one more try");
+    window.destroy();
+}
+
+/// A colour alone says nothing to someone who cannot tell it from the
+/// others, so news that stands out has a sign before its words as well.
+fn news_that_stands_out_has_a_sign() {
+    let mut parcels = parcels();
+    parcels[2].0.parcel.trouble = Some(Trouble::Delayed);
+    for width in [1000, 400] {
+        let (window, page, _) = page(width);
+        show(&page, &parcels);
+        spin(Duration::from_millis(100));
+        let state = page.state.borrow();
+        let sign = |id: i64| {
+            let signs: Vec<_> = descendants(state.rows[&id].line.upcast_ref())
+                .into_iter()
+                .filter(|w| w.is_mapped())
+                .filter(|w| w.parent().is_some_and(|p| p.has_css_class("pk-status")))
+                .filter_map(|w| w.downcast::<gtk::Image>().ok()?.icon_name())
+                .collect();
+            assert!(signs.len() < 2, "once at {width}: {signs:?}");
+            signs.first().map(|sign| sign.to_string())
+        };
+        assert_eq!(sign(1).as_deref(), Some(ICON), "it comes today");
+        assert_eq!(sign(2), None);
+        assert_eq!(sign(3).as_deref(), Some("dialog-warning-symbolic"));
+        assert_eq!(sign(4), None);
+        assert_eq!(sign(5).as_deref(), Some("penguin-mail-ct-ok-symbolic"));
+        drop(state);
         window.destroy();
     }
 }
@@ -271,6 +394,14 @@ pub(crate) fn run() {
         (
             "where it is shows once at any width",
             where_it_is_shows_once_at_any_width,
+        ),
+        (
+            "a logo takes the place of the initials",
+            a_logo_takes_the_place_of_the_initials,
+        ),
+        (
+            "news that stands out has a sign",
+            news_that_stands_out_has_a_sign,
         ),
         (
             "a line opens its details and closes the others",

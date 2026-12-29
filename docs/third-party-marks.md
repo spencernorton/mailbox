@@ -28,6 +28,10 @@ conversation headers, and contact cards. A saved contact photo always takes
 precedence, and personal or unknown senders keep native colored initials. The
 row supplies the accessible sender name.
 
+The Packages page shows the carriers' logos the same way: each is looked up by
+the carrier's own domain, none is bundled, and the carrier's initials stand in
+where there is none. The line names the carrier in words as well.
+
 | Mark | Source |
 |---|---|
 | GitHub | [GitHub’s mark for dark backgrounds](https://github.githubassets.com/favicons/favicon-dark.svg) |

@@ -189,6 +189,13 @@ impl SenderLogos {
         None
     }
 
+    /// The logo of the company at `domain`, for a place that knows the company
+    /// and no address of it. One that is not ready arrives as
+    /// [`Self::texture`]'s does.
+    pub(crate) fn of_company(self: &Rc<Self>, domain: &str) -> Option<gdk::Texture> {
+        self.texture(&format!("mail@{domain}"))
+    }
+
     /// Company logo `data:image/png;base64,...` URI for conversation headers.
     pub(crate) fn uri(self: &Rc<Self>, address: &str) -> Option<Rc<str>> {
         if let Some(bundled) = sender_logo::uri(address) {
@@ -239,6 +246,14 @@ impl SenderLogos {
             return false;
         };
         domains.iter().any(|d| d == &target.domain)
+    }
+
+    /// As if the logo of the company at `domain` had just been found.
+    #[cfg(test)]
+    pub(crate) fn arrive(&self, domain: &str, png: Vec<u8>) {
+        let generation = self.state.borrow().generation;
+        let found = WorkerOutcome::Png { path: None, bytes: png };
+        finish_one(self, generation, domain.to_string(), found);
     }
 
     fn enqueue(self: &Rc<Self>, target: SenderTarget) {

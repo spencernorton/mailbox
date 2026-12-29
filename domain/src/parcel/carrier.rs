@@ -32,7 +32,7 @@ pub enum Carrier {
 }
 
 /// A carrier, its name, the names other mail calls it by, folded, and the
-/// registrable domains it writes from and shows parcels on.
+/// registrable domains it writes from and shows parcels on, its own first.
 struct Known {
     carrier: Carrier,
     name: &'static str,
@@ -150,6 +150,34 @@ impl Carrier {
                 .find(|k| k.carrier == *known)
                 .map_or("", |k| k.name),
         }
+    }
+
+    /// The registrable domain that is the carrier's own, which its logo is
+    /// looked up by.
+    pub fn domain(&self) -> Option<&'static str> {
+        KNOWN
+            .iter()
+            .find(|k| k.carrier == *self)?
+            .domains
+            .first()
+            .copied()
+    }
+
+    /// What stands for the carrier where there is no logo: its name when
+    /// that is an abbreviation ("UPS"), or else the first letters of its
+    /// first two words ("RM").
+    pub fn initials(&self) -> String {
+        let mut words = self.name().split_whitespace();
+        let first = words.next().unwrap_or_default();
+        let capital = |c: char| c.is_uppercase() || c.is_ascii_digit();
+        if (2..=4).contains(&first.chars().count()) && first.chars().all(capital) {
+            return first.to_string();
+        }
+        std::iter::once(first)
+            .chain(words.next())
+            .filter_map(|word| word.chars().find(|c| c.is_alphanumeric()))
+            .flat_map(char::to_uppercase)
+            .collect()
     }
 
     /// The carrier that writes from this registrable domain.
@@ -542,6 +570,39 @@ mod tests {
 
     fn carrier(number: &str) -> Option<Option<Carrier>> {
         proven(number).map(|t| t.carrier)
+    }
+
+    #[test]
+    fn a_carrier_without_a_logo_has_letters_to_stand_for_it() {
+        let letters = |name: &str| Carrier::from(name.to_string()).initials();
+        for (name, initials) in [
+            ("UPS", "UPS"),
+            ("USPS", "USPS"),
+            ("FedEx", "F"),
+            ("Royal Mail", "RM"),
+            ("Swift Courier", "SC"),
+            ("swift courier of the north", "SC"),
+            ("4PX Express", "4PX"),
+            ("LONGHAUL", "L"),
+            ("\"Nord\" Post", "NP"),
+            ("ヤマト運輸", "ヤ"),
+            ("", ""),
+            ("- -", ""),
+        ] {
+            assert_eq!(letters(name), initials, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_carrier_writes_from_its_own_domain() {
+        for known in &KNOWN {
+            let Some(domain) = known.carrier.domain() else {
+                assert_eq!(known.carrier, Carrier::Amazon, "has no domain here");
+                continue;
+            };
+            assert_eq!(Carrier::of_domain(domain), Some(known.carrier.clone()));
+        }
+        assert_eq!(Carrier::Other("Swift Courier".into()).domain(), None);
     }
 
     #[test]
