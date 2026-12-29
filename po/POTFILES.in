@@ -51,6 +51,7 @@ client/src/own_project.rs
 client/src/packaging.rs
 client/src/parcels.rs
 client/src/parcels/news.rs
+client/src/parcels/notices.rs
 client/src/permission.rs
 client/src/pgp.rs
 client/src/protection/saving.rs
@@ -128,6 +129,7 @@ app/src/ui/mod.rs
 app/src/ui/moving.rs
 app/src/ui/notices.rs
 app/src/ui/own_project.rs
+app/src/ui/packages/connect.rs
 app/src/ui/packages/mod.rs
 app/src/ui/packages/rows.rs
 app/src/ui/permission.rs
