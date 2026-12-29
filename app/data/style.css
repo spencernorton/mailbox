@@ -2974,13 +2974,11 @@ button.pk-line:active { background: alpha(currentColor, 0.09); }
 button.pk-line:focus-visible { outline: 2px solid var(--accent-color); outline-offset: -2px; }
 .pk-inner { border-spacing: 14px; }
 .pk-sep { min-height: 1px; margin: 0 8px 0 58px; background: var(--line2-color); }
-.pk-tile { min-width: 36px; min-height: 36px; border-radius: 10px; background: alpha(currentColor, 0.07); color: alpha(currentColor, 0.72); }
-.pk-tile.today { background: color-mix(in srgb, var(--accent-bg-color) 14%, transparent); color: var(--accent-color); }
-.app-dark .pk-tile.today { background: color-mix(in srgb, var(--accent-bg-color) 24%, transparent); }
-.pk-tile.good { background: alpha(var(--success-color), 0.14); color: var(--success-color); }
-.app-dark .pk-tile.good { background: alpha(var(--success-color), 0.24); }
-.pk-tile.bad { background: alpha(#b3141d, 0.12); color: #b3141d; }
-.app-dark .pk-tile.bad { background: alpha(#ff9088, 0.2); color: #ff9088; }
+/* The outline lies over the logo, so a white one keeps its edge on the page. */
+.pk-tile { min-width: 36px; min-height: 36px; border-radius: 10px; background: alpha(currentColor, 0.07); color: alpha(currentColor, 0.72); outline: 1px solid rgba(0, 0, 0, 0.1); outline-offset: -1px; }
+.app-dark .pk-tile { outline-color: rgba(255, 255, 255, 0.13); }
+.pk-initials { font-size: 13px; font-weight: 700; letter-spacing: 0.02em; }
+.pk-initials.long { font-size: 11px; letter-spacing: 0; }
 .pk-name { min-height: 20px; font-size: 0.99em; font-weight: 600; }
 .pk-from { min-height: 18px; margin-top: 2px; font-size: 0.85em; color: alpha(currentColor, 0.72); }
 .app-dark .pk-from { color: alpha(currentColor, 0.66); }
@@ -2995,6 +2993,7 @@ button.pk-line:focus-visible { outline: 2px solid var(--accent-color); outline-o
 .pk-place { min-width: 190px; }
 .pk-status { font-size: 0.89em; font-weight: 700; font-feature-settings: "tnum"; }
 .pk-status.below { margin-top: 3px; font-size: 0.85em; font-weight: 600; }
+.pk-status.today { color: var(--accent-color); }
 .pk-status.good { color: var(--success-color); }
 .pk-status.bad { color: #b3141d; }
 .app-dark .pk-status.bad { color: #ff9088; }

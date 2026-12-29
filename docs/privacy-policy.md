@@ -159,14 +159,17 @@ feature, with a Grant Access button that asks Google again.
   message list, open conversations, or contact cards, independent of the
   setting for remote images inside message bodies. Only the sender's canonical
   company domain is queried (never the part before the @ or anything from the
-  message body). Personal mailbox providers, privacy alias services, shared
-  bulk mail relays, and private or local hosts are skipped. Mailbox checks the
-  domain's BIMI DNS TXT record and its HTTPS website first; only if direct
-  lookup finds no usable mark and DNS confirms a public host does it ask
-  DuckDuckGo Icons or Google's favicon service for that domain. Results are
-  cached locally in your user cache folder so each domain is checked rarely.
-  Turning the switch off immediately cancels pending lookups and stops all
-  domain logo requests.
+  message body). The Packages page looks up the logos of the carriers it lists
+  the same way, by the carrier's own domain, such as ups.com, and never by
+  anything about a package. Personal mailbox providers, privacy alias
+  services, shared bulk mail relays, and private or local hosts are skipped.
+  Mailbox checks the domain's BIMI DNS TXT record and its HTTPS website first;
+  only if that finds no usable mark, as when a DNS filter on your network
+  blocks the website, does it ask DuckDuckGo Icons or Google's favicon service
+  for that domain, and never for one that does not exist. Results are cached
+  locally in your user cache folder so each domain is checked rarely. Turning
+  the switch off immediately cancels pending lookups and stops all domain logo
+  requests.
 - When you add an account from a provider other than Google or Microsoft,
   Mailbox looks for its mail servers using the part of your address after
   the @, never the whole address. For a provider it knows, such as Fastmail

@@ -7,13 +7,14 @@ use std::time::{Duration, Instant};
 use adw::prelude::*;
 use gtk::gdk;
 use mailrs_client::open_thread::OpenThread;
-use mailrs_client::settings::Space;
+use mailrs_client::settings::{Change, Space};
 use mailrs_domain::{Target, ThreadSummary};
 
 use super::{MainWindow, Reveal};
 use crate::ui::calendar::{draft::Draft, editor};
 use crate::ui::composer::fixes;
 use crate::ui::conversation::ConversationView;
+use crate::ui::packages::checks as packages;
 
 pub(super) async fn wait_for(mut done: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + Duration::from_secs(5);
@@ -54,6 +55,7 @@ pub(crate) async fn run() {
     win.window.destroy();
     leaving_asks_about_an_open_event(&app).await;
     let win = app.show_window();
+    a_carriers_logo_comes_to_its_packages_and_goes(&app, &win);
     super::waiting_checks::run(&app, &win).await;
     win.window.destroy();
 }
@@ -191,6 +193,28 @@ async fn a_page_hides_the_mail_until_something_asks_for_it(win: &std::rc::Rc<Mai
     win.reveal(1, "no-such-row".to_string(), Reveal::Read);
     assert!(wait_for(mail).await, "a thread needs the conversation");
     win.conversation.leave();
+}
+
+/// A logo that arrives reaches the packages of its carrier, and turning
+/// company logos off in Preferences takes it away again.
+fn a_carriers_logo_comes_to_its_packages_and_goes(
+    app: &std::rc::Rc<crate::app::App>,
+    win: &std::rc::Rc<MainWindow>,
+) {
+    let png = include_bytes!("../../../data/logos/senders/github.png");
+    let company_logos = app.company_logos();
+    company_logos.set_online(false);
+    // The demo has them off. Nothing below lets one be looked for.
+    company_logos.set_enabled(true);
+    packages::fill(&win.packages);
+    assert_eq!(packages::logos(&win.packages), [false; 5]);
+    company_logos.arrive("fedex.com", png.to_vec());
+    assert_eq!(packages::logos(&win.packages), [false; 5], "not theirs");
+    company_logos.arrive("ups.com", png.to_vec());
+    assert_eq!(packages::logos(&win.packages), [true; 5]);
+    app.change_settings(Change::CompanyLogos(false));
+    assert_eq!(packages::logos(&win.packages), [false; 5]);
+    app.change_settings(Change::CompanyLogos(true));
 }
 
 /// The queue ending for a message the reader left does not close the one

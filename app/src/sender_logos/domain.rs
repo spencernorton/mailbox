@@ -399,6 +399,31 @@ mod tests {
     }
 
     #[test]
+    fn a_carrier_is_looked_up_by_its_own_domain() {
+        use mailrs_domain::parcel::Carrier;
+
+        for carrier in [
+            Carrier::Usps,
+            Carrier::Ups,
+            Carrier::FedEx,
+            Carrier::Dhl,
+            Carrier::OnTrac,
+            Carrier::CanadaPost,
+            Carrier::RoyalMail,
+            Carrier::Evri,
+            Carrier::Dpd,
+            Carrier::Gls,
+            Carrier::Ctt,
+            Carrier::AustraliaPost,
+        ] {
+            let domain = carrier.domain().expect("a domain");
+            let found = target(&format!("mail@{domain}")).expect("a company");
+            // The Packages page compares it with the domains that arrive.
+            assert_eq!(found.domain, domain);
+        }
+    }
+
+    #[test]
     fn maps_known_mail_only_brand_domains() {
         for (addr, expected) in [
             ("notification@facebookmail.com", "facebook.com"),

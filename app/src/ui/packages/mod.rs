@@ -25,6 +25,9 @@ use crate::ui::undo_lane::Lane;
 pub(crate) mod checks;
 mod rows;
 
+/// Finds the logo of the company at a domain, if it is there already.
+type FindLogo = Box<dyn Fn(&str) -> Option<gtk::gdk::Texture>>;
+
 /// What the window lends the page.
 pub struct Hooks {
     /// Opens a conversation in the mail.
@@ -34,6 +37,9 @@ pub struct Hooks {
     /// Tells the window that the person changed a parcel, so the count
     /// beside the row is read again.
     pub changed: Box<dyn Fn()>,
+    /// The carriers' logos. The window calls [`Packages::draw_logos`] when
+    /// one comes that was not there.
+    pub logo: FindLogo,
 }
 
 /// How much a row has room for.
@@ -274,7 +280,26 @@ impl Packages {
 
     /// The page came on screen.
     pub fn shown(self: &Rc<Self>) {
+        self.look_for_logos();
         self.reload();
+    }
+
+    /// Asks once more for each logo that is not there. The others stay as
+    /// they are, since the app may have let go of its own copy of one.
+    pub fn look_for_logos(&self) {
+        let state = self.state.borrow();
+        let without = state.rows.values().filter(|row| !row.tile.has_logo());
+        without.for_each(|row| row.tile.draw(self));
+    }
+
+    /// Draws the logo of every carrier whose domain `which` accepts again.
+    pub fn draw_logos(&self, which: impl Fn(&str) -> bool) {
+        let state = self.state.borrow();
+        for row in state.rows.values() {
+            if row.tile.domain().is_some_and(&which) {
+                row.tile.draw(self);
+            }
+        }
     }
 
     /// Reads the store again and draws what changed.

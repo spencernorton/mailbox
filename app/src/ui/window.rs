@@ -980,6 +980,7 @@ impl MainWindow {
             spaces.add_named(&tasks.page, Some("tasks"));
             let packages = {
                 let (open, settings, changed) = (weak.clone(), weak.clone(), weak.clone());
+                let logos = app.company_logos();
                 super::packages::Packages::new(
                     app,
                     super::packages::Hooks {
@@ -998,6 +999,7 @@ impl MainWindow {
                                 win.refresh_counts();
                             }
                         }),
+                        logo: Box::new(move |domain| logos.of_company(domain)),
                     },
                 )
             };
@@ -1550,6 +1552,15 @@ impl MainWindow {
         window.list.set_logos(Rc::clone(&logos));
         let company_logos = app.company_logos();
         window.list.set_company_logos(Rc::clone(&company_logos));
+        let weak = Rc::downgrade(&window);
+        company_logos.on_texture(move |domains| match weak.upgrade() {
+            Some(win) => {
+                win.packages
+                    .draw_logos(|domain| domains.iter().any(|d| d == domain));
+                true
+            }
+            None => false,
+        });
         let settings = window.settings();
         window.conversation.set_toolbar(settings.toolbar.as_deref());
         window.list.set_pull_to_refresh(settings.pull_to_refresh);
@@ -1869,6 +1880,7 @@ impl MainWindow {
     pub(crate) fn network_back(self: &Rc<Self>) {
         self.list.rebind();
         self.reopen_for_photos();
+        self.packages.look_for_logos();
         let (looker, accounts) = (Rc::clone(self), self.accounts());
         glib::spawn_future_local(async move {
             if looker.core.look_for_jmap(accounts).await {
@@ -5810,6 +5822,7 @@ impl MainWindow {
                     app.logos().set_enabled(settings.show_logos);
                 }
                 self.reopen_for_photos();
+                self.packages.draw_logos(|_| true);
                 self.list.set_appearance(
                     settings.preview_lines,
                     settings.list_density,

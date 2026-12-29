@@ -4,7 +4,7 @@
 
 use chrono::{NaiveDate, NaiveTime};
 use mailrs_domain::booking::{Clock, Day, HttpsUrl, Step};
-use mailrs_domain::parcel::{Due, Group, Parcel, Trouble};
+use mailrs_domain::parcel::{Carrier, Due, Group, Parcel, Trouble};
 use mailrs_domain::translate::{date_locale, fill, fill_plural, gettext};
 use mailrs_domain::{AccountId, EpochMillis};
 use mailrs_store::parcels::{self as store, Row};
@@ -49,6 +49,8 @@ pub struct Card {
     pub title: String,
     /// The shop and the carrier: "Example Shop · UPS".
     pub from: String,
+    /// Who brings it, whose logo leads the line.
+    pub carrier: Option<Carrier>,
     /// "Arrives tomorrow".
     pub status: String,
     /// What there is to add to the status: "by 21:00".
@@ -147,6 +149,7 @@ fn card(
         group,
         title: title(parcel),
         from: from.join(" · "),
+        carrier: parcel.carrier.clone(),
         status,
         detail,
         mood,
@@ -391,7 +394,7 @@ pub fn summary(cards: &[Card]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use mailrs_domain::parcel::{Carrier, Sighting, Tracking};
+    use mailrs_domain::parcel::{Sighting, Tracking};
 
     use super::*;
 
@@ -562,6 +565,7 @@ mod tests {
         let mut seen = mail(Step::Shipped, today());
         assert_eq!(one(&seen).title, "Desk lamp");
         assert_eq!(one(&seen).from, "Example Shop · UPS");
+        assert_eq!(one(&seen).carrier, Some(Carrier::Ups));
         seen.count = Some(1);
         assert_eq!(one(&seen).title, "Desk lamp");
         seen.count = Some(3);

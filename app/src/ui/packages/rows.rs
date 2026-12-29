@@ -1,13 +1,13 @@
-//! One parcel on the page: a line that says what it is, how far it is and
-//! where, and under it, when the line is pressed, the days it passed each
-//! place, its numbers and what to do about it.
+//! One parcel on the page: a line that says what it is, who brings it, how
+//! far it is and where, and under it, when the line is pressed, the days it
+//! passed each place, its numbers and what to do about it.
 
 use std::rc::Rc;
 
 use adw::prelude::*;
-use mailrs_client::parcels::{self, Card, Mood, Stop};
+use mailrs_client::parcels::{self, Card, Mood};
 use mailrs_client::plugins::packages::ICON;
-use mailrs_domain::parcel::Group;
+use mailrs_domain::parcel::{Carrier, Group};
 use mailrs_domain::translate::gettext;
 
 use super::{Packages, Width, parts};
@@ -20,18 +20,23 @@ type Press = Box<dyn Fn(&Rc<Packages>, &gtk::Button)>;
 /// so they stay together over the numbers and the buttons.
 const STOPS_WIDE: i32 = 600;
 
+/// How large the carrier's logo is, and the sign before the status.
+const LOGO: i32 = 36;
+const SIGN: i32 = 14;
+
 /// The widgets of one parcel that change while it is on the page.
 pub(super) struct Row {
     pub root: gtk::Box,
     /// The line, which shows and hides the details.
     pub line: gtk::Button,
+    pub tile: Tile,
     details: gtk::Revealer,
     stops: gtk::Grid,
     track: gtk::Box,
     /// Where it is, at the end of the line, and the same under the name
     /// where the line is too short for both.
     place: gtk::Box,
-    below: gtk::Label,
+    below: gtk::Box,
 }
 
 fn column() -> gtk::Box {
@@ -50,29 +55,99 @@ fn words(text: &str, classes: &[&str]) -> gtk::Label {
         .build()
 }
 
-/// The style class of how a parcel's news feels.
-fn mood_class(card: &Card) -> &'static str {
+/// The style class of how a parcel's news feels, and the sign that leads
+/// the words of news that stands out.
+fn mood(card: &Card) -> (&'static str, Option<&'static str>) {
     match (card.mood, card.group) {
-        (Mood::Good, _) => "good",
-        (Mood::Trouble, _) => "bad",
-        (Mood::Plain, Group::Today) => "today",
-        (Mood::Plain, _) => "plain",
+        (Mood::Good, _) => ("good", Some("penguin-mail-ct-ok-symbolic")),
+        (Mood::Trouble, _) => ("bad", Some("dialog-warning-symbolic")),
+        (Mood::Plain, Group::Today) => ("today", Some(ICON)),
+        (Mood::Plain, _) => ("plain", None),
+    }
+}
+
+/// Where a parcel is, with the sign of how that feels before the words.
+fn status(card: &Card, text: &str) -> gtk::Box {
+    let (mood, sign) = mood(card);
+    let status = gtk::Box::builder()
+        .spacing(5)
+        .css_classes(["pk-status", mood])
+        .build();
+    if let Some(sign) = sign {
+        status.append(&picture(gtk::Image::from_icon_name(sign), SIGN));
+    }
+    status.append(&words(text, &[]));
+    status
+}
+
+/// A picture that says nothing the words beside it do not.
+fn picture(image: gtk::Image, size: i32) -> gtk::Image {
+    image.set_pixel_size(size);
+    image.set_accessible_role(gtk::AccessibleRole::Presentation);
+    image
+}
+
+/// The square at the head of the line, with the logo of whoever brings the
+/// parcel. The carrier's initials stand in for a logo that is not there, and
+/// the sign of a parcel does where nobody said who brings it.
+pub(super) struct Tile {
+    pub root: adw::Clamp,
+    carrier: Option<Carrier>,
+}
+
+impl Tile {
+    fn new(page: &Packages, carrier: Option<Carrier>) -> Tile {
+        let root = adw::Clamp::builder()
+            .maximum_size(LOGO)
+            .tightening_threshold(LOGO)
+            .valign(gtk::Align::Center)
+            // The logo fills the square, corners and all.
+            .overflow(gtk::Overflow::Hidden)
+            .css_classes(["pk-tile"])
+            .build();
+        let tile = Tile { root, carrier };
+        tile.draw(page);
+        tile
+    }
+
+    /// Where the carrier's logo is looked up.
+    pub fn domain(&self) -> Option<&'static str> {
+        self.carrier.as_ref()?.domain()
+    }
+
+    /// Whether the logo is in the square, and nothing that stands in for it.
+    pub fn has_logo(&self) -> bool {
+        let image = self.root.child().and_downcast::<gtk::Image>();
+        image.is_some_and(|image| image.paintable().is_some())
+    }
+
+    /// Puts the logo in the square, or what stands in for it until it comes.
+    pub fn draw(&self, page: &Packages) {
+        let logo = self.domain().and_then(|domain| (page.hooks.logo)(domain));
+        let initials = self.carrier.as_ref().map(Carrier::initials);
+        let inside: gtk::Widget = match (logo, initials.filter(|i| !i.is_empty())) {
+            (Some(logo), _) => picture(gtk::Image::from_paintable(Some(&logo)), LOGO).upcast(),
+            (None, Some(initials)) => {
+                let label = gtk::Label::builder()
+                    .label(&initials)
+                    .ellipsize(gtk::pango::EllipsizeMode::End)
+                    .accessible_role(gtk::AccessibleRole::Presentation)
+                    .css_classes(["pk-initials"])
+                    .build();
+                if initials.chars().count() > 2 {
+                    label.add_css_class("long");
+                }
+                label.upcast()
+            }
+            (None, None) => picture(gtk::Image::from_icon_name(ICON), 18).upcast(),
+        };
+        self.root.set_child(Some(&inside));
     }
 }
 
 impl Row {
     pub fn new(page: &Rc<Packages>, card: &Card, first: bool) -> Row {
-        let mood = mood_class(card);
-        let tile = gtk::Image::builder()
-            .icon_name(match card.mood {
-                Mood::Good => "penguin-mail-ct-ok-symbolic",
-                Mood::Trouble => "dialog-warning-symbolic",
-                Mood::Plain => ICON,
-            })
-            .pixel_size(18)
-            .valign(gtk::Align::Center)
-            .css_classes(["pk-tile", mood])
-            .build();
+        let tile = Tile::new(page, card.carrier.clone());
         let name = column();
         name.set_hexpand(true);
         name.set_valign(gtk::Align::Center);
@@ -83,23 +158,22 @@ impl Row {
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
             .join(" · ");
-        let below = words(&detail, &["pk-status", "below", mood]);
+        let below = status(card, &detail);
+        below.add_css_class("below");
         name.append(&below);
 
-        let track = track(&card.stops, mood);
+        let track = track(card);
         let place = column();
         place.set_valign(gtk::Align::Center);
         place.add_css_class("pk-place");
-        for (text, classes) in [
-            (&card.status, &["pk-status", mood][..]),
-            (&card.detail, &["pk-detail"][..]),
-        ] {
-            let label = words(text, classes);
-            label.set_xalign(1.0);
-            place.append(&label);
-        }
+        let at = status(card, &card.status);
+        at.set_halign(gtk::Align::End);
+        place.append(&at);
+        let detail = words(&card.detail, &["pk-detail"]);
+        detail.set_xalign(1.0);
+        place.append(&detail);
         let inner = gtk::Box::builder().css_classes(["pk-inner"]).build();
-        inner.append(&tile);
+        inner.append(&tile.root);
         inner.append(&name);
         inner.append(&track);
         inner.append(&place);
@@ -132,6 +206,7 @@ impl Row {
         Row {
             root,
             line,
+            tile,
             details,
             stops,
             track,
@@ -165,16 +240,16 @@ impl Row {
 
 /// How far the parcel is, as four short bars. They hide while the line is
 /// open, since the places under it say the same with their days.
-fn track(stops: &[Stop], mood: &str) -> gtk::Box {
+fn track(card: &Card) -> gtk::Box {
     let track = gtk::Box::builder()
         .homogeneous(true)
         .spacing(3)
         .valign(gtk::Align::Center)
         // The button around it says all this in words.
         .accessible_role(gtk::AccessibleRole::Presentation)
-        .css_classes(["pk-track", mood])
+        .css_classes(["pk-track", mood(card).0])
         .build();
-    for stop in stops {
+    for stop in &card.stops {
         let bar = gtk::Box::builder().css_classes(["pk-bar"]).build();
         if stop.passed {
             bar.add_css_class("on");
@@ -191,7 +266,7 @@ fn stops(card: &Card) -> gtk::Grid {
         // With `Row::fit`'s alignment, GTK would else ask how wide the names
         // are at this height, which wrapping names cannot answer.
         .valign(gtk::Align::Start)
-        .css_classes(["pk-stops", mood_class(card)])
+        .css_classes(["pk-stops", mood(card).0])
         .build();
     for (at, stop) in (0..).zip(&card.stops) {
         let mark = gtk::Box::builder().build();
