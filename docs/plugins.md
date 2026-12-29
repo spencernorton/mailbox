@@ -136,9 +136,11 @@ The newest mail says where a package is:
   after three weeks. Mark as Delivered settles one, Mark All as Delivered
   all of them, and after two weeks they leave the page.
 - **Delivered**: for 14 days after the delivery. Then the package leaves
-  the page by itself, and Mailbox deletes what it knew of it but the
-  tracking number and the carrier. Those keep a late mail from bringing it
-  back, and go four months after its last one. The mail stays where it is.
+  the page by itself, and Mailbox deletes what the mail said of it, such as
+  the shop, the item and the place. It keeps the tracking number, the
+  carrier, the dates and which mails were about it, so that a late mail does
+  not bring it back, until four months after its last one. The mail stays
+  where it is.
 
 The carrier's logo leads each line, so you see at a glance who brings
 what. It comes the way a company's logo comes to the message list, by the
@@ -148,6 +150,16 @@ a logo is there, and for a carrier Mailbox does not know, its initials
 stand in for it. A package whose mail names no carrier has the sign of a
 parcel. A sign before the status tells what its colour does: due today,
 delivered, or held up.
+
+**Connect USPS** has USPS tell you of a delivery. USPS mails everybody with
+an account the day a package is due, and that it came only to those who
+turned that on. Mailbox offers the steps over No Delivery Notice as soon as
+a USPS package stands there, and Preferences → Plugins has them at any time.
+They open USPS's own settings in your browser, where you sign in with your
+own account and tick one box. Mailbox asks for no password, signs in
+nowhere, and learns from the next delivery mail that it works. The settings
+then say when the last one came, or how many packages came without one, and
+the offer returns when one of those stands under No Delivery Notice.
 
 Press a package to see the day it passed each place, copy its numbers,
 open its mail, or remove it from the page. Track Package opens the
@@ -164,7 +176,9 @@ was turned on brings none.
 
 The rules are `mailrs_domain::parcel`, the reading `sync/src/account/parcels.rs`,
 the rows `store/src/parcels.rs`, and the words, groups, news and looks at
-a shop's page `mailrs_client::parcels`.
+a shop's page `mailrs_client::parcels`. A carrier that has to be asked for
+its delivery mails has a line in `mailrs_domain::parcel::notices` and its
+steps in `mailrs_client::parcels::notices`.
 
 ## External plugins
 
@@ -443,10 +457,12 @@ the sidebar shows, at the network cost of one more folder per account.
 ## Known gaps
 
 - Packages knows only what a mail says. A carrier that sends no mail when
-  it delivers leaves a package under No Delivery Notice. USPS, for one,
-  sends it once you turn on package notifications in the settings of
-  Informed Delivery; UPS My Choice and FedEx Delivery Manager have
+  it delivers leaves a package under No Delivery Notice. Connect USPS has
+  the steps for USPS alone; UPS My Choice and FedEx Delivery Manager have
   settings of their own.
+- USPS answers no app about a private person's packages, so Mailbox cannot
+  look one up in your account and goes by USPS's mail. That mail is part of
+  Informed Delivery, which is for homes in the United States.
 - Packages reads shipping mail in English. A shop that builds schema.org
   details into its mail is read in any language.
 - A plain mail that confirms an order, with no tracking number and no

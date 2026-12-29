@@ -96,7 +96,7 @@ pub(super) struct Tile {
 }
 
 impl Tile {
-    fn new(page: &Packages, carrier: Option<Carrier>) -> Tile {
+    pub fn new(page: &Packages, carrier: Option<Carrier>) -> Tile {
         let root = adw::Clamp::builder()
             .maximum_size(LOGO)
             .tightening_threshold(LOGO)

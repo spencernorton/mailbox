@@ -196,9 +196,17 @@ feature, with a Grant Access button that asks Google again.
   carrier. **Track Package** opens the carrier's or the shop's page in your
   browser, which then learns which package you looked up. Turning Packages
   off, under Plugins in Preferences, stops the reading. Two weeks after a
-  package came, Mailbox deletes what it noted about it, except the tracking
-  number and the carrier, which it keeps for four months after the last mail
+  package came, Mailbox deletes what the mail said of it, such as the shop,
+  the item and the place. It keeps the tracking number, the carrier, the
+  dates and which mails were about it until four months after the last mail
   about the package.
+- **Connect USPS**, on the Packages page and under Packages in Preferences →
+  Plugins, opens USPS's own settings page in your browser, where you can have
+  USPS mail you when a package is delivered. You sign in there with your own
+  USPS account, by USPS's own terms and privacy policy. Mailbox does not see
+  your password, your account or what you choose, and tells by your mail
+  whether it works. It notes on your computer when you finished the steps and
+  whether you put the offer away.
 - **Look Up Missing Tracking Numbers**, under Packages in Preferences →
   Plugins, is off until you turn it on. When a shop's mail has a tracking
   link and no tracking number, Mailbox then opens that link from your

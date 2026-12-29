@@ -5082,7 +5082,8 @@ impl MainWindow {
     /// first-run page over the sample accounts, and
     /// `MAILRS_DEMO_PREFERENCES` opens Preferences on a page by name,
     /// `MAILRS_DEMO_PACKAGES` shows the Packages page, with the details of
-    /// the parcel at that position when it is a number,
+    /// the parcel at that position when it is a number and the steps that
+    /// connect a carrier when it is `connect`,
     /// and `MAILRS_DEMO_ACTION` activates a window action such as
     /// `shortcuts`, or one with a target such as `account-rules(int64
     /// 1)`. With a thread to open, the action waits for it, so
@@ -5116,12 +5117,12 @@ impl MainWindow {
                     tasks.demo_script(&mode);
                 });
             }
-            if let Ok(position) = std::env::var("MAILRS_DEMO_PACKAGES") {
+            if let Ok(place) = std::env::var("MAILRS_DEMO_PACKAGES") {
                 let win = Rc::clone(&this);
                 // The mail behind the parcels is read just after the start.
                 glib::timeout_add_local_once(std::time::Duration::from_millis(1500), move || {
                     win.show_parcel(None);
-                    win.packages.demo_open(position.parse().ok());
+                    win.packages.demo_open(&place);
                 });
             }
             if let Ok(query) = std::env::var("MAILRS_DEMO_SEARCH") {

@@ -11,8 +11,10 @@ use std::rc::{Rc, Weak};
 use adw::prelude::*;
 use chrono::{Local, NaiveDate};
 use gtk::glib;
+use mailrs_client::parcels::notices::{self, Offer};
 use mailrs_client::parcels::{self, Card};
 use mailrs_client::plugins::packages::ICON;
+use mailrs_domain::parcel::{Carrier, Group};
 use mailrs_domain::translate::{fill, fill_plural, gettext, with_reason};
 use mailrs_domain::{AccountId, EpochMillis};
 use mailrs_store::parcels as store;
@@ -23,6 +25,7 @@ use crate::ui::undo_lane::Lane;
 
 #[cfg(test)]
 pub(crate) mod checks;
+pub mod connect;
 mod rows;
 
 /// Finds the logo of the company at a domain, if it is there already.
@@ -58,9 +61,13 @@ type UndoRun = Box<dyn FnOnce(&Rc<Packages>)>;
 
 struct State {
     cards: Vec<Card>,
-    /// The widgets of each parcel on the page, and of each heading.
+    /// What stands over the parcels nobody reported.
+    offer: Option<Offer>,
+    /// The widgets of each parcel on the page, of each heading and of the
+    /// offer.
     rows: HashMap<i64, rows::Row>,
     headings: Vec<rows::Heading>,
+    bar: Option<connect::Bar>,
     /// The parcel whose details show.
     open: Option<i64>,
     today: NaiveDate,
@@ -82,6 +89,14 @@ pub struct Packages {
     lane: Lane,
     width: Cell<Width>,
     state: RefCell<State>,
+}
+
+impl State {
+    /// Every square on the page that has a carrier's logo, or could.
+    fn tiles(&self) -> impl Iterator<Item = &rows::Tile> {
+        let rows = self.rows.values().map(|row| &row.tile);
+        rows.chain(self.bar.iter().map(|bar| &bar.tile))
+    }
 }
 
 fn now() -> EpochMillis {
@@ -209,8 +224,10 @@ impl Packages {
             width: Cell::new(Width::Wide),
             state: RefCell::new(State {
                 cards: Vec::new(),
+                offer: None,
                 rows: HashMap::new(),
                 headings: Vec::new(),
+                bar: None,
                 open: None,
                 today: Local::now().date_naive(),
                 undo: None,
@@ -274,6 +291,7 @@ impl Packages {
         let state = self.state.borrow();
         state.headings.iter().for_each(|heading| heading.fit(width));
         state.rows.values().for_each(|row| row.fit(width));
+        state.bar.iter().for_each(|bar| bar.fit(width));
     }
 
     // Reading
@@ -288,16 +306,16 @@ impl Packages {
     /// they are, since the app may have let go of its own copy of one.
     pub fn look_for_logos(&self) {
         let state = self.state.borrow();
-        let without = state.rows.values().filter(|row| !row.tile.has_logo());
-        without.for_each(|row| row.tile.draw(self));
+        let without = state.tiles().filter(|tile| !tile.has_logo());
+        without.for_each(|tile| tile.draw(self));
     }
 
     /// Draws the logo of every carrier whose domain `which` accepts again.
     pub fn draw_logos(&self, which: impl Fn(&str) -> bool) {
         let state = self.state.borrow();
-        for row in state.rows.values() {
-            if row.tile.domain().is_some_and(&which) {
-                row.tile.draw(self);
+        for tile in state.tiles() {
+            if tile.domain().is_some_and(&which) {
+                tile.draw(self);
             }
         }
     }
@@ -318,14 +336,18 @@ impl Packages {
         };
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let loaded = app.core.read(parcels::load).await;
+            let loaded = app
+                .core
+                .read(|c| Ok((parcels::load(c)?, notices::load(c)?)))
+                .await;
             let Some(this) = weak.upgrade() else { return };
             match loaded {
-                Ok(rows) => {
+                Ok((rows, known)) => {
                     // An older read that ends later has old news.
                     if this.state.borrow().generation == generation {
-                        let today = Local::now().date_naive();
-                        this.show(parcels::cards(&rows, today, mailrs_sync::parcel_day), today);
+                        let (today, day_of) = (Local::now().date_naive(), mailrs_sync::parcel_day);
+                        let offer = notices::offer(&rows, &known, today, day_of);
+                        this.show(parcels::cards(&rows, today, day_of), offer, today);
                     }
                     then(&this);
                 }
@@ -354,20 +376,22 @@ impl Packages {
 
     /// Draws `cards`. Rows nobody changed keep their widgets' place, their
     /// focus and their open details.
-    fn show(self: &Rc<Self>, cards: Vec<Card>, today: NaiveDate) {
+    fn show(self: &Rc<Self>, cards: Vec<Card>, offer: Option<Offer>, today: NaiveDate) {
         let focused = self.focused();
         let before = {
             let mut state = self.state.borrow_mut();
             state.today = today;
-            if state.loaded && state.cards == cards {
+            if state.loaded && state.cards == cards && state.offer == offer {
                 return;
             }
             state.loaded = true;
+            state.offer = offer;
             if !cards.iter().any(|card| Some(card.id) == state.open) {
                 state.open = None;
             }
             state.rows.clear();
             state.headings.clear();
+            state.bar = None;
             std::mem::replace(&mut state.cards, cards)
         };
         self.draw();
@@ -389,9 +413,9 @@ impl Packages {
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
         }
-        let (cards, open) = {
+        let (cards, offer, open) = {
             let state = self.state.borrow();
-            (state.cards.clone(), state.open)
+            (state.cards.clone(), state.offer.clone(), state.open)
         };
         self.summary.set_label(&match cards.is_empty() {
             true => String::new(),
@@ -406,6 +430,12 @@ impl Packages {
             heading.fit(self.width.get());
             self.list.append(&heading.root);
             self.state.borrow_mut().headings.push(heading);
+            if let Some(offer) = offer.as_ref().filter(|_| group[0].group == Group::Silent) {
+                let bar = connect::Bar::new(self, offer);
+                bar.fit(self.width.get());
+                self.list.append(&bar.root);
+                self.state.borrow_mut().bar = Some(bar);
+            }
             let holder = gtk::Box::builder()
                 .orientation(gtk::Orientation::Vertical)
                 .accessible_role(gtk::AccessibleRole::List)
@@ -492,14 +522,51 @@ impl Packages {
     }
 
     /// The screenshot hook `MAILRS_DEMO_PACKAGES`: opens the details of the
-    /// parcel at `position`, counted from the top.
-    pub fn demo_open(self: &Rc<Self>, position: Option<usize>) {
+    /// parcel at `place`, counted from the top, or, with "connect", the
+    /// steps of the first carrier that has some.
+    pub fn demo_open(self: &Rc<Self>, place: &str) {
+        let position: Option<usize> = place.parse().ok();
+        let steps = Carrier::with_notices().find(|_| place == "connect");
         self.reload_then(move |this| {
             let id = position.and_then(|at| this.state.borrow().cards.get(at).map(|c| c.id));
             if let Some(id) = id {
                 this.set_open(Some(id));
             }
+            if let Some(carrier) = steps {
+                this.connect(carrier);
+            }
         });
+    }
+
+    /// Shows the steps that make `carrier` tell the person of deliveries.
+    fn connect(self: &Rc<Self>, carrier: Carrier) {
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        connect::present(&self.page, &app, carrier, move |said| {
+            if let Some(this) = weak.upgrade() {
+                let said = said.unwrap_or_else(|why| why);
+                this.lane.say(&said, false, || {});
+                this.reload();
+            }
+        });
+    }
+
+    /// Puts the offer of those steps away for good.
+    fn decline(self: &Rc<Self>, carrier: Carrier) {
+        let again = carrier.clone();
+        let undo: UndoRun =
+            Box::new(move |this| this.quietly(move |c| store::decline_notices(c, &again, false)));
+        let said = fill(
+            &gettext("“{steps}” is still in the settings of Packages"),
+            &[("steps", &notices::title(&carrier))],
+        );
+        self.change(
+            move |c| store::decline_notices(c, &carrier, true),
+            said,
+            Some(undo),
+        );
     }
 
     /// Changes the store, then reads the page again and says so. `undo`

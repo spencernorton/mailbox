@@ -1,8 +1,9 @@
 mod common;
 
 use common::{db, meta, store};
+use mailrs_domain::Address;
 use mailrs_domain::booking::{Day, HttpsUrl, Step};
-use mailrs_domain::parcel::{Carrier, Due, Group, Sighting, Trouble, carrier};
+use mailrs_domain::parcel::{Carrier, Due, Group, Notices, Sighting, Trouble, carrier};
 use mailrs_store::accounts;
 use mailrs_store::parcels::{self, Look};
 use rusqlite::Connection;
@@ -396,6 +397,135 @@ fn the_tracker_remembers_when_it_was_turned_on() {
     parcels::set_since(&conn, None).unwrap();
     parcels::set_since(&conn, Some(400)).unwrap();
     assert_eq!(parcels::since(&conn).unwrap(), Some(400));
+}
+
+/// A mail of USPS itself.
+fn from_usps(step: Step, at: i64) -> Sighting {
+    Sighting {
+        sender: "usps.com".into(),
+        ..carrier(USPS, step, at)
+    }
+}
+
+#[test]
+fn a_carrier_that_reports_a_delivery_is_known_to_do_so() {
+    let (conn, account) = db();
+    let file = |id: &str, seen| parcels::file(&conn, account, id, &[seen]).unwrap();
+    let last = |carrier| parcels::notices(&conn, &carrier).unwrap().last;
+    file("m1", from_usps(Step::OutForDelivery, 10));
+    file("m2", numbered(USPS, Step::Delivered, 20));
+    assert_eq!(last(Carrier::Usps), None, "the shop said it, not USPS");
+    file("m3", from_usps(Step::Delivered, 30));
+    assert_eq!(last(Carrier::Usps), Some(30));
+    assert_eq!(last(Carrier::Ups), None);
+    // An older mail read after it is no newer one.
+    file("m4", from_usps(Step::Delivered, 25));
+    assert_eq!(last(Carrier::Usps), Some(30));
+}
+
+#[test]
+fn a_report_goes_with_its_parcel() {
+    let (conn, account) = db();
+    let last = || parcels::notices(&conn, &Carrier::Usps).unwrap().last;
+    let other = accounts::insert_account(&conn, "dana@example.net", 0).unwrap();
+    parcels::file(&conn, other, "m1", &[from_usps(Step::Delivered, 30)]).unwrap();
+    assert_eq!(last(), Some(30));
+    // The person can take the parcel off the page.
+    let id = parcels::list(&conn).unwrap()[0].id;
+    parcels::set_hidden(&conn, id, true).unwrap();
+    assert_eq!(last(), Some(30));
+    // Nothing is left of the account it came to.
+    accounts::delete_account(&conn, other).unwrap();
+    assert_eq!(last(), None);
+
+    // One the person sent says nothing of what comes to them, also when
+    // the mail about its label is read last.
+    let of_sent = |step, at, outgoing| Sighting {
+        outgoing,
+        tracking: carrier::proven("9400100000000000000013"),
+        ..from_usps(step, at)
+    };
+    let file = |id: &str, seen| parcels::file(&conn, account, id, &[seen]).unwrap();
+    file("m2", of_sent(Step::Delivered, 40, false));
+    assert_eq!(last(), Some(40));
+    file("m3", of_sent(Step::Shipped, 20, true));
+    assert_eq!(last(), None);
+}
+
+#[test]
+fn turning_the_mails_on_brings_a_declined_offer_back() {
+    let (conn, account) = db();
+    let known = || parcels::notices(&conn, &Carrier::Usps).unwrap();
+    assert_eq!(known(), Notices::default());
+    parcels::decline_notices(&conn, &Carrier::Usps, true).unwrap();
+    assert!(known().declined);
+    parcels::asked_for_notices(&conn, &Carrier::Usps, 50).unwrap();
+    let asked = Notices {
+        asked: Some(50),
+        ..Notices::default()
+    };
+    assert_eq!(known(), asked);
+    // The first mail that comes leaves the rest as it was.
+    parcels::file(&conn, account, "m1", &[from_usps(Step::Delivered, 60)]).unwrap();
+    let both = Notices {
+        last: Some(60),
+        ..asked
+    };
+    assert_eq!(known(), both);
+    parcels::decline_notices(&conn, &Carrier::Usps, true).unwrap();
+    parcels::decline_notices(&conn, &Carrier::Usps, false).unwrap();
+    assert_eq!(known(), both);
+}
+
+#[test]
+fn the_address_a_carrier_writes_to_is_that_of_its_newest_mail() {
+    let (conn, account) = db();
+    let other = accounts::insert_account(&conn, "dana@example.net", 0).unwrap();
+    let mail = |account, id: &str, from: &str, to: &[&str], at| {
+        let mut mail = meta(account, id, id, at, &["INBOX"]);
+        mail.from.as_mut().unwrap().email = from.into();
+        mail.to = to
+            .iter()
+            .map(|to| Address {
+                name: None,
+                email: (*to).into(),
+            })
+            .collect();
+        store(&conn, &[mail]);
+    };
+    let file = |account, id: &str, at| {
+        parcels::file(&conn, account, id, &[from_usps(Step::Shipped, at)]).unwrap();
+    };
+    let written_to = || parcels::written_to(&conn, &Carrier::Usps).unwrap();
+    assert_eq!(written_to(), None);
+    let usps = Carrier::Usps.domain().unwrap();
+    let (usps, tracking) = (format!("news@{usps}"), format!("news@tracking.{usps}"));
+    mail(account, "m1", &usps, &["old@example.com"], 10);
+    assert_eq!(written_to(), None, "about no parcel");
+    file(account, "m1", 10);
+    assert_eq!(written_to().as_deref(), Some("old@example.com"));
+    // One that says less counts as written to the account that has it.
+    mail(other, "m2", &tracking, &[], 20);
+    file(other, "m2", 20);
+    for (id, from, at) in [
+        ("m3", "orders@shop.example", 30),
+        ("m4", "news@usps.com.example", 40),
+    ] {
+        mail(account, id, from, &["me@example.com"], at);
+        file(account, id, at);
+    }
+    assert_eq!(written_to().as_deref(), Some("dana@example.net"));
+    // Nor does the one count that a parcel is sent from.
+    mail(account, "m5", &usps, &["shop@example.com"], 50);
+    let label = Sighting {
+        outgoing: true,
+        tracking: carrier::proven("9400100000000000000013"),
+        ..from_usps(Step::Shipped, 50)
+    };
+    parcels::file(&conn, account, "m5", &[label]).unwrap();
+    assert_eq!(written_to().as_deref(), Some("dana@example.net"));
+    accounts::delete_account(&conn, other).unwrap();
+    assert_eq!(written_to().as_deref(), Some("old@example.com"));
 }
 
 #[test]

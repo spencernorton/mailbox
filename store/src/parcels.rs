@@ -6,9 +6,9 @@
 //! stays when they are deleted. The body is the parcel as JSON.
 
 use chrono::NaiveDate;
-use mailrs_domain::booking::{Day, HttpsUrl, Step};
-use mailrs_domain::parcel::{self, Group, Parcel, Sighting, Tracking};
-use mailrs_domain::{AccountId, EpochMillis};
+use mailrs_domain::booking::{Day, HttpsUrl, Step, registrable};
+use mailrs_domain::parcel::{self, Carrier, Group, Notices, Parcel, Sighting, Tracking};
+use mailrs_domain::{AccountId, Address, EpochMillis};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::Result;
@@ -24,6 +24,16 @@ const READ_KEPT: i64 = 60 * 24 * 60 * 60 * 1000;
 /// tracker's own state.
 pub const PLUGIN: &str = "packages";
 const SINCE: &str = "since";
+/// What the person did about the mails a carrier sends of deliveries, by
+/// the carrier's name.
+const NOTICES: &str = "notices:";
+
+/// Every parcel, also those that left the page.
+const ALL: &str = "SELECT id, body, hidden, told FROM parcels";
+
+/// How many of the newest shipping mails are looked at for the address a
+/// carrier writes to.
+const WRITTEN: i64 = 500;
 
 /// A stored parcel.
 #[derive(Debug, Clone, PartialEq)]
@@ -530,14 +540,102 @@ pub fn candidates(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// What is known of the mails `carrier` sends about deliveries. Parcels
+/// that left the page count as long as they are kept.
+pub fn notices(conn: &Connection, carrier: &Carrier) -> Result<Notices> {
+    let all = rows(conn, ALL)?;
+    let reported = all.iter().filter_map(|row| row.parcel.reported_by(carrier));
+    let kept = kept(conn, &notices_key(carrier))?;
+    Ok(Notices {
+        last: reported.max(),
+        ..kept
+            .and_then(|json| Notices::from_json(&json))
+            .unwrap_or_default()
+    })
+}
+
+fn notices_key(carrier: &Carrier) -> String {
+    format!("{NOTICES}{}", carrier.name())
+}
+
+fn save_notices(conn: &Connection, carrier: &Carrier, known: &Notices) -> Result<()> {
+    if let Some(json) = known.to_json() {
+        conn.prepare_cached(
+            "INSERT INTO plugin_kv (plugin_id, key, value_json, updated_at) \
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO UPDATE SET \
+             value_json = excluded.value_json, updated_at = excluded.updated_at",
+        )?
+        .execute(params![
+            PLUGIN,
+            notices_key(carrier),
+            json,
+            known.asked.unwrap_or_default()
+        ])?;
+    }
+    Ok(())
+}
+
+/// Writes down that the person has just turned on the mails `carrier`
+/// sends about deliveries.
+pub fn asked_for_notices(conn: &Connection, carrier: &Carrier, now: EpochMillis) -> Result<()> {
+    let known = Notices {
+        asked: Some(now),
+        declined: false,
+        ..notices(conn, carrier)?
+    };
+    save_notices(conn, carrier, &known)
+}
+
+/// Puts the offer to turn them on away, or brings it back.
+pub fn decline_notices(conn: &Connection, carrier: &Carrier, declined: bool) -> Result<()> {
+    let known = Notices {
+        declined,
+        ..notices(conn, carrier)?
+    };
+    save_notices(conn, carrier, &known)
+}
+
+/// The address `carrier` writes to about parcels for the person, by the
+/// newest such mail. It is the one the mail is for, which is not that of the
+/// account when an alias or another mailbox passes it on.
+pub fn written_to(conn: &Connection, carrier: &Carrier) -> Result<Option<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT COALESCE(m.from_addr, ''), m.to_addrs, a.email, p.body FROM parcel_messages x \
+         JOIN parcels p ON p.id = x.parcel_id \
+         JOIN messages m ON m.account_id = x.account_id AND m.id = x.message_id \
+         JOIN accounts a ON a.id = x.account_id \
+         ORDER BY x.date DESC LIMIT ?1",
+    )?;
+    let mut rows = stmt.query(params![WRITTEN])?;
+    while let Some(row) = rows.next()? {
+        let (from, to): (String, String) = (row.get(0)?, row.get(1)?);
+        let (account, body): (String, String) = (row.get(2)?, row.get(3)?);
+        let sender = registrable(&from).and_then(|domain| Carrier::of_domain(&domain));
+        let sent = Parcel::from_json(&body).is_none_or(|parcel| parcel.outgoing);
+        if sender.as_ref() != Some(carrier) || sent {
+            continue;
+        }
+        let to: Vec<Address> = serde_json::from_str(&to).unwrap_or_default();
+        return Ok(Some(match <[Address; 1]>::try_from(to) {
+            Ok([to]) if to.email.contains('@') => to.email,
+            _ => account,
+        }));
+    }
+    Ok(None)
+}
+
+/// A value the tracker keeps beside the parcels.
+fn kept(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .prepare_cached("SELECT value_json FROM plugin_kv WHERE plugin_id = ?1 AND key = ?2")?
+        .query_row(params![PLUGIN, key], |row| row.get(0))
+        .optional()?)
+}
+
 /// When the tracker was turned on, and nothing while it is off. What
 /// happened before that is on the page and in no notification.
 pub fn since(conn: &Connection) -> Result<Option<EpochMillis>> {
-    let value: Option<String> = conn
-        .prepare_cached("SELECT value_json FROM plugin_kv WHERE plugin_id = ?1 AND key = ?2")?
-        .query_row(params![PLUGIN, SINCE], |row| row.get(0))
-        .optional()?;
-    Ok(value.and_then(|text| text.parse().ok()))
+    Ok(kept(conn, SINCE)?.and_then(|text| text.parse().ok()))
 }
 
 /// Marks the tracker as on from `since`, unless it was already, or as off.
@@ -576,7 +674,7 @@ pub fn prune(
           AND m.id = parcel_reads.message_id AND m.date >= ?1)",
         params![now - READ_KEPT],
     )?;
-    for mut row in rows(conn, "SELECT id, body, hidden, told FROM parcels")? {
+    for mut row in rows(conn, ALL)? {
         // An older build read the mail of senders this one leaves out.
         if row.parcel.seller.as_deref().is_some_and(parcel::left_out) {
             conn.execute("DELETE FROM parcels WHERE id = ?1", params![row.id])?;

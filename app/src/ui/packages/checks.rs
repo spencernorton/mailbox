@@ -6,8 +6,9 @@ use std::rc::Weak;
 use std::time::Duration;
 
 use mailrs_client::parcels::Mail;
+use mailrs_client::parcels::notices::Standing;
 use mailrs_domain::booking::{Day, Step};
-use mailrs_domain::parcel::{Carrier, Due, Parcel, Sighting, Tracking, Trouble};
+use mailrs_domain::parcel::{Coming, Due, Notices, Parcel, Sighting, Tracking, Trouble};
 use mailrs_store::parcels::Row;
 
 use super::*;
@@ -80,22 +81,25 @@ fn parcels() -> Vec<(Row, Option<Mail>)> {
     ]
 }
 
+/// Puts `parcels` on the page of a person who has not turned on the mails
+/// of any carrier.
+fn put(page: &Rc<Packages>, parcels: &[(Row, Option<Mail>)]) {
+    let (today, day_of) = (Local::now().date_naive(), mailrs_sync::parcel_day);
+    let known: Vec<_> = Carrier::with_notices()
+        .map(|carrier| (carrier, Notices::default()))
+        .collect();
+    let offer = notices::offer(parcels, &known, today, day_of);
+    page.show(parcels::cards(parcels, today, day_of), offer, today);
+}
+
 fn show(page: &Rc<Packages>, parcels: &[(Row, Option<Mail>)]) {
-    let today = Local::now().date_naive();
-    page.show(
-        parcels::cards(parcels, today, mailrs_sync::parcel_day),
-        today,
-    );
+    put(page, parcels);
     spin(Duration::from_millis(100));
 }
 
 /// Puts the parcels of these checks, which all come with UPS, on a page.
 pub(crate) fn fill(page: &Rc<Packages>) {
-    let today = Local::now().date_naive();
-    page.show(
-        parcels::cards(&parcels(), today, mailrs_sync::parcel_day),
-        today,
-    );
+    put(page, &parcels());
 }
 
 /// Which of them have the carrier's logo.
@@ -363,6 +367,114 @@ fn a_group_nobody_reported_can_be_settled_at_once() {
     window.destroy();
 }
 
+/// Over a parcel that USPS brought without a word stands what the person
+/// can do about it, and over nobody else's.
+fn a_carrier_that_could_tell_offers_to() {
+    for width in [1000, 620, 400] {
+        let (window, page, _) = page(width);
+        assert!(said(&page, "pk-offer-title").is_empty(), "UPS has no steps");
+        let mut usps = parcels();
+        usps[3].0.parcel.carrier = Some(Carrier::Usps);
+        show(&page, &usps);
+        assert_eq!(
+            said(&page, "pk-offer-title"),
+            ["USPS can tell you when a package is delivered"]
+        );
+        // Right over the parcel it is about, under its heading.
+        let state = page.state.borrow();
+        let bar = &state.bar.as_ref().expect("the offer").root;
+        let list = state.rows[&4].root.parent();
+        assert_eq!(bar.next_sibling(), list, "at {width}");
+        let connect: Vec<_> = descendants(bar.upcast_ref())
+            .into_iter()
+            .filter(|w| w.has_css_class("pk-act") && w.is_mapped())
+            .collect();
+        assert_eq!(connect.len(), 1, "one button at {width}");
+        assert_eq!(state.tiles().count(), 6, "its logo comes like the others");
+        drop(state);
+        let (least, ..) = page.page.measure(gtk::Orientation::Horizontal, -1);
+        assert!(least <= 360, "needs {least} pixels");
+
+        show(&page, &parcels());
+        assert!(said(&page, "pk-offer-title").is_empty(), "nothing to offer");
+        assert!(page.state.borrow().bar.is_none());
+        window.destroy();
+    }
+}
+
+thread_local! {
+    /// Whether the browser of these checks opens.
+    static OPENS: Cell<bool> = const { Cell::new(true) };
+}
+
+/// The steps name the address the carrier writes to, and end in Done, but
+/// not before its page was open, and not once its mails come.
+fn the_steps_say_how_things_stand() {
+    let today = Local::now().date_naive();
+    let shown = |coming, address: Option<&str>| {
+        let standing = Standing {
+            coming,
+            address: address.map(str::to_string),
+        };
+        // No check starts a browser.
+        let opener: connect::Opener = |page, _, then| {
+            assert!(page.starts_with("https://"), "{page}");
+            then(OPENS.get());
+        };
+        let steps = connect::dialog(&Carrier::Usps, &standing, today, opener).expect("the steps");
+        let window = adw::Window::builder()
+            .default_width(700)
+            .default_height(700)
+            .content(&gtk::Box::new(gtk::Orientation::Vertical, 0))
+            .build();
+        window.present();
+        steps.dialog.present(Some(&window));
+        spin(Duration::from_millis(400));
+        let labels: Vec<String> = descendants(steps.dialog.upcast_ref())
+            .into_iter()
+            .filter(|w| w.is_mapped())
+            .filter_map(|w| Some(w.downcast::<gtk::Label>().ok()?.text().to_string()))
+            .collect();
+        (window, steps, labels.join("\n"))
+    };
+    let (window, steps, words) = shown(Coming::Off, Some("dana@example.com"));
+    assert!(words.contains("USPS already writes to dana@example.com,"));
+    assert!(words.contains("Check that the email address there is one"));
+    assert!(words.contains("tick Email beside Delivery Activity."));
+    let open = steps.dialog.focus().expect("a button with the focus");
+    assert!(open.has_css_class("yes"), "Return opens the page");
+    assert!(steps.done.is_mapped());
+    assert!(!steps.done.is_sensitive(), "nobody saw the page yet");
+    let missed = |steps: &connect::Dialog| {
+        let labels = descendants(steps.dialog.upcast_ref()).into_iter();
+        let mut labels = labels.filter_map(|w| w.downcast::<gtk::Label>().ok());
+        labels.any(|l| l.is_mapped() && l.text().starts_with("Your browser did not open."))
+    };
+    // Without a browser the person gets the address to go to.
+    let open = open.downcast::<gtk::Button>().unwrap();
+    OPENS.set(false);
+    open.emit_clicked();
+    spin(Duration::from_millis(100));
+    assert!(missed(&steps) && steps.done.is_sensitive());
+    assert!(!steps.done.has_css_class("suggested-action"));
+    OPENS.set(true);
+    open.emit_clicked();
+    spin(Duration::from_millis(100));
+    assert!(!missed(&steps) && steps.done.has_focus());
+    assert!(steps.done.has_css_class("suggested-action"));
+    window.destroy();
+
+    let (window, _, words) = shown(Coming::Missing(2), None);
+    assert!(!words.contains("already writes to"), "{words}");
+    assert!(words.contains("No delivery mail came for 2 packages."));
+    window.destroy();
+
+    let (window, steps, words) = shown(Coming::On(now()), None);
+    assert!(words.contains("Connected."), "{words}");
+    assert!(!steps.done.is_visible(), "nothing left to do");
+    window.destroy();
+}
+
 /// A notification that opens a parcel further down brings it into view.
 fn a_row_with_the_keyboard_is_scrolled_to() {
     let (window, page, _) = page(1000);
@@ -418,6 +530,14 @@ pub(crate) fn run() {
         (
             "a group nobody reported can be settled at once",
             a_group_nobody_reported_can_be_settled_at_once,
+        ),
+        (
+            "a carrier that could tell offers to",
+            a_carrier_that_could_tell_offers_to,
+        ),
+        (
+            "the steps say how things stand",
+            the_steps_say_how_things_stand,
         ),
         (
             "a row with the keyboard is scrolled to",

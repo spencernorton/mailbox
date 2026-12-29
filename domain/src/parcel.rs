@@ -17,11 +17,13 @@ use crate::EpochMillis;
 use crate::booking::{Day, HttpsUrl, Step, registrable};
 
 pub mod carrier;
+pub mod notices;
 pub mod page;
 mod read;
 pub mod when;
 
 pub use carrier::{Carrier, Tracking};
+pub use notices::{Coming, Notices};
 pub use read::{Letter, left_out, likely, marked, over_https, read, sender};
 pub use when::Due;
 
@@ -146,6 +148,9 @@ pub struct Parcel {
     /// The person said it came, no mail did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_hand: bool,
+    /// The date of the mail in which the carrier itself said that it came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<EpochMillis>,
     /// The date of the newest mail about it.
     pub said_at: EpochMillis,
 }
@@ -214,6 +219,7 @@ impl Parcel {
             place: None,
             outgoing: false,
             by_hand: false,
+            reported: None,
             said_at: EpochMillis::MIN,
         };
         parcel.take(seen);
@@ -282,6 +288,10 @@ impl Parcel {
             if step == Step::Delivered || counts {
                 self.step = step;
             }
+            let carrier = Carrier::of_domain(&seen.sender);
+            if step == Step::Delivered && carrier.is_some() && carrier == self.carrier {
+                self.reported = self.reported.max(Some(seen.at));
+            }
         }
         // Only the shop calls an order off.
         let trouble = seen
@@ -339,6 +349,7 @@ impl Parcel {
             self.note(*step, *at);
         }
         self.by_hand |= other.by_hand;
+        self.reported = self.reported.max(other.reported);
     }
 
     /// Records that a mail of `at` reported `step`.
@@ -465,17 +476,15 @@ impl Parcel {
             return Some(Group::Delivered);
         }
         let today = Day::of(today);
-        let said = day_of(self.said_at);
-        // A new mail about a late parcel keeps it, though its day is past.
-        let (last, patience) = match (self.step, self.due) {
+        let patience = match (self.step, self.due) {
             // A van is back by the evening, and not every carrier writes
             // when it has delivered.
-            (Step::OutForDelivery, due) => (due.map_or(said, |d| d.last.max(said)), 0),
-            (Step::ReadyForPickup, _) => (said, SILENCE_PICKUP),
-            (_, Some(due)) => (due.last.max(said), SILENCE),
-            (_, None) => (said, SILENCE_UNDATED),
+            (Step::OutForDelivery, _) => 0,
+            (Step::ReadyForPickup, _) => SILENCE_PICKUP,
+            (_, Some(_)) => SILENCE,
+            (_, None) => SILENCE_UNDATED,
         };
-        let silent = today.0 - last.0;
+        let silent = today.0 - self.last_day(day_of).0;
         if silent > patience + SHOWN_SILENT {
             return None;
         }
@@ -490,6 +499,18 @@ impl Parcel {
             true => Group::Today,
             false => Group::Coming,
         })
+    }
+
+    /// The last day anything was to be heard of it: the one it was due, or
+    /// that of its last mail. A new mail about a late parcel keeps it,
+    /// though its day is past.
+    fn last_day(&self, day_of: impl Fn(EpochMillis) -> Day) -> Day {
+        let said = day_of(self.said_at);
+        match (self.step, self.due) {
+            // It waits where it is, whatever day the van was to come.
+            (Step::ReadyForPickup, _) | (_, None) => said,
+            (_, Some(due)) => due.last.max(said),
+        }
     }
 
     /// The one day it is due.
