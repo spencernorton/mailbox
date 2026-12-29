@@ -14,6 +14,7 @@ use crate::format::{day_month, short_date};
 
 pub mod lookup;
 pub mod news;
+pub mod notices;
 
 /// How a parcel's news feels, which colours its words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

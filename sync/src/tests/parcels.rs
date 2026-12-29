@@ -2,7 +2,7 @@
 //! and a real store, with invented shops and numbers.
 
 use mailrs_domain::booking::Step;
-use mailrs_domain::parcel::Parcel;
+use mailrs_domain::parcel::{Carrier, Parcel};
 use mailrs_domain::{Address, ChangeEvent};
 use mailrs_gmail::GmailError;
 use mailrs_store::parcels::{self, Row};
@@ -149,6 +149,58 @@ async fn a_parcel_is_followed_from_the_shop_to_the_door() {
     let rows = parcels(&h).await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].parcel.step, Step::Delivered);
+}
+
+/// USPS mails everybody with an account the day a parcel is due, and that it
+/// came only to people who asked for it.
+#[tokio::test]
+async fn the_delivery_mail_of_usps_shows_that_its_mails_are_on() {
+    let h = tracking().await;
+    let number = "9400100000000000000006";
+    let from = "auto-reply@usps.com";
+    let usps = |subject: &str, text: &str| {
+        let text = format!("Hello Dana Reyes,\r\n\r\n{text}\r\n\r\nTracking Number: {number}");
+        signed(from, subject, &text)
+    };
+    let last = async || {
+        let known = h.db.read(|c| parcels::notices(c, &Carrier::Usps)).await;
+        known.unwrap().last
+    };
+    let subject = format!("USPS® Expected Delivery on Friday, October 16, 2026 by 9:00pm {number}");
+    let text =
+        "Your item is out for delivery on October 16, 2026 at 6:10 am in SPRINGFIELD, IL 62701.";
+    deliver(
+        &h,
+        "van",
+        1,
+        from,
+        &subject,
+        usps(&subject, text),
+        &["INBOX"],
+    );
+    h.bootstrap_all().await;
+    h.sync.parcels_step().await.unwrap();
+    assert_eq!(parcels(&h).await[0].parcel.step, Step::OutForDelivery);
+    assert_eq!(last().await, None);
+
+    let subject = format!("USPS® Item Delivered, Left with Individual {number}");
+    let text = "Your item was delivered to an individual at the address at 1:07 pm on October 16, 2026 \
+                in SPRINGFIELD, IL 62701.";
+    let at = now_millis();
+    let mut door = meta("door", "t-door", at, &["INBOX"]);
+    door.from = Some(Address {
+        name: None,
+        email: from.into(),
+    });
+    door.subject = subject.clone();
+    h.fake.deliver(door);
+    h.fake.with(|s| {
+        s.raws.insert("door".into(), usps(&subject, text));
+    });
+    h.sync.incremental().await.unwrap();
+    h.sync.parcels_step().await.unwrap();
+    assert_eq!(parcels(&h).await[0].parcel.step, Step::Delivered);
+    assert_eq!(last().await, Some(at));
 }
 
 #[tokio::test]

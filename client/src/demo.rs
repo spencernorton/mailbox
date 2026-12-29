@@ -894,6 +894,21 @@ fn samples() -> Vec<Sample> {
             ..PLAIN
         },
         Sample {
+            account: 0,
+            thread: "t-quilt",
+            id: "quilt-1",
+            from: ("Fold & Thread", "orders@foldandthread.example"),
+            to: &[ME],
+            subject: "Your order is out for delivery",
+            minutes_ago: 2 * DAY + 5 * HOUR,
+            labels: &["CATEGORY_UPDATES"],
+            text: "Your order is out for delivery.\n\nOrder number: FT-9042\nTracking number: 9400100000000000000013",
+            html: Some(
+                r#"<html><body><p>Your order is out for delivery.</p><p>Order number: FT-9042<br>Tracking number: 9400100000000000000013</p><script type="application/ld+json">{"@context":"http://schema.org","@type":"Order","orderNumber":"FT-9042","seller":{"@type":"Organization","name":"Fold & Thread"},"acceptedOffer":{"@type":"Offer","itemOffered":{"@type":"Product","name":"Linen quilt cover"}},"orderDelivery":{"@type":"ParcelDelivery","trackingNumber":"9400100000000000000013","provider":{"@type":"Organization","name":"USPS"}}}</script></body></html>"#,
+            ),
+            ..PLAIN
+        },
+        Sample {
             account: 1,
             thread: "t-invite",
             id: "invite-1",

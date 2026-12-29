@@ -2733,6 +2733,8 @@ button.cts-danger:hover { background: alpha(#a51d2d, 0.06); }
 .cts-status-body { font-size: 0.95em; color: alpha(currentColor, 0.75); margin-bottom: 18px; }
 .app-dark .cts-status-body { color: alpha(currentColor, 0.64); }
 .cts-toast { margin: 8px 16px 16px; padding: 6px 6px 6px 16px; border-radius: 999px; background: #2a2623; color: #fff; font-size: 0.92em; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22); }
+/* Without Undo the words need the room that is otherwise the button's. */
+.cts-toast > label:last-child { margin: 3px 10px 3px 0; }
 .cts-toast button { color: #fff; font-weight: 700; min-height: 32px; padding: 0 10px; border-radius: 999px; }
 .cts-toast button:hover { background: alpha(white, 0.12); }
 button.cts-quiet { margin: 4px 12px 10px; min-height: 28px; padding: 0 8px; font-size: 0.85em; font-weight: 400; color: alpha(currentColor, 0.75); }
@@ -3019,6 +3021,29 @@ button.pk-line:focus-visible { outline: 2px solid var(--accent-color); outline-o
 .pk-number { font-size: 0.89em; font-weight: 600; font-feature-settings: "tnum"; }
 button.pk-copy { min-width: 28px; min-height: 28px; }
 button.pk-act { min-height: 30px; padding: 0 12px; font-size: 0.89em; }
+
+/* Over the parcels nobody reported: what their carrier could do about it.
+   Its border and padding put the logo over the logos under it. */
+.pk-offer {
+  margin: 2px 0 6px; padding: 9px 7px; border-spacing: 14px; border-radius: 12px;
+  background-color: color-mix(in srgb, var(--accent-bg-color) 5%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-bg-color) 25%, transparent);
+}
+.app-dark .pk-offer { background-color: color-mix(in srgb, var(--accent-bg-color) 12%, transparent); }
+.pk-offer-title { font-size: 0.95em; font-weight: 700; }
+.pk-offer-body { font-size: 0.89em; color: alpha(currentColor, 0.75); }
+.app-dark .pk-offer-body { color: alpha(currentColor, 0.7); }
+.pk-offer button.below { margin-top: 8px; }
+
+/* The steps that turn a carrier's mails on */
+dialog.pk-connect { --dialog-bg-color: var(--window-bg-color); }
+.pk-step-line { padding: 12px 14px; border-spacing: 12px; }
+.pk-step {
+  min-width: 22px; min-height: 22px; border-radius: 99px;
+  font-size: 0.85em; font-weight: 800; font-feature-settings: "tnum";
+  color: var(--accent-color); background: alpha(var(--accent-bg-color), 0.16);
+}
+.app-dark .pk-step { background: alpha(var(--accent-bg-color), 0.3); }
 
 /* A shortcut's current key on the Keyboard page of Preferences. */
 .keycap {

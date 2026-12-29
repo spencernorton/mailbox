@@ -10,7 +10,7 @@ use mailrs_domain::translate::{fill, fill_plural, gettext};
 
 use crate::app::App;
 use mailrs_client::plugins::{
-    PluginKind, PluginMeta, PluginSettingKind, PluginSettingSpec, external,
+    PluginKind, PluginMeta, PluginSettingKind, PluginSettingSpec, external, packages,
 };
 use mailrs_client::settings::{Change, PluginConfig};
 
@@ -208,6 +208,11 @@ fn plugin_row(
     } else {
         for spec in schema {
             row.add_row(&setting_row(app, &meta.id, meta.folder(), config, spec));
+        }
+    }
+    if meta.kind == PluginKind::BuiltIn && meta.id == packages::ID {
+        for carrier in crate::ui::packages::connect::rows(app) {
+            row.add_row(&carrier);
         }
     }
     row
