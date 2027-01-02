@@ -696,9 +696,15 @@ impl ThreadList {
     /// cover the subtitle.
     pub(crate) fn show_subtitle(&self) {
         let layout = super::narrow_header::header_layout(self.narrow.get());
+        // Norvi's header hides both titles for the search box. Room kept
+        // for a subtitle there set the list 7 px below the message beside it.
+        let titled = self
+            .title
+            .parent()
+            .is_some_and(|titles| titles.get_visible());
         let query = self.search_entry.text();
         let searching = self.search_bar.is_search_mode().then_some(query.as_str());
-        let shows = subtitle_shows(layout.subtitle, &self.subtitle.label(), searching);
+        let shows = subtitle_shows(titled && layout.subtitle, &self.subtitle.label(), searching);
         self.subtitle.set_visible(shows);
         self.categories_slot
             .set_height_request(if shows { 7 } else { 0 });
@@ -1867,6 +1873,11 @@ pub(crate) mod checks {
             assert!(!list.search_open());
             assert!(list.search_entry.text().is_empty());
             assert!(list.search_entry.is_visible());
+            list.set_title("All Inboxes", "32 unread");
+            assert!(
+                list.categories_slot.height_request() <= 0,
+                "the header keeps no room for a subtitle it does not show"
+            );
         }
         let calls = Rc::new(Cell::new(0));
         let clicked = Rc::clone(&calls);

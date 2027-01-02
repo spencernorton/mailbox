@@ -102,6 +102,7 @@ mod row_buttons;
 mod rule_from;
 mod save_contacts;
 mod scheduled;
+mod scroll_edge;
 mod searching;
 mod senders;
 pub(crate) mod shortcuts;
@@ -762,7 +763,8 @@ impl MainWindow {
                     width
                 },
             );
-            list.page.set_child(Some(&list_body));
+            list.page
+                .set_child(Some(&scroll_edge::across(&list_body, &[&content])));
             nav.bind_property("collapsed", &list_divider, "visible")
                 .invert_boolean()
                 .sync_create()
@@ -1053,7 +1055,17 @@ impl MainWindow {
                     width
                 },
             );
-            split.set_sidebar(Some(&sidebar_body));
+            // The sidebar takes the other spaces' pages as each is first
+            // shown.
+            split.set_sidebar(Some(&scroll_edge::across(
+                &sidebar_body,
+                &[
+                    sidebar.page.upcast_ref(),
+                    calendar.sidebar.upcast_ref(),
+                    &tasks.sidebar,
+                    &contacts.sidebar,
+                ],
+            )));
             split
                 .bind_property("collapsed", &sidebar_divider, "visible")
                 .invert_boolean()

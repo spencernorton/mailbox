@@ -574,13 +574,27 @@ flowboxchild:focus-visible > .recipient-chip {
 /* `adw::ToolbarView` wraps its top bars in its own box, so a `>` child
    selector on `.sidebar-card` never reaches the header bar underneath. */
 .sidebar-card headerbar { background: none; box-shadow: none; }
-/* The sidebar's own row, a header bar's height and side room. */
-.sidebar-bar { min-height: 47px; padding: 0 6px; }
+/* The sidebar's own row, with the side room of a header bar and the
+   height of one in a toolbar view, so the three bars end on one line. */
+.sidebar-bar { min-height: 46px; padding: 0 6px; }
 .sidebar-bar > menubutton > button { min-width: 24px; padding-left: 4px; padding-right: 4px; }
 /* The mail list is the sidebar pane of window.rs's own inner split, which
    would otherwise take the sidebar shade meant for `Sidebar::page` alone;
    the mockup draws the list column on the window colour. */
 .mail-columns > .sidebar-pane { background: var(--window-bg-color); }
+/* The line under a scrolled column's top bar, drawn across the column and
+   its resize handle (`window/scroll_edge.rs`) so it meets the divider. It
+   looks as libadwaita draws it, and takes the place of libadwaita's own,
+   which ends at the handle. */
+scrolledwindow.edge-across > undershoot.top { background: none; box-shadow: none; }
+.scroll-edge {
+  min-height: 4px;
+  background: linear-gradient(to bottom, color-mix(in srgb, var(--shade-color) 75%, transparent), transparent 4px);
+  box-shadow: inset 0 1px color-mix(in srgb, var(--shade-color) 75%, transparent);
+}
+@media (prefers-contrast: more) {
+  .scroll-edge { box-shadow: inset 0 1px color-mix(in srgb, currentColor var(--border-opacity), transparent); }
+}
 
 /* The headings between the sections: 11.5 px, weight 700, at the small
    secondary text strength (see "Small secondary text" below).
