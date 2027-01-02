@@ -86,23 +86,33 @@ window.norvi-glass toolbarview.conversation-toolbar > .top-bar {
   .app-dark .thread-list { --thread-indicator-color: currentColor; }
 }
 
-/* Both splits use the same one-pixel inset line. Their eight-pixel
-   keyboard and drag targets stay transparent until hovered or focused. */
-window.norvi-glass .inset-sidebar > .sidebar-pane:dir(ltr),
-window.norvi-glass .mail-columns > .sidebar-pane:dir(ltr) {
+/* Both splits use the same one-pixel line. Their eight-pixel keyboard and
+   drag targets stay transparent until hovered or focused. */
+window.norvi-glass .inset-sidebar > .sidebar-pane:dir(ltr) {
   box-shadow: inset -1px 0 var(--sidebar-border-color);
 }
-window.norvi-glass .inset-sidebar > .sidebar-pane:dir(rtl),
-window.norvi-glass .mail-columns > .sidebar-pane:dir(rtl) {
+window.norvi-glass .inset-sidebar > .sidebar-pane:dir(rtl) {
   box-shadow: inset 1px 0 var(--sidebar-border-color);
 }
+/* The bars over the list and the message are one strip of glass, so the
+   line between the two columns starts under them, 46 px down: the height
+   `.sidebar-bar` in style.css shares with both. */
+window.norvi-glass .mail-columns > .sidebar-pane {
+  box-shadow: none;
+  background-image: linear-gradient(var(--sidebar-border-color), var(--sidebar-border-color));
+  background-size: 1px 100%;
+  background-repeat: no-repeat;
+}
+window.norvi-glass .mail-columns > .sidebar-pane:dir(ltr) { background-position: 100% 46px; }
+window.norvi-glass .mail-columns > .sidebar-pane:dir(rtl) { background-position: 0 46px; }
 @media (prefers-contrast: more) {
-  window.norvi-glass .inset-sidebar > .sidebar-pane:dir(ltr),
-  window.norvi-glass .mail-columns > .sidebar-pane:dir(ltr) {
+  window.norvi-glass .inset-sidebar > .sidebar-pane:dir(ltr) {
     box-shadow: inset -1px 0 color-mix(in srgb, currentColor var(--border-opacity), transparent);
   }
-  window.norvi-glass .inset-sidebar > .sidebar-pane:dir(rtl),
-  window.norvi-glass .mail-columns > .sidebar-pane:dir(rtl) {
+  window.norvi-glass .inset-sidebar > .sidebar-pane:dir(rtl) {
     box-shadow: inset 1px 0 color-mix(in srgb, currentColor var(--border-opacity), transparent);
+  }
+  window.norvi-glass .mail-columns > .sidebar-pane {
+    background-image: linear-gradient(color-mix(in srgb, currentColor var(--border-opacity), transparent), color-mix(in srgb, currentColor var(--border-opacity), transparent));
   }
 }
