@@ -4376,7 +4376,7 @@ msgstr "保存为模板…"
 #: app/src/ui/composer/mod.rs:512 app/src/ui/rules/run.rs:76
 #: app/src/ui/tasks/mod.rs:188 app/src/ui/tasks/mod.rs:192
 #: app/src/ui/thread_list.rs:527 app/src/ui/thread_list.rs:533
-#: app/src/ui/thread_list.rs:1888
+#: app/src/ui/thread_list.rs:1893
 msgid "More"
 msgstr "更多"
 
@@ -10066,7 +10066,7 @@ msgstr "搜索（/）"
 msgid "Search mail"
 msgstr "搜索邮件"
 
-#: app/src/ui/thread_list.rs:1208 app/src/ui/window/searching.rs:145
+#: app/src/ui/thread_list.rs:1213 app/src/ui/window/searching.rs:145
 msgid "Inbox Zero"
 msgstr "收件箱已清空"
 
@@ -10950,11 +10950,11 @@ msgstr "写入被中断"
 msgid "Review"
 msgstr "查看"
 
-#: app/src/ui/window/followup.rs:39 app/src/ui/window/followup.rs:43
+#: app/src/ui/window/followup.rs:40 app/src/ui/window/followup.rs:44
 msgid "Hide Until Next Launch"
 msgstr "隐藏至下次启动"
 
-#: app/src/ui/window/followup.rs:108
+#: app/src/ui/window/followup.rs:107
 msgid "{count} sent message has had no reply"
 msgid_plural "{count} sent messages have had no reply"
 msgstr[0] "{count} 封发送的邮件尚未收到回复"

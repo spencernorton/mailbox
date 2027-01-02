@@ -4426,7 +4426,7 @@ msgstr "템플릿으로 저장…"
 #: app/src/ui/composer/mod.rs:512 app/src/ui/rules/run.rs:76
 #: app/src/ui/tasks/mod.rs:188 app/src/ui/tasks/mod.rs:192
 #: app/src/ui/thread_list.rs:527 app/src/ui/thread_list.rs:533
-#: app/src/ui/thread_list.rs:1888
+#: app/src/ui/thread_list.rs:1893
 msgid "More"
 msgstr "더 보기"
 
@@ -10214,7 +10214,7 @@ msgstr "검색 (/)"
 msgid "Search mail"
 msgstr "메일 검색"
 
-#: app/src/ui/thread_list.rs:1208 app/src/ui/window/searching.rs:145
+#: app/src/ui/thread_list.rs:1213 app/src/ui/window/searching.rs:145
 msgid "Inbox Zero"
 msgstr "받은편지함을 모두 정리함"
 
@@ -11108,11 +11108,11 @@ msgstr "쓰기가 중단되었습니다"
 msgid "Review"
 msgstr "검토"
 
-#: app/src/ui/window/followup.rs:39 app/src/ui/window/followup.rs:43
+#: app/src/ui/window/followup.rs:40 app/src/ui/window/followup.rs:44
 msgid "Hide Until Next Launch"
 msgstr "다음 실행까지 숨기기"
 
-#: app/src/ui/window/followup.rs:108
+#: app/src/ui/window/followup.rs:107
 msgid "{count} sent message has had no reply"
 msgid_plural "{count} sent messages have had no reply"
 msgstr[0] "보낸 메시지 {count}개에 답장이 없습니다"

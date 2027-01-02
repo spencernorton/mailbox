@@ -862,6 +862,10 @@ toolbarview.sidebar-card.undershoot-bottom > .bottom-bar { box-shadow: none; bor
   background: alpha(var(--accent-bg-color), 0.16);
 }
 .follow-up-banner > image { color: var(--accent-color); }
+/* Over the list it is a card on the rows' edges, 10 px in with their
+   corners, like an urgent notice: a band across the column would stop
+   short of the divider, at the resize handle. */
+.follow-up-banner.over-list { margin: 9px 10px 2px; border-radius: 12px; }
 
 /* The event card, laid over the place the page keeps for it inside the
    invitation's message. The page gives the room around it, so the area

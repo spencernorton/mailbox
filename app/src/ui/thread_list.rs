@@ -763,6 +763,11 @@ impl ThreadList {
         self.toolbar.set_reveal_bottom_bars(layout.new_below);
     }
 
+    /// Adds a bar of the window's between the header and the list.
+    pub(super) fn add_top_bar(&self, bar: &impl IsA<gtk::Widget>) {
+        self.toolbar.add_top_bar(bar);
+    }
+
     pub fn set_show_accounts(&self, show: bool) {
         if self.show_accounts.replace(show) != show {
             // Rebind every row so account dots appear or disappear.

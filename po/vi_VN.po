@@ -4444,7 +4444,7 @@ msgstr "Lưu làm mẫu thư…"
 #: app/src/ui/composer/mod.rs:512 app/src/ui/rules/run.rs:76
 #: app/src/ui/tasks/mod.rs:188 app/src/ui/tasks/mod.rs:192
 #: app/src/ui/thread_list.rs:527 app/src/ui/thread_list.rs:533
-#: app/src/ui/thread_list.rs:1888
+#: app/src/ui/thread_list.rs:1893
 msgid "More"
 msgstr "Thêm"
 
@@ -10249,7 +10249,7 @@ msgstr "Tìm kiếm (/)"
 msgid "Search mail"
 msgstr "Tìm thư"
 
-#: app/src/ui/thread_list.rs:1208 app/src/ui/window/searching.rs:145
+#: app/src/ui/thread_list.rs:1213 app/src/ui/window/searching.rs:145
 msgid "Inbox Zero"
 msgstr "Hộp thư đến trống"
 
@@ -11142,11 +11142,11 @@ msgstr "việc ghi bị gián đoạn"
 msgid "Review"
 msgstr "Xem lại"
 
-#: app/src/ui/window/followup.rs:39 app/src/ui/window/followup.rs:43
+#: app/src/ui/window/followup.rs:40 app/src/ui/window/followup.rs:44
 msgid "Hide Until Next Launch"
 msgstr "Ẩn đến lần khởi động sau"
 
-#: app/src/ui/window/followup.rs:108
+#: app/src/ui/window/followup.rs:107
 msgid "{count} sent message has had no reply"
 msgid_plural "{count} sent messages have had no reply"
 msgstr[0] "Có {count} thư đã gửi chưa có trả lời"
