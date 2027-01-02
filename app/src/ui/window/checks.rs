@@ -44,6 +44,8 @@ pub(crate) async fn run() {
     win.window.present();
     gtk::glib::timeout_future(Duration::from_millis(300)).await;
 
+    the_bars_over_the_columns_are_one_height(&win);
+    super::scroll_edge::checks::run().await;
     letters_leave_a_dialog_alone(&win).await;
     a_click_on_mail_brings_the_mail_space_up(&win).await;
     a_thread_no_row_holds_still_opens(&win).await;
@@ -58,6 +60,31 @@ pub(crate) async fn run() {
     a_carriers_logo_comes_to_its_packages_and_goes(&app, &win);
     super::waiting_checks::run(&app, &win).await;
     win.window.destroy();
+}
+
+/// The bars over the mailboxes, the list and the message end on one line.
+fn the_bars_over_the_columns_are_one_height(win: &std::rc::Rc<MainWindow>) {
+    let display = gdk::Display::default().expect("a display");
+    let css = gtk::CssProvider::new();
+    css.load_from_string(include_str!("../../../data/style.css"));
+    let priority = gtk::STYLE_PROVIDER_PRIORITY_APPLICATION;
+    gtk::style_context_add_provider_for_display(&display, &css, priority);
+    fn bar(page: Option<gtk::Widget>, class: &str) -> i32 {
+        let mut found = page.into_iter().collect::<Vec<_>>();
+        while let Some(widget) = found.pop() {
+            if widget.has_css_class(class) || widget.css_name() == class {
+                return widget.measure(gtk::Orientation::Vertical, -1).0;
+            }
+            found.extend(widget.last_child());
+            found.extend(widget.prev_sibling());
+        }
+        panic!("no {class} over the column");
+    }
+    let (list, message) = (win.list.page.child(), win.conversation.page.child());
+    let mailboxes = win.sidebar.page.clone().upcast();
+    assert_eq!(bar(list, "headerbar"), bar(message.clone(), "headerbar"));
+    assert_eq!(bar(Some(mailboxes), "top-bar"), bar(message, "top-bar"));
+    gtk::style_context_remove_provider_for_display(&display, &css);
 }
 
 /// An event being written in a window of its own is asked about before the
