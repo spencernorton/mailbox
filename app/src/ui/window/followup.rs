@@ -33,6 +33,7 @@ impl FollowUpBanner {
         let review = gtk::Button::builder()
             .label(gettext("Review"))
             .valign(gtk::Align::Center)
+            .css_classes(["notice-button"])
             .build();
         let close = gtk::Button::builder()
             .icon_name("window-close-symbolic")
@@ -43,7 +44,7 @@ impl FollowUpBanner {
         crate::ui::name(&close, &gettext("Hide Until Next Launch"));
         let content = gtk::Box::builder()
             .spacing(10)
-            .css_classes(["follow-up-banner"])
+            .css_classes(["follow-up-banner", "over-list"])
             .accessible_role(gtk::AccessibleRole::Group)
             .build();
         content.append(&gtk::Image::from_icon_name("mail-reply-sender-symbolic"));
@@ -69,9 +70,7 @@ impl FollowUpBanner {
 impl MainWindow {
     /// Adds the banner above the thread list and the Dismiss Follow-Up action.
     pub(super) fn install_follow_ups(self: &Rc<Self>) {
-        if let Some(toolbar) = self.list.page.child().and_downcast::<adw::ToolbarView>() {
-            toolbar.add_top_bar(&self.follow_up.revealer);
-        }
+        self.list.add_top_bar(&self.follow_up.revealer);
         let weak = Rc::downgrade(self);
         self.follow_up.review.connect_clicked(move |_| {
             if let Some(win) = weak.upgrade() {
@@ -133,5 +132,39 @@ impl MainWindow {
             self.listing.reload();
         }
         listed
+    }
+}
+
+#[cfg(test)]
+pub(super) mod checks {
+    use super::*;
+    use crate::ui::window::checks::wait_for;
+
+    /// The banner comes up between the header and the list of All Inboxes,
+    /// Review opens Follow Up without it, and closed it stays away.
+    pub(crate) async fn run(win: &Rc<MainWindow>) {
+        let banner = &win.follow_up;
+        let inbox = Mailbox::Unified(Standard::Inbox);
+        let up = || banner.revealer.is_mapped() && banner.revealer.is_child_revealed();
+        win.show_mailbox(inbox.clone());
+        win.set_follow_up_count(0);
+        assert!(!banner.revealer.reveals_child(), "nobody owes a reply");
+        win.set_follow_up_count(2);
+        assert!(wait_for(up).await, "two replies are overdue");
+        let place = banner
+            .revealer
+            .compute_bounds(&win.list.page)
+            .expect("the banner is in the list's column");
+        assert!(place.y() >= 46.0 && place.height() > 0.0, "{place:?}");
+
+        banner.review.emit_clicked();
+        assert_eq!(win.shown(), Mailbox::FollowUp);
+        assert!(wait_for(|| !up()).await, "Follow Up lists them already");
+        win.show_mailbox(inbox);
+        assert!(wait_for(up).await, "they still wait");
+        banner.close.emit_clicked();
+        assert!(wait_for(|| !up()).await);
+        win.set_follow_up_count(3);
+        assert!(!banner.revealer.reveals_child(), "closed until next launch");
     }
 }

@@ -81,6 +81,7 @@ What you write is kept, Exchange accounts, contacts and tasks sit beside your ma
 - A settings file with one value Mailbox cannot read keeps all the others.
 - An update of the mail store that fails, on a full disk or beside another program that has the store open, loses nothing and tells you why. `mailbox-cli` asks you to restart a Mailbox still running from before an update.
 - The bars over the mailboxes, the message list and the message end on one line, and the line under a scrolled column reaches the divider. The bars over the list and the message are one strip, with no line between them. With unread mail and no category buttons, the list used to start 7 pixels lower than the message beside it.
+- The banner over All Inboxes that counts sent messages without a reply shows again, as a card on the edges of the rows.
 
 ## 1.1.2 — 2026-12-23
 

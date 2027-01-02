@@ -54,6 +54,7 @@ pub(crate) async fn run() {
     going_back_drops_the_conversation_on_its_way(&win);
     the_first_screen_copies_the_keyring_command(&win).await;
     a_question_comes_up_over_the_window_of_its_view(&win);
+    super::followup::checks::run(&win).await;
     win.window.destroy();
     leaving_asks_about_an_open_event(&app).await;
     let win = app.show_window();

@@ -4503,7 +4503,7 @@ msgstr "Guardar como plantilla…"
 #: app/src/ui/composer/mod.rs:512 app/src/ui/rules/run.rs:76
 #: app/src/ui/tasks/mod.rs:188 app/src/ui/tasks/mod.rs:192
 #: app/src/ui/thread_list.rs:527 app/src/ui/thread_list.rs:533
-#: app/src/ui/thread_list.rs:1888
+#: app/src/ui/thread_list.rs:1893
 msgid "More"
 msgstr "Más"
 
@@ -10444,7 +10444,7 @@ msgstr "Buscar (/)"
 msgid "Search mail"
 msgstr "Buscar correo"
 
-#: app/src/ui/thread_list.rs:1208 app/src/ui/window/searching.rs:145
+#: app/src/ui/thread_list.rs:1213 app/src/ui/window/searching.rs:145
 msgid "Inbox Zero"
 msgstr "Bandeja de entrada vacía"
 
@@ -11370,11 +11370,11 @@ msgstr "la escritura se interrumpió"
 msgid "Review"
 msgstr "Revisar"
 
-#: app/src/ui/window/followup.rs:39 app/src/ui/window/followup.rs:43
+#: app/src/ui/window/followup.rs:40 app/src/ui/window/followup.rs:44
 msgid "Hide Until Next Launch"
 msgstr "Ocultar hasta el próximo inicio"
 
-#: app/src/ui/window/followup.rs:108
+#: app/src/ui/window/followup.rs:107
 msgid "{count} sent message has had no reply"
 msgid_plural "{count} sent messages have had no reply"
 msgstr[0] "{count} mensaje enviado no ha tenido respuesta"
